@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const hexKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -16,6 +17,7 @@ func TestLoad(t *testing.T) {
 	t.Setenv("DB_MAX_CONNS", "3")
 	t.Setenv("ADMIN_USERNAME", "rootadmin")
 	t.Setenv("ADMIN_PASSWORD", "admin-password-1")
+	t.Setenv("TOKEN_SWEEP_INTERVAL", "30s")
 
 	if err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
@@ -29,13 +31,16 @@ func TestLoad(t *testing.T) {
 	if AdminUsername != "rootadmin" || AdminPassword != "admin-password-1" {
 		t.Errorf("admin credentials = %q/%q", AdminUsername, AdminPassword)
 	}
+	if TokenSweepInterval != 30*time.Second {
+		t.Errorf("TokenSweepInterval = %v, want 30s", TokenSweepInterval)
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
 	t.Setenv("JWT_KEY", hexKey)
 	t.Setenv("JWT_REFRESH_KEY", hexKey)
 	t.Setenv("DATABASE_URL", "postgres://x@y/z")
-	for _, name := range []string{"HOST", "PORT", "DB_MAX_CONNS", "ADMIN_USERNAME", "ADMIN_PASSWORD"} {
+	for _, name := range []string{"HOST", "PORT", "DB_MAX_CONNS", "ADMIN_USERNAME", "ADMIN_PASSWORD", "TOKEN_SWEEP_INTERVAL"} {
 		t.Setenv(name, "")
 	}
 
@@ -47,6 +52,40 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if AdminUsername != "" || AdminPassword != "" {
 		t.Errorf("admin credentials = %q/%q, want empty", AdminUsername, AdminPassword)
+	}
+	if TokenSweepInterval != TokenSweepIntervalDefault {
+		t.Errorf("TokenSweepInterval = %v, want %v", TokenSweepInterval, TokenSweepIntervalDefault)
+	}
+}
+
+// TestLoadSweepIntervalOff pins the rule that an interval of 0 is a legal way to
+// switch the purge worker off, rather than an error.
+func TestLoadSweepIntervalOff(t *testing.T) {
+	t.Setenv("JWT_KEY", hexKey)
+	t.Setenv("JWT_REFRESH_KEY", hexKey)
+	t.Setenv("DATABASE_URL", "postgres://x@y/z")
+	t.Setenv("TOKEN_SWEEP_INTERVAL", "0")
+
+	if err := Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if TokenSweepInterval != 0 {
+		t.Errorf("TokenSweepInterval = %v, want 0", TokenSweepInterval)
+	}
+}
+
+// TestLoadRefusesBadSweepInterval pins the fatal-typo rule: defaulting a
+// malformed duration is how a cleanup job silently never runs.
+func TestLoadRefusesBadSweepInterval(t *testing.T) {
+	t.Setenv("JWT_KEY", hexKey)
+	t.Setenv("JWT_REFRESH_KEY", hexKey)
+	t.Setenv("DATABASE_URL", "postgres://x@y/z")
+
+	for _, value := range []string{"5", "-5m", "abc"} {
+		t.Setenv("TOKEN_SWEEP_INTERVAL", value)
+		if err := Load(); err == nil || !strings.Contains(err.Error(), "TOKEN_SWEEP_INTERVAL") {
+			t.Errorf("Load(TOKEN_SWEEP_INTERVAL=%q) = %v, want an error naming it", value, err)
+		}
 	}
 }
 
@@ -119,6 +158,29 @@ func TestIntFromEnv(t *testing.T) {
 		t.Setenv("N", value)
 		if _, err := intFromEnv("N", 10); err == nil {
 			t.Errorf("intFromEnv(%q) accepted, want an error", value)
+		}
+	}
+}
+
+func TestDurationFromEnv(t *testing.T) {
+	t.Setenv("D", "")
+	if d, err := durationFromEnv("D", time.Minute); err != nil || d != time.Minute {
+		t.Errorf("durationFromEnv(empty) = %v, %v, want %v", d, err, time.Minute)
+	}
+	t.Setenv("D", "2s")
+	if d, err := durationFromEnv("D", time.Minute); err != nil || d != 2*time.Second {
+		t.Errorf("durationFromEnv(2s) = %v, %v, want 2s", d, err)
+	}
+	// 0 is a legal value: it means the sweep worker does not start.
+	t.Setenv("D", "0")
+	if d, err := durationFromEnv("D", time.Minute); err != nil || d != 0 {
+		t.Errorf("durationFromEnv(0) = %v, %v, want 0", d, err)
+	}
+
+	for _, value := range []string{"-5m", "5", "abc", "1ms-x"} {
+		t.Setenv("D", value)
+		if _, err := durationFromEnv("D", time.Minute); err == nil {
+			t.Errorf("durationFromEnv(%q) accepted, want an error", value)
 		}
 	}
 }

@@ -60,6 +60,17 @@ func run() error {
 		handler.NewUserHandler(userService, authService),
 	)
 
+	// The sweep runs on the request pool but not on the request path. Joining it
+	// below is what stops it from reaching a pool that has already been closed.
+	sweepDone := make(chan struct{})
+	if config.TokenSweepInterval > 0 {
+		go runTokenSweep(ctx, tokens, config.TokenSweepInterval, sweepDone)
+		logger.L.Info("server: sweeping expired refresh tokens", "interval", config.TokenSweepInterval)
+	} else {
+		close(sweepDone)
+		logger.L.Warn("server: refresh-token sweep disabled, TOKEN_SWEEP_INTERVAL=0")
+	}
+
 	server := &http.Server{
 		Addr:    net.JoinHostPort(config.Host, config.Port),
 		Handler: logger.RequestLogger(handler.JSONErrors(mux)),
@@ -72,16 +83,21 @@ func run() error {
 
 	logger.L.Info("server: listening", "addr", server.Addr)
 
+	var serveResult error
 	select {
 	case err := <-serveErr:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
+		serveResult = err
+		stop() // cancel ctx so the sweep ends instead of ticking forever
 	case <-ctx.Done():
 		logger.L.Info("server: shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		return server.Shutdown(shutdownCtx)
+		serveResult = server.Shutdown(shutdownCtx)
 	}
+
+	<-sweepDone
+	if errors.Is(serveResult, http.ErrServerClosed) {
+		return nil
+	}
+	return serveResult
 }

@@ -76,3 +76,21 @@ func (t *Tokens) DeleteByUser(ctx context.Context, userID uuid.UUID) error {
 	}
 	return nil
 }
+
+// PurgeExpired deletes tokens whose expires_at is earlier than cutoff, at most
+// limit rows per call, and reports how many went. The cutoff comes from the
+// caller because expires_at is written by this process's own clock: comparing
+// it against Postgres's now() would put two clocks on the same value. Postgres
+// has no DELETE ... LIMIT, so the rows to drop are chosen by an id subquery.
+func (t *Tokens) PurgeExpired(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	tag, err := t.pool.Exec(ctx,
+		`DELETE FROM refresh_tokens
+		 WHERE jti IN (
+		     SELECT jti FROM refresh_tokens WHERE expires_at < $1 LIMIT $2
+		 )`,
+		cutoff, limit)
+	if err != nil {
+		return 0, fmt.Errorf("repo: cannot purge expired refresh tokens: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}

@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -162,10 +163,128 @@ func TestDatabase(t *testing.T) {
 	}
 }
 
-func countRows(ctx context.Context, t *testing.T, db *DB, where string, arg string) int {
+// TestPurgeExpired drives the cleanup statement: it drains anything already
+// expired first, then asserts the limit, the boundary at exactly the cutoff, and
+// that unexpired rows survive. Skips, like TestDatabase, unless DATABASE_URL is
+// reachable.
+func TestPurgeExpired(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("DATABASE_URL is not set; skipping database tests")
+	}
+
+	ctx := context.Background()
+	db, err := Open(ctx, dsn, 2)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.ApplySchema(ctx); err != nil {
+		t.Fatalf("ApplySchema: %v", err)
+	}
+	users := NewUsers(db)
+	tokens := NewTokens(db)
+
+	cutoff := time.Now()
+
+	// Drain anything already expired, so the counts below describe this test's
+	// rows only. That includes rows left by other runs and by real sessions,
+	// which is exactly what the worker would do on its first tick.
+	if _, err := tokens.PurgeExpired(ctx, cutoff, 1000); err != nil {
+		t.Fatalf("PurgeExpired (drain): %v", err)
+	}
+
+	suffix := uuid.New().String()[:8]
+
+	// One row per user is the table's rule, so several expired rows need several
+	// accounts. Deleting the accounts cascades away any token rows still there.
+	// Registered as a defer, not t.Cleanup, because deferred calls run before
+	// t.Cleanup functions: cleanup has to happen while the pool is still open.
+	var userIDs []uuid.UUID
+	defer func() {
+		for _, id := range userIDs {
+			if err := users.Delete(context.Background(), id); err != nil {
+				t.Logf("cleanup account %s: %v", id, err)
+			}
+		}
+	}()
+
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("itest-purge-%d-%s", i, suffix)
+		id := uuid.New()
+		if _, err := users.Create(ctx, id, name, name+"@example.com", "hash", model.RoleUser); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		userIDs = append(userIDs, id)
+	}
+
+	expired := []time.Time{cutoff.Add(-time.Hour), cutoff.Add(-2 * time.Hour), cutoff.Add(-3 * time.Hour)}
+	alive := []time.Time{cutoff.Add(time.Hour), cutoff} // the second is exactly at cutoff
+
+	for i, at := range expired {
+		insertToken(ctx, t, db, fmt.Sprintf("purge-old-%d-%s", i, suffix), userIDs[i], at)
+	}
+	for i, at := range alive {
+		insertToken(ctx, t, db, fmt.Sprintf("purge-live-%d-%s", i, suffix), userIDs[3+i], at)
+	}
+
+	oldWhere := "refresh_tokens WHERE jti LIKE $1 AND expires_at < $2"
+	liveWhere := "refresh_tokens WHERE jti LIKE $1 AND expires_at >= $2"
+	oldLike := "purge-old-%" + suffix
+	liveLike := "purge-live-%" + suffix
+
+	// Bounded: one call deletes at most limit rows and never touches unexpired
+	// ones, which is what keeps a live session refreshable.
+	deleted, err := tokens.PurgeExpired(ctx, cutoff, 2)
+	if err != nil {
+		t.Fatalf("PurgeExpired: %v", err)
+	}
+	if deleted != 2 {
+		t.Errorf("first PurgeExpired deleted %d, want 2 (the limit)", deleted)
+	}
+	if n := countRows(ctx, t, db, oldWhere, oldLike, cutoff); n != 1 {
+		t.Errorf("expired rows left = %d, want 1", n)
+	}
+	if n := countRows(ctx, t, db, liveWhere, liveLike, cutoff); n != 2 {
+		t.Errorf("unexpired rows = %d, want 2 (a row at cutoff is not expired)", n)
+	}
+
+	// Draining: the next call takes the remainder, and a third finds nothing.
+	deleted, err = tokens.PurgeExpired(ctx, cutoff, 2)
+	if err != nil {
+		t.Fatalf("PurgeExpired (remainder): %v", err)
+	}
+	if deleted != 1 {
+		t.Errorf("second PurgeExpired deleted %d, want 1", deleted)
+	}
+	deleted, err = tokens.PurgeExpired(ctx, cutoff, 2)
+	if err != nil {
+		t.Fatalf("PurgeExpired (empty): %v", err)
+	}
+	if deleted != 0 {
+		t.Errorf("third PurgeExpired deleted %d, want 0", deleted)
+	}
+	if n := countRows(ctx, t, db, liveWhere, liveLike, cutoff); n != 2 {
+		t.Errorf("unexpired rows after draining = %d, want 2 (purging must not revoke a live session)", n)
+	}
+}
+
+// insertToken writes a refresh row directly, because Store cannot produce an
+// expired row that is not the user's only one.
+func insertToken(ctx context.Context, t *testing.T, db *DB, jti string, userID uuid.UUID, expiresAt time.Time) {
+	t.Helper()
+	if _, err := db.Pool.Exec(ctx,
+		`INSERT INTO refresh_tokens (jti, user_id, expires_at) VALUES ($1, $2, $3)`,
+		jti, userID.String(), expiresAt); err != nil {
+		t.Fatalf("insert refresh token: %v", err)
+	}
+}
+
+func countRows(ctx context.Context, t *testing.T, db *DB, where string, args ...any) int {
 	t.Helper()
 	var n int
-	if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM "+where, arg).Scan(&n); err != nil {
+	if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM "+where, args...).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	return n

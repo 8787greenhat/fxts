@@ -13,6 +13,11 @@ import (
 const (
 	AccessTokenTTL  = 15 * time.Minute
 	RefreshTokenTTL = 7 * 24 * time.Hour
+
+	// TokenSweepIntervalDefault is how often expired refresh tokens are purged.
+	// One row per user keeps the table small, so five minutes is cleanup, not a
+	// pressure valve.
+	TokenSweepIntervalDefault = 5 * time.Minute
 )
 
 // Loaded process configuration. Load populates these before the server starts;
@@ -26,6 +31,9 @@ var (
 	MaxConns      int
 	AdminUsername string
 	AdminPassword string
+	// TokenSweepInterval is how often to purge expired refresh tokens; zero
+	// means the purge worker does not run at all.
+	TokenSweepInterval time.Duration
 )
 
 // Load reads configuration from the environment. Signing keys and the database
@@ -48,6 +56,10 @@ func Load() error {
 	if err != nil {
 		return err
 	}
+	sweepInterval, err := durationFromEnv("TOKEN_SWEEP_INTERVAL", TokenSweepIntervalDefault)
+	if err != nil {
+		return err
+	}
 
 	JwtKey = jwtKey
 	RefreshKey = refreshKey
@@ -57,6 +69,7 @@ func Load() error {
 	MaxConns = maxConns
 	AdminUsername = os.Getenv("ADMIN_USERNAME")
 	AdminPassword = os.Getenv("ADMIN_PASSWORD")
+	TokenSweepInterval = sweepInterval
 	return nil
 }
 
@@ -94,4 +107,22 @@ func intFromEnv(name string, fallback int) (int, error) {
 		return 0, fmt.Errorf("config: %s must be a positive integer, got %q", name, v)
 	}
 	return n, nil
+}
+
+// durationFromEnv reads a Go duration, such as "5m". Zero is a legal value and
+// means "off". A typo is fatal rather than defaulted: a silently ignored
+// interval is how a cleanup job ends up never running.
+func durationFromEnv(name string, fallback time.Duration) (time.Duration, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s must be a duration such as 5m or 0, got %q", name, v)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("config: %s must not be negative, got %q", name, v)
+	}
+	return d, nil
 }

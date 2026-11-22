@@ -36,7 +36,7 @@ explains the token rules. `docs/DATABASE.md` explains the schema.
 ## Layout
 
 ```
-cmd/server/         entrypoint: config, database, routes, graceful shutdown
+cmd/server/         entrypoint: config, database, routes, purge worker, shutdown
 internal/handler/   HTTP surface: decode, validate, one error envelope
 internal/service/   the rules, with no http types in sight
 internal/repo/      Postgres: pool, schema.sql, users, refresh tokens
@@ -76,6 +76,12 @@ openssl rand -hex 32
 
 The schema is applied at startup from `internal/repo/schema.sql`, and every
 statement is idempotent, so restarting against an existing database is a no-op.
+
+A background worker also purges refresh tokens whose seven days have passed,
+every `TOKEN_SWEEP_INTERVAL` (default `5m`, `0` turns it off). It deletes rows
+five seconds past expiry, so it can never remove the row under a token a client
+could still refresh with, and it changes nothing about verification: the token's
+own `exp` claim is still the only gate.
 
 ## Test it
 

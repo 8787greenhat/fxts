@@ -71,6 +71,12 @@ on `user_id`. Two consequences:
 A rotated refresh token gets a fresh 7 days, so a client that keeps refreshing
 stays signed in indefinitely, and a client that stops is locked out after a week.
 
+Rows whose token has expired are deleted by a background purge every
+`TOKEN_SWEEP_INTERVAL`. That is housekeeping only: verification never consults
+the row's `expires_at`, and the purge waits five seconds past expiry so it cannot
+delete the row under a token that is still refreshable. `docs/DATABASE.md` has
+the statement.
+
 Only the `jti` is stored, never the refresh token itself. A database leak
 therefore does not hand over usable tokens.
 
@@ -138,6 +144,7 @@ tracked in `docs/TODO.md`.
 | `HOST`            | no       | `0.0.0.0`| bind address                                      |
 | `PORT`            | no       | `8080`   | bind port                                         |
 | `DB_MAX_CONNS`    | no       | `10`     | pool ceiling                                      |
+| `TOKEN_SWEEP_INTERVAL` | no  | `5m`     | purge cadence; `0` disables it                    |
 | `ADMIN_USERNAME`  | no       | none     | startup seed only                                 |
 | `ADMIN_PASSWORD`  | no       | none     | startup seed only                                 |
 | `LOG_LEVEL`       | no       | `info`   | `debug`, `info`, `warn`, `error`                  |

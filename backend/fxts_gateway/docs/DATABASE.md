@@ -82,8 +82,18 @@ does not contain anything an attacker can present.
 cannot leave a refresh row behind, so the repository does not need a second
 statement and cannot forget one. The `expires_at` column is not enforced against
 the row on read: an expired refresh token fails signature-and-claim verification
-before the database is consulted, and rotation is keyed on `jti`. Expired rows
-are garbage until something sweeps them — see `docs/TODO.md`.
+before the database is consulted, and rotation is keyed on `jti`.
+
+Instead of enforcing expiry on read, the server purges dead rows in the
+background every `TOKEN_SWEEP_INTERVAL` (default 5 minutes), deleting rows whose
+`expires_at` is older than five seconds before now. That grace is the whole
+design: it outlasts the token's own clock so a purge can never delete the row
+under a refresh token that is still usable. The cutoff is computed by this
+process because `expires_at` is written by the same clock — comparing it against
+Postgres's `now()` would put two clocks on one value. An interval of `0` turns
+the purge off and logs a warning at startup. There is no index on `expires_at`:
+with one row per user the table is bounded by account count, so a sequential
+scan is the cheaper plan.
 
 ## Queries
 
@@ -105,7 +115,22 @@ runs if it was. Two concurrent rotations of the same token cannot both win,
 because the second one's delete matches nothing.
 
 The rest: an upsert keyed on `user_id` for login; `INSERT ... RETURNING` for
-signup and profile updates; deletes by `jti` and by `user_id`.
+signup and profile updates; deletes by `jti` and by `user_id`; and the purge,
+which is bounded per call because Postgres has no `DELETE ... LIMIT`:
+
+```sql
+DELETE FROM refresh_tokens
+ WHERE jti IN (
+     SELECT jti FROM refresh_tokens WHERE expires_at < $1 LIMIT $2
+ )
+```
+
+The worker calls it in batches of 1000, up to 50 batches per tick, and stops at
+the first batch that deletes less than a full batch. Whatever is still there
+waits for the next tick. On shutdown it finishes the batch already in flight —
+one batch, with the same ten-second budget as an in-flight request — and starts
+no new one, and the process joins the worker before closing the pool, so no
+statement ever reaches a closed pool.
 
 Unique violations are mapped to named errors by constraint name, so
 `internal/service` never sees a Postgres concept and the HTTP layer can answer

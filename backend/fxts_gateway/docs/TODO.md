@@ -39,17 +39,15 @@ anything. The first change that is not purely additive needs:
 Until then, the schema in `internal/repo/schema.sql` is the whole history, and
 the only way to change it is to recreate the database.
 
-## Expired refresh-token sweep
+## Index for the purge's predicate
 
-Rows expire in the token's own claims, and verification rejects an expired token
-before the database is read, so expired rows are simply garbage:
-
-```sql
-DELETE FROM refresh_tokens WHERE expires_at < now();
-```
-
-One statement, run occasionally by a timer in the process or by cron. With one
-row per user it will stay small, which is why it can wait.
+The purge deletes `WHERE expires_at < cutoff` in bounded batches, so each batch
+scans the table. With one row per user, the table is bounded by account count and
+a sequential scan is the cheaper plan, which is why no index exists. It becomes
+worth adding — `CREATE INDEX ON refresh_tokens (expires_at)` — once accounts
+reach hundreds of thousands and only a small share of rows are expired per tick.
+That is also the point at which `schema.sql` needs a real migration tool; see
+Migrations above.
 
 ## Admin operations
 
@@ -115,6 +113,9 @@ covered:
 - end-to-end tests against the running server (today that is the manual curl
   sequence in `docs/API.md`),
 - the graceful-shutdown path,
+- the purge worker: its tick, its batch cap, and the join before the pool closes.
+  The statement behind it is covered by `TestPurgeExpired` against a real
+  database, so what is untested is the loop, not the SQL.
 - the startup seed against a database that already has an admin,
 - bcrypt cost selection under load.
 
