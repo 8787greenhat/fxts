@@ -113,7 +113,7 @@ Unique violations are mapped to named errors by constraint name, so
 
 ## Ids across the wire
 
-pgx has no codec for the standard library's `uuid.UUID`, so ids are sent as text
+Pgx has no codec for the standard library's `uuid.UUID`, so ids are sent as text
 and parsed back in Go. Every query renders `id::text`. It costs a parse per row
 and keeps the code free of a second UUID library.
 

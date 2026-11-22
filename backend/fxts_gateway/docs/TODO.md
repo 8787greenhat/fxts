@@ -63,7 +63,7 @@ mechanism for beyond the role column.
 ## Rate limiting
 
 `POST /auth/login` and `POST /users` are the two endpoints worth limiting: a
-login costs a bcrypt comparison, and signup costs one too. nginx is the right
+login costs a bcrypt comparison, and signup costs one too. Nginx is the right
 place because it is the only thing that sees a client address, and the gateway
 deliberately does not read `X-Forwarded-For`.
 

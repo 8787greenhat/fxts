@@ -95,7 +95,7 @@ no linter config, no Makefile.
 
 ## Production notes
 
-nginx terminates TLS and forwards plain HTTP; the gateway binds `0.0.0.0:8080`
+Nginx terminates TLS and forwards plain HTTP; the gateway binds `0.0.0.0:8080`
 by default and never reads `X-Forwarded-*`. Rate limiting belongs in nginx, which
 is the only thing that can see a client address. SIGINT and SIGTERM drain
 in-flight requests for up to ten seconds, which is how podman stops a container.
