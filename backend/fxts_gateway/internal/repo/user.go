@@ -1,0 +1,130 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"uuid"
+
+	"fxts_gateway/internal/model"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// userColumns renders id as text: pgx has no codec for the standard library's
+// uuid.UUID, so ids cross the wire as strings and are parsed back here.
+const userColumns = `id::text, username, email, password_hash, role, status, created_at, updated_at`
+
+// Users is the users table.
+type Users struct {
+	pool *pgxpool.Pool
+}
+
+func NewUsers(db *DB) *Users {
+	return &Users{pool: db.Pool}
+}
+
+// Create inserts an account with the given role; status always starts active.
+func (u *Users) Create(ctx context.Context, id uuid.UUID, username, email, passwordHash, role string) (model.User, error) {
+	row := u.pool.QueryRow(ctx,
+		`INSERT INTO users (id, username, email, password_hash, role)
+		 VALUES ($1, $2, $3, $4, $5)
+		 RETURNING `+userColumns,
+		id.String(), username, email, passwordHash, role)
+	return u.scan(row)
+}
+
+func (u *Users) GetByID(ctx context.Context, id uuid.UUID) (model.User, error) {
+	row := u.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id.String())
+	return u.scan(row)
+}
+
+// GetByUsername looks up the stored lowercase username.
+func (u *Users) GetByUsername(ctx context.Context, username string) (model.User, error) {
+	row := u.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE username = $1`, username)
+	return u.scan(row)
+}
+
+// UpdateProfile replaces username and email, keeping the immutable id.
+func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, username, email string) (model.User, error) {
+	row := u.pool.QueryRow(ctx,
+		`UPDATE users SET username = $2, email = $3, updated_at = now()
+		 WHERE id = $1
+		 RETURNING `+userColumns,
+		id.String(), username, email)
+	return u.scan(row)
+}
+
+// UpdatePassword stores a new hash and bumps updated_at.
+func (u *Users) UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash string) error {
+	tag, err := u.pool.Exec(ctx,
+		`UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1`,
+		id.String(), passwordHash)
+	if err != nil {
+		return duplicateErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNoUser
+	}
+	return nil
+}
+
+// Delete removes the row; refresh_tokens cascades with it.
+func (u *Users) Delete(ctx context.Context, id uuid.UUID) error {
+	tag, err := u.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id.String())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNoUser
+	}
+	return nil
+}
+
+// CountAdmins reports how many admin accounts exist, for the startup seed.
+func (u *Users) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := u.pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE role = 'admin'`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("repo: cannot count admins: %w", err)
+	}
+	return n, nil
+}
+
+func (u *Users) scan(row pgx.Row) (model.User, error) {
+	var (
+		user     model.User
+		idString string
+		err      error
+	)
+	err = row.Scan(&idString, &user.Username, &user.Email, &user.PasswordHash, &user.Role, &user.Status, &user.CreatedAt, &user.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.User{}, ErrNoUser
+		}
+		return model.User{}, duplicateErr(err)
+	}
+
+	user.ID, err = uuid.Parse(idString)
+	if err != nil {
+		return model.User{}, err
+	}
+	return user, nil
+}
+
+// duplicateErr maps a unique-violation to the named error so callers never
+// have to know Postgres constraint names.
+func duplicateErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		switch pgErr.ConstraintName {
+		case "users_username_unique":
+			return ErrDuplicateUsername
+		case "users_email_lower_unique":
+			return ErrDuplicateEmail
+		}
+	}
+	return err
+}

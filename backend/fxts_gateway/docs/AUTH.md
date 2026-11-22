@@ -1,0 +1,160 @@
+# Authentication
+
+Two tokens per session, both HMAC-signed (HS256), both carrying the same
+`user_id`:
+
+| Token  | TTL     | Sent as                              | Verified against    |
+| ------ | ------- | ------------------------------------ | ------------------- |
+| access | 15 min  | `Authorization: Bearer <token>`      | `JWT_KEY`           |
+| refresh | 7 days | `{"refresh_token": ...}` in the body | `JWT_REFRESH_KEY`   |
+
+Separate signing keys are the point of the design: an access token cannot verify
+as a refresh token, and rewriting the `token_type` claim of one does not help
+either way, because only the matching key can produce a valid signature.
+Everything below is enforced in `internal/service/auth.go`.
+
+## Claims
+
+```json
+{
+  "user_id": "01a202ba-db7d-7422-9a48-72b9239f4ee4",
+  "token_type": "access",
+  "exp": 1795342502,
+  "iat": 1795341602
+}
+```
+
+Refresh tokens add `jti`, a random 128-bit id in hex. `iat` and `exp` are both
+required — a token with no expiry is rejected even when the signature is valid —
+and one second of leeway absorbs clock drift between this service and its
+clients.
+
+`user_id` is a UUIDv7 id that never changes. A username rename therefore leaves
+issued tokens valid, and a token cannot be pointed at another account.
+
+## Verifying an access token
+
+Verification reads nothing from the database. It checks the signature against
+`JWT_KEY`, the algorithm against a one-entry allowlist of `HS256` (so `alg: none`
+and attacker-chosen algorithms fail), `token_type == "access"`, `exp`, `iat`, and
+a non-zero `user_id`. That is the whole check, and it is what makes
+`GET /users/me` cheap.
+
+What follows from not reading the database:
+
+- An account deleted mid-session keeps a working token for up to 15 minutes. The
+  handler loads the row right after verification, so the request fails with
+  `401 user_not_found` — the token is accepted, the answer is not.
+- A suspended account still reads its own record, because `GET /users/me` is a
+  read. Writes answer `403 account_suspended`.
+- Changing a password cannot invalidate the access token that was already issued,
+  and neither can logout. There is no revocation list to consult on the hot path.
+
+That is the accepted trade-off: the worst case for a stolen access token is
+15 minutes of a session that can only read and mutate its own account, and the
+password change removes the refresh token that would extend it.
+
+## Refresh tokens
+
+`refresh_tokens` holds at most one row per user, enforced by a unique constraint
+on `user_id`. Two consequences:
+
+- **A login evicts the previous session.** Storing a new token is an upsert on
+  that user, so the older row is replaced. The old token is not revoked by a
+  call; it simply stops being current, and using it answers
+  `401 refresh_token_invalid`.
+- **Rotation is a compare-and-delete.** One statement deletes the presented `jti`
+  only if it belongs to that user and inserts the new one. With five concurrent
+  refreshes of the same token, exactly one wins; the rest get
+  `401 refresh_token_invalid`.
+
+A rotated refresh token gets a fresh 7 days, so a client that keeps refreshing
+stays signed in indefinitely, and a client that stops is locked out after a week.
+
+Only the `jti` is stored, never the refresh token itself. A database leak
+therefore does not hand over usable tokens.
+
+## Stale tokens, and what is deliberately not detected
+
+Presenting an old, already-rotated refresh token is answered as invalid and
+revokes nothing. That is a decision, not an oversight: with one token per user,
+"this token was rotated" is equally consistent with a client that lost a
+response, a retry, and a stolen token being replayed. Revoking the whole session
+on the first mismatch would lock out a user whose client retried. The attempt is
+logged at `warn` with the user id, and the `jti` is deliberately left out of the
+log line so the logs cannot become a source of live tokens.
+
+Replay detection with token families, and any form of blanket revocation, are
+listed in `docs/TODO.md` rather than half-built here.
+
+## Logout
+
+`POST /auth/logout` deletes the presented token's row. It answers `204` whether
+or not a matching row existed, so a client that lost its token, or logged out
+twice, or logged in again in between still gets a clean answer. The access token
+is unaffected: logout stops refreshes, not the session in hand.
+
+## Passwords
+
+bcrypt at the default cost, which is the third of the three costs a reasonable
+server can afford per request and the only knob that matters here. Passwords are
+8 to 72 characters with no complexity rules: bcrypt truncates at 72 bytes, so
+longer input is rejected rather than silently shortened, and length is the only
+strength a password rule can actually enforce.
+
+Login for an unknown username still runs a bcrypt comparison against a fixed
+dummy hash, so a missing account and a wrong password take the same time. Both
+answer `401 invalid_credentials` with the same message. There is no "user not
+found" on the login path: the endpoint cannot confirm which accounts exist.
+
+Changing a password requires the current one, verified against the stored hash
+before the new password is validated at all. On success the new hash is stored
+and the user's refresh token is deleted. No new tokens are issued and the body is
+empty, which forces the client to log in again to continue.
+
+## Admins
+
+Public signup can only ever produce `user`: `role` is not an accepted field, and
+the service passes the role itself. The one admin path is a startup seed:
+
+- If `ADMIN_USERNAME` and `ADMIN_PASSWORD` are both set and no admin exists, one
+  is created with a derived `@gateway.local` address.
+- If an admin already exists, the seed is a no-op — the environment cannot
+  overwrite a password or create a second admin.
+- If either variable is missing, the gateway logs a warning and starts anyway.
+
+`role` is constrained by the database to `user` or `admin`, and `status` to
+`active` or `suspended`. Nothing in this release can change either: there are no
+admin endpoints yet, so suspending an account is a database write. That is
+tracked in `docs/TODO.md`.
+
+## Configuration
+
+| Variable          | Required | Default  | Notes                                             |
+| ----------------- | -------- | -------- | ------------------------------------------------- |
+| `JWT_KEY`         | yes      | none     | 64 hex chars → 32 bytes; signs access tokens      |
+| `JWT_REFRESH_KEY` | yes      | none     | 64 hex chars → 32 bytes; signs refresh tokens     |
+| `DATABASE_URL`    | yes      | none     | Postgres DSN                                      |
+| `HOST`            | no       | `0.0.0.0`| bind address                                      |
+| `PORT`            | no       | `8080`   | bind port                                         |
+| `DB_MAX_CONNS`    | no       | `10`     | pool ceiling                                      |
+| `ADMIN_USERNAME`  | no       | none     | startup seed only                                 |
+| `ADMIN_PASSWORD`  | no       | none     | startup seed only                                 |
+| `LOG_LEVEL`       | no       | `info`   | `debug`, `info`, `warn`, `error`                  |
+
+The two keys have no fallback on purpose. A default secret committed to a
+repository is a secret in the repository, and anyone who can read the source
+could mint an access token. Missing keys, a malformed key, or a database that
+cannot be reached stop the process at startup rather than degrading into an
+insecure state.
+
+There is no key rotation: tokens are not marked with a `kid`, so a new key
+invalidates every issued token, and the old one must stay available until the
+15-minute access tokens and 7-day refresh tokens have all aged out.
+
+## Logging
+
+`LOG_LEVEL=debug` dumps request bodies, and `password`, `current_password`,
+`new_password`, `access_token` and `refresh_token` values are replaced with
+`"***"` before anything is written. Tokens are only ever logged as a user id.
+Multipart bodies are skipped entirely.

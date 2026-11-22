@@ -2,12 +2,13 @@
 // During `go test` runs it discards all output so test logs stay clean;
 // otherwise it writes human-readable text to stdout in the form:
 //
-//	2026-06-05T13:42:51.011+08:00 INFO GET /api/users status=401 duration=0s
+//	2026-11-22T13:42:51.011+08:00 INFO GET /users/me status=401 duration=0s
 package logger
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,19 @@ import (
 // maxBodyLog caps how many bytes of a request body we render at DEBUG so a
 // large payload can't flood the logs.
 const maxBodyLog = 4 << 10
+
+// redactedValue replaces the value of any JSON body field listed in redactKeys.
+const redactedValue = `"***"`
+
+// redactKeys are credential and token fields whose values must never reach the
+// logs, even at DEBUG.
+var redactKeys = map[string]bool{
+	"password":         true,
+	"current_password": true,
+	"new_password":     true,
+	"access_token":     true,
+	"refresh_token":    true,
+}
 
 // L is the process-wide logger. It is silent when running under `go test`.
 var L = newLogger()
@@ -114,11 +128,36 @@ func logBody(r *http.Request) {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	rendered := body
+	rendered := redactBody(body)
 	if len(rendered) > maxBodyLog {
 		rendered = rendered[:maxBodyLog]
 	}
 	L.Debug(r.Method+" "+r.URL.Path+" body", "bytes", len(body), "body", string(rendered))
+}
+
+// redactBody replaces the value of every redactKeys field in a JSON object body
+// with `"***"`. Bodies that are not JSON objects are returned unchanged, since
+// their secrets are already opaque to us.
+func redactBody(body []byte) []byte {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return body
+	}
+	changed := false
+	for key := range fields {
+		if redactKeys[key] {
+			fields[key] = json.RawMessage(redactedValue)
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 func RequestLogger(next http.Handler) http.Handler {

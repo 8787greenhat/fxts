@@ -11,6 +11,21 @@ type Credential struct {
 	Password string `json:"password"`
 }
 
+// TokenPair is the body returned by login and by refresh. TokenType is always
+// "Bearer" here, unlike the token_type claim, which says "access" or "refresh".
+type TokenPair struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+}
+
+// RefreshRequest carries the refresh token for POST /auth/refresh. Logout uses
+// the same body and answers 204 whether or not the token is still stored.
+type RefreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
 type Claims struct {
 	UserID    uuid.UUID `json:"user_id"`    // immutable user id; survives username changes
 	TokenType string    `json:"token_type"` // "access" or "refresh"

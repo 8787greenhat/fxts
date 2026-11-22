@@ -1,0 +1,78 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Tokens is the refresh_tokens table: at most one active row per user.
+type Tokens struct {
+	pool *pgxpool.Pool
+}
+
+func NewTokens(db *DB) *Tokens {
+	return &Tokens{pool: db.Pool}
+}
+
+// Store makes jti the user's only active refresh token, replacing whatever was
+// there before. This is what "a new login evicts the old session" means.
+func (t *Tokens) Store(ctx context.Context, jti string, userID uuid.UUID, expiresAt time.Time) error {
+	_, err := t.pool.Exec(ctx,
+		`INSERT INTO refresh_tokens (jti, user_id, expires_at)
+		 VALUES ($1, $2, $3)
+		 ON CONFLICT (user_id) DO UPDATE
+		     SET jti = EXCLUDED.jti, expires_at = EXCLUDED.expires_at, created_at = now()`,
+		jti, userID.String(), expiresAt)
+	if err != nil {
+		return fmt.Errorf("repo: cannot store refresh token: %w", err)
+	}
+	return nil
+}
+
+// Rotate swaps the presented jti for nextJTI in one statement, so only one of
+// two concurrent refreshes can win. ok is false when the presented jti is not
+// the user's current token — a replay, not a server fault.
+func (t *Tokens) Rotate(ctx context.Context, presentedJTI, nextJTI string, userID uuid.UUID, expiresAt time.Time) (bool, error) {
+	var one int
+	err := t.pool.QueryRow(ctx,
+		`WITH swapped AS (
+			DELETE FROM refresh_tokens WHERE jti = $1 AND user_id = $2 RETURNING user_id
+		 )
+		 INSERT INTO refresh_tokens (jti, user_id, expires_at)
+		 SELECT $3::text, user_id, $4::timestamptz FROM swapped
+		 RETURNING 1`,
+		presentedJTI, userID.String(), nextJTI, expiresAt).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("repo: cannot rotate refresh token: %w", err)
+	}
+	return true, nil
+}
+
+// DeleteByJTI drops one token. Finding nothing is not an error: logout is
+// idempotent.
+func (t *Tokens) DeleteByJTI(ctx context.Context, jti string) error {
+	_, err := t.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE jti = $1`, jti)
+	if err != nil {
+		return fmt.Errorf("repo: cannot delete refresh token: %w", err)
+	}
+	return nil
+}
+
+// DeleteByUser revokes every token the user holds, used when a password
+// changes. Account deletion relies on the ON DELETE CASCADE instead.
+func (t *Tokens) DeleteByUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := t.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID.String())
+	if err != nil {
+		return fmt.Errorf("repo: cannot revoke refresh tokens: %w", err)
+	}
+	return nil
+}

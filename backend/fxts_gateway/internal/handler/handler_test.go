@@ -1,0 +1,340 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"uuid"
+
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/service"
+)
+
+// stubAuth answers token checks without signing anything, so the tests cover the
+// HTTP layer only.
+type stubAuth struct {
+	userID      uuid.UUID
+	verifyErr   error
+	pair        model.TokenPair
+	loginErr    error
+	refreshPair model.TokenPair
+	refreshErr  error
+	logoutErr   error
+}
+
+func (s *stubAuth) Login(context.Context, model.Credential) (model.TokenPair, error) {
+	return s.pair, s.loginErr
+}
+
+func (s *stubAuth) Refresh(context.Context, string) (model.TokenPair, error) {
+	return s.refreshPair, s.refreshErr
+}
+
+func (s *stubAuth) Logout(context.Context, string) error { return s.logoutErr }
+
+func (s *stubAuth) VerifyAccessToken(string) (uuid.UUID, error) { return s.userID, s.verifyErr }
+
+// stubUsers answers the account operations with canned values and errors.
+type stubUsers struct {
+	create    model.UserResponse
+	createErr error
+	me        model.UserResponse
+	meErr     error
+	patch     model.UserResponse
+	patchErr  error
+	passErr   error
+	delErr    error
+}
+
+func (s *stubUsers) Create(context.Context, model.CreateUserRequest) (model.UserResponse, error) {
+	return s.create, s.createErr
+}
+
+func (s *stubUsers) Me(context.Context, uuid.UUID) (model.UserResponse, error) {
+	return s.me, s.meErr
+}
+
+func (s *stubUsers) Patch(context.Context, uuid.UUID, model.PatchUserRequest) (model.UserResponse, error) {
+	return s.patch, s.patchErr
+}
+
+func (s *stubUsers) ChangePassword(context.Context, uuid.UUID, string, string) error {
+	return s.passErr
+}
+
+func (s *stubUsers) Delete(context.Context, uuid.UUID) error { return s.delErr }
+
+// envelope is the parsed failure body.
+type envelope struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func call(t *testing.T, auth *stubAuth, users *stubUsers, method, path, token, contentType, body string) (int, string, string) {
+	t.Helper()
+
+	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	var got envelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil && rec.Body.Len() > 0 && rec.Code >= 400 {
+		t.Fatalf("%s %s: body is not the error envelope: %q", method, path, rec.Body.String())
+	}
+	return rec.Code, got.Error.Code, got.Error.Message
+}
+
+const jsonType = "application/json"
+
+func TestSignup(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{create: model.UserResponse{Username: "alice"}}
+
+	if code, _, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`); code != http.StatusCreated {
+		t.Errorf("valid signup = %d, want 201", code)
+	}
+
+	for _, body := range []string{
+		`{"username":"alice","password":"correct horse battery","email":"a@b.com","role":"admin"}`,
+		`{"username":"alice","password":"correct horse battery","email":"a@b.com","id":"00000000-0000-0000-0000-000000000000"}`,
+		`{"username":"alice","password":"correct horse battery","email":"a@b.com","status":"suspended"}`,
+	} {
+		code, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, body)
+		if code != http.StatusBadRequest || errCode != "field_not_allowed" {
+			t.Errorf("smuggled field in %s = %d %s, want 400 field_not_allowed", body, code, errCode)
+		}
+	}
+
+	for _, tc := range []struct{ body, wantCode string }{
+		{``, "empty_body"},
+		{`{}`, "empty_body"},
+		{`not json`, "malformed_json"},
+		{`["alice"]`, "malformed_json"},
+		{`{"username":`, "malformed_json"},
+		{`{"username":"alice","password":[1,2],"email":"a@b.com"}`, "malformed_json"},
+	} {
+		_, code, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, tc.body)
+		if code != tc.wantCode {
+			t.Errorf("body %q = code %q, want %q", tc.body, code, tc.wantCode)
+		}
+	}
+}
+
+func TestContentTypeIsRequired(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{}
+
+	for _, ct := range []string{"", "text/plain", "application/xml", "application/json; charset=utf-8"} {
+		code, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", ct, `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`)
+		if ct == "application/json; charset=utf-8" {
+			if code != http.StatusCreated {
+				t.Errorf("Content-Type %q = %d, want accepted", ct, code)
+			}
+			continue
+		}
+		if code != http.StatusBadRequest || errCode != "invalid_content_type" {
+			t.Errorf("Content-Type %q = %d %s, want 400 invalid_content_type", ct, code, errCode)
+		}
+	}
+}
+
+func TestBodySizeLimit(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{}
+
+	under := `{"username":"alice","password":"correct horse battery","email":"a@b.com","junk":"` + strings.Repeat("x", maxBodyBytes-128) + `"}`
+	if code, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, under); code != http.StatusBadRequest || errCode != "field_not_allowed" {
+		t.Errorf("body just under the limit = %d %s, want 400 field_not_allowed (size accepted)", code, errCode)
+	}
+
+	over := `{"username":"alice","password":"correct horse battery","email":"a@b.com","junk":"` + strings.Repeat("x", maxBodyBytes+1) + `"}`
+	if code, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, over); code != http.StatusBadRequest || errCode != "malformed_json" {
+		t.Errorf("oversized body = %d %s, want 400 malformed_json", code, errCode)
+	}
+}
+
+func TestAuthenticatedRoutesRequireBearer(t *testing.T) {
+	auth := &stubAuth{verifyErr: service.ErrMissingAuthorization}
+	users := &stubUsers{}
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/users/me"},
+		{http.MethodPatch, "/users/me"},
+		{http.MethodPut, "/users/me/password"},
+		{http.MethodDelete, "/users/me"},
+	} {
+		body := ""
+		if tc.method == http.MethodPatch {
+			body = `{"username":"bob"}`
+		}
+		if tc.method == http.MethodPut {
+			body = `{"current_password":"aaaaaaaa","new_password":"bbbbbbbb"}`
+		}
+		code, errCode, _ := call(t, auth, users, tc.method, tc.path, "", jsonType, body)
+		if code != http.StatusUnauthorized || errCode != "missing_authorization" {
+			t.Errorf("%s %s without a token = %d %s, want 401 missing_authorization", tc.method, tc.path, code, errCode)
+		}
+	}
+}
+
+func TestEndpointStatuses(t *testing.T) {
+	id := uuid.New()
+	auth := &stubAuth{userID: id, pair: model.TokenPair{AccessToken: "a", RefreshToken: "r", TokenType: "Bearer", ExpiresIn: 900}}
+	users := &stubUsers{
+		create: model.UserResponse{ID: id, Username: "alice", Role: model.RoleUser},
+		me:     model.UserResponse{ID: id, Username: "alice", Role: model.RoleUser},
+		patch:  model.UserResponse{ID: id, Username: "bob", Role: model.RoleUser},
+	}
+
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		token    string
+		body     string
+		wantCode int
+	}{
+		{"signup", http.MethodPost, "/users", "", `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`, http.StatusCreated},
+		{"me", http.MethodGet, "/users/me", "tok", "", http.StatusOK},
+		{"patch", http.MethodPatch, "/users/me", "tok", `{"username":"bob"}`, http.StatusOK},
+		{"password change", http.MethodPut, "/users/me/password", "tok", `{"current_password":"aaaaaaaa","new_password":"bbbbbbbb"}`, http.StatusOK},
+		{"delete", http.MethodDelete, "/users/me", "tok", "", http.StatusNoContent},
+		{"login", http.MethodPost, "/auth/login", "", `{"username":"alice","password":"correct horse battery"}`, http.StatusOK},
+		{"refresh", http.MethodPost, "/auth/refresh", "", `{"refresh_token":"r"}`, http.StatusOK},
+		{"logout", http.MethodPost, "/auth/logout", "", `{"refresh_token":"r"}`, http.StatusNoContent},
+	}
+
+	for _, tc := range tests {
+		code, errCode, _ := call(t, auth, users, tc.method, tc.path, tc.token, jsonType, tc.body)
+		if code != tc.wantCode {
+			t.Errorf("%s = %d %s, want %d", tc.name, code, errCode, tc.wantCode)
+		}
+		if code >= 400 {
+			continue
+		}
+		if tc.wantCode == http.StatusNoContent {
+			continue
+		}
+	}
+}
+
+func TestPatchRejectsServerControlledFields(t *testing.T) {
+	auth := &stubAuth{userID: uuid.New()}
+	users := &stubUsers{}
+
+	for _, body := range []string{`{"role":"admin"}`, `{"status":"suspended"}`, `{"id":"00000000-0000-0000-0000-000000000000"}`, `{"password":"aaaaaaaa"}`} {
+		code, errCode, _ := call(t, auth, users, http.MethodPatch, "/users/me", "tok", jsonType, body)
+		if code != http.StatusBadRequest || errCode != "field_not_allowed" {
+			t.Errorf("patch %s = %d %s, want 400 field_not_allowed", body, code, errCode)
+		}
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{}
+
+	tests := []struct {
+		err      error
+		wantCode int
+		wantText string
+	}{
+		{&service.ValidationError{Field: "email", Reason: "must look like local@domain"}, http.StatusUnprocessableEntity, "validation_failed"},
+		{service.ErrDuplicateUsername, http.StatusConflict, "duplicate_username"},
+		{service.ErrDuplicateEmail, http.StatusConflict, "duplicate_email"},
+		{service.ErrInvalidCredentials, http.StatusUnauthorized, "invalid_credentials"},
+		{service.ErrMissingAuthorization, http.StatusUnauthorized, "missing_authorization"},
+		{service.ErrTokenExpired, http.StatusUnauthorized, "token_expired"},
+		{service.ErrTokenInvalid, http.StatusUnauthorized, "token_invalid"},
+		{service.ErrRefreshTokenInvalid, http.StatusUnauthorized, "refresh_token_invalid"},
+		{service.ErrUserNotFound, http.StatusUnauthorized, "user_not_found"},
+		{service.ErrAccountSuspended, http.StatusForbidden, "account_suspended"},
+		{errors.New("driver: connection refused"), http.StatusInternalServerError, "internal_error"},
+	}
+
+	for _, tc := range tests {
+		users.createErr = tc.err
+		code, errCode, message := call(t, auth, users, http.MethodPost, "/users", "", jsonType, `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`)
+		if code != tc.wantCode || errCode != tc.wantText {
+			t.Errorf("%v = %d %s, want %d %s", tc.err, code, errCode, tc.wantCode, tc.wantText)
+		}
+		if message == "" {
+			t.Errorf("%v: empty message", tc.err)
+		}
+	}
+
+	// A wrapped error still maps.
+	users.createErr = errors.Join(service.ErrDuplicateEmail, errors.New("pq: duplicate key"))
+	if _, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType, `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`); errCode != "duplicate_email" {
+		t.Errorf("wrapped error = %s, want duplicate_email", errCode)
+	}
+	users.createErr = nil
+}
+
+func TestUnknownInternalErrorLeaksNothing(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{createErr: errors.New("pq: syntax error at or near \"SELECT\"")}
+
+	_, _, message := call(t, auth, users, http.MethodPost, "/users", "", jsonType, `{"username":"alice","password":"correct horse battery","email":"a@b.com"}`)
+	if strings.Contains(message, "pq:") || strings.Contains(message, "SELECT") {
+		t.Errorf("internal error leaked the detail: %q", message)
+	}
+}
+
+func TestUnknownRouteAndMethod(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{}
+
+	if code, errCode, _ := call(t, auth, users, http.MethodGet, "/nope", "", "", ""); code != http.StatusNotFound || errCode != "route_not_found" {
+		t.Errorf("unknown path = %d %s, want 404 route_not_found", code, errCode)
+	}
+	if code, errCode, _ := call(t, auth, users, http.MethodGet, "/auth/login", "", "", ""); code != http.StatusMethodNotAllowed || errCode != "method_not_allowed" {
+		t.Errorf("wrong method = %d %s, want 405 method_not_allowed", code, errCode)
+	}
+	if code, errCode, _ := call(t, auth, users, http.MethodPost, "/users/me", "", jsonType, "{}"); code != http.StatusMethodNotAllowed || errCode != "method_not_allowed" {
+		t.Errorf("POST /users/me = %d %s, want 405 method_not_allowed", code, errCode)
+	}
+}
+
+// TestMethodNotAllowedKeepsAllow pins that wrapping the stdlib 405 keeps the
+// Allow header it advertises.
+func TestMethodNotAllowedKeepsAllow(t *testing.T) {
+	auth, users := &stubAuth{}, &stubUsers{}
+
+	rec := httptest.NewRecorder()
+	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+
+	if got := rec.Header().Get("Allow"); got != "POST" {
+		t.Errorf("Allow = %q, want POST", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+}
+
+func TestSuccessResponsesHaveNoEnvelope(t *testing.T) {
+	auth := &stubAuth{userID: uuid.New()}
+	users := &stubUsers{me: model.UserResponse{Username: "alice", Role: model.RoleUser, Status: model.StatusActive}}
+
+	rec := httptest.NewRecorder()
+	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users/me", nil))
+
+	if strings.Contains(rec.Body.String(), `"error"`) {
+		t.Errorf("success body carries an envelope: %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	if !strings.Contains(rec.Body.String(), `"username":"alice"`) {
+		t.Errorf("body = %s, want the user view", rec.Body.String())
+	}
+}

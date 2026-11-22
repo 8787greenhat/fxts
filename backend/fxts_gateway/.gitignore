@@ -1,0 +1,21 @@
+# Local secrets. .env is the only file that carries real keys.
+.env
+.env.*
+!.env.example
+
+# Built binaries.
+/bin/
+/server
+/fxts-gateway
+fxts-server
+
+# Test and coverage output.
+*.test
+coverage.out
+coverage.html
+
+# Editors and OS cruft.
+.DS_Store
+*.swp
+.idea/
+.vscode/
