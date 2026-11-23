@@ -1,0 +1,123 @@
+# Glossary
+
+The vocabulary this service uses. Code, tests, docs and issue titles use these
+words for these meanings — not synonyms. Where a term is defined by the wire
+contract rather than by us, it says so.
+
+## Trading
+
+**Command** — one Command Envelope on a command topic, with exactly one
+`command_type`. A command is an instruction to change state, not a question. Every
+command is answered by exactly one event on `fx.trades`.
+
+**Event** — the status message `fx.trades` carries about one command: `OK`,
+`REJECTED` or `FAILED`, with `command_id` echoed back. An event describes what
+happened to a command; it is not the durable record of the trade, the Postgres row
+is.
+
+**Account** — a trading account owned by one `user_id`, identified by a
+caller-supplied `account_id`. Holds `balance` and `quota`, and may hold open
+orders. Soft-deleted, never hard-deleted.
+
+**Balance** — the operator's number plus realized PnL. Opening a position does not
+move it: margin is collateral, not a fee. May go negative when an operator
+withdraws more than the account holds.
+
+**Quota** — free margin: `balance` minus the margin still locked by open orders.
+`PLACE_ORDER` is checked against quota and only ever moves quota. Stored rather
+than summed per order, because the check is on the hot path.
+
+**Margin** — collateral an open order locks: `price × amount / 10`, where the price
+is the ask for a BUY and the bid for a SELL. Recorded on the order row so a close
+releases exactly what was taken rather than recomputing it from a price that has
+moved.
+
+**Amount** — the size of an order in integer units, greater than zero and at most
+`money.MaxAmount` (1e9). Not money, so never a decimal.
+
+**Order** — an open position, created by `PLACE_ORDER`. `status` is `OPEN` or
+`CLOSED`, and that status is the close-once guard: a `CLOSED` order can never be
+closed again.
+
+**Close** — the record of one position being closed, one row per order. Carries the
+realized PnL (`balance_change`) — the PnL and nothing else, because the margin went
+back to quota, not to balance.
+
+**Realized PnL** — the move between the price the order opened at and the price it
+closed at, times the amount, inverted for a short. This is the only thing a close
+adds to balance.
+
+**Source** — who sent a command: `USER` or `RISK_ENGINE`. `FORCE_CLOSE` is only
+honored from `RISK_ENGINE`; the two close commands otherwise share one code path and
+one arithmetic, so they differ only in authorization.
+
+**Quote** — the freshest bid/ask the process holds for one symbol, stamped by the
+producer. A quote older than `QUOTE_MAX_AGE` is not a stale price to trade on, it is
+no price at all: `QUOTE_STALE`.
+
+## Reliability
+
+**Idempotency key** — the primary key of the row a command writes: `account_id`,
+`order_id` or `close_id`. All three are caller-supplied UUIDv7s, so a redelivered
+command collides with the row it already wrote instead of writing a second one. The
+service never mints an id.
+
+**Replay** — a command arriving again after it already succeeded. A replay answers
+`OK` with the stored row, never a conflict and never a recomputation at a moved
+price.
+
+**Redelivery** — a broker delivering messages whose offset commit never landed.
+Routine, not an error: the natural keys absorb it.
+
+**Dead letter** — a message we cannot interpret at all: unparseable JSON, or a
+`command_type` we do not know. Parked on `<topic>.dlq` and acknowledged, because a
+partition must never stall on garbage. A business rejection is not a dead letter —
+it gets an event.
+
+**Rollback** — a batch transaction that a guard refused, in whole. A batch cannot
+answer per item, so it rolls back and every item is replayed individually.
+
+**Drain** — replaying a rolled-back batch one item at a time, in arrival order, so
+per-account event ordering survives the rollback and each item gets its own
+diagnosis.
+
+**Guard** — the condition a command must satisfy to apply, evaluated in SQL after
+the row lock is held: account exists and is `ACTIVE`, quota covers the margin, order
+is `OPEN`, account has no open orders when being deleted. A guard failure is a
+business answer, never a retry.
+
+**Infra failure** — a database error that replaying can plausibly fix: serialization
+(`40001`), deadlock (`40P01`), connection loss. Retried with jittered backoff; after
+`RETRY_ATTEMPTS` the command is answered `FAILED`. Kept distinct from a guard
+failure precisely because retrying a guard failure is pointless.
+
+**Flush** — one batch's work in one partition worker: places, then closes, then
+account commands, each in its own transaction. Ordering matters: a close whose order
+was created in the same flush must be able to see it.
+
+**Partition worker** — one engine consuming one partition of one command topic. The
+unit of concurrency; every worker has its own queue, its own transactions and its
+own view of what it answered.
+
+**Pre-check** — the in-memory account cache consulted before a command reaches the
+database. Optimistic and one-directional: a stale entry can only refuse a command
+the database would have accepted. The database is the authority for every decision.
+
+**Broadcast** — how `fx.quotes` is consumed: every instance receives every quote
+message, because a close must be priced from a price this process saw. Command
+topics are the opposite — partitioned across instances.
+
+## Deliberately not in this vocabulary
+
+**Fee**, **commission**, **slippage** — the service has no such concept: opening a
+position locks margin and moves nothing else.
+
+**Margin call** — there is none. Balance and quota may go negative and nothing is
+clamped; the risk engine decides, and says so with a `FORCE_CLOSE`.
+
+**Ledger** — there is no ledger table. Idempotency comes from the natural keys of
+the rows a command writes.
+
+**User validation** — `user_id` is carried, stored and never checked against
+anything: trading has no `users` table and does not know what a valid user is. See
+`docs/adr/0009-trading-owns-its-database-and-never-validates-a-user.md`.

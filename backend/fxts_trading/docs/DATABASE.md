@@ -1,0 +1,192 @@
+# Database
+
+Trading's own PostgreSQL. One database, three tables, owned entirely by this
+service. The column definitions live in `internal/repo/schema.sql` — that file is
+the schema and is applied on every start (ADR-0007). This document explains what the
+columns *mean*, why the types are what they are, and what to look at when something
+looks wrong.
+
+## Ownership
+
+| | |
+|---|---|
+| Container | `fxts-trading-postgres`, `postgres:17` |
+| Host/port | `127.0.0.1:5433` locally, its own volume, its own credentials |
+| Database | `fxts_trading` |
+| DSN | `DATABASE_URL`, no default — e.g. `postgres://fxts:fxts@127.0.0.1:5433/fxts_trading?sslmode=disable` |
+| Pool | `DB_MAX_CONNS`, default 16 |
+
+This is not the gateway's database and must not become one. There is no `users`
+table here, and no foreign key that reaches outside these three tables: `user_id` is
+an opaque owner label that trading stores and never validates (ADR-0009).
+
+## Tables
+
+### `accounts`
+
+One row per trading account. `account_id` is the caller's UUIDv7, and it is the
+idempotency key for `CREATE_ACCOUNT`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `account_id` | `uuid` PK | Caller-supplied. Never minted here. |
+| `user_id` | `uuid` | Opaque owner label. Indexed, never validated. |
+| `balance` | `numeric(38,10)` | The operator's number plus realized PnL. |
+| `quota` | `numeric(38,10)` | Free margin: balance minus the margin still locked by open orders. |
+| `status` | `text` | `ACTIVE` or `DELETED`. Soft delete; the row is never removed. |
+| `created_at`, `updated_at` | `bigint` | Unix nanoseconds, from the command envelope. |
+
+`balance` and `quota` may both go negative. An operator can withdraw more than an
+account holds, and trading neither clamps nor margin-calls — the risk engine decides
+and says so with a `FORCE_CLOSE`.
+
+`quota` is stored rather than recomputed from open orders because the check is on the
+hot path: every order asks whether quota covers its margin, and summing open margins
+per order would make that a read over a growing set. The cost is that the two columns
+must be maintained together, which is why every test that moves money asserts the
+invariant below.
+
+### `orders`
+
+One row per open position, created by `PLACE_ORDER`. `order_id` is the caller's
+UUIDv7 and the idempotency key.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `order_id` | `uuid` PK | Caller-supplied. |
+| `account_id` | `uuid` FK → `accounts` | Which account holds it. |
+| `symbol` | `text` | 6-9 uppercase letters. |
+| `side` | `text` | `BUY` or `SELL`. |
+| `amount` | `bigint` | Integer units, `> 0` and `<= 1000000000`. Not money. |
+| `order_quote` | `numeric(38,10)` | The price it opened at: ask for a BUY, bid for a SELL. |
+| `margin` | `numeric(38,10)` | Collateral locked at open: `price × amount / 10`. |
+| `status` | `text` | `OPEN` or `CLOSED`. This is the close-once guard. |
+| `created_at`, `updated_at` | `bigint` | Envelope timestamp of the `PLACE_ORDER` that created the row. |
+
+`margin` is stored so a close releases exactly what was taken instead of recomputing
+it from a price that has moved since.
+
+### `closes`
+
+One row per closed position. `close_id` is the caller's UUIDv7 and the idempotency
+key; `order_id` is unique, which is the second close-once guard.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `close_id` | `uuid` PK | Caller-supplied. |
+| `order_id` | `uuid` UNIQUE FK → `orders` | One close per order, enforced here and not only by the status guard, so a bug in the guard cannot double-credit an account. |
+| `account_id` | `uuid` FK → `accounts` | |
+| `symbol` | `text` | Redundant with `orders.symbol`, kept for audit. |
+| `amount` | `bigint` | Redundant with `orders.amount` on purpose: it is what was credited. |
+| `close_quote` | `numeric(38,10)` | The price it closed at: ask for a long, bid for a short. |
+| `balance_change` | `numeric(38,10)` | Realized PnL, and the only thing this close moved in balance. The margin is not in it — the margin went back to quota. |
+| `source` | `text` | `USER` or `RISK_ENGINE`: who asked for the close. |
+| `created_at` | `bigint` | Envelope timestamp of the close command. |
+
+## The invariant
+
+```
+quota = balance − Σ(margin of orders with status = 'OPEN')      for every account
+```
+
+Every path that moves money maintains both columns in the same transaction, and every
+integration test asserts this afterwards. To check it in a live database:
+
+```sql
+SELECT a.account_id, a.balance, a.quota,
+       coalesce(sum(o.margin) FILTER (WHERE o.status = 'OPEN'), 0) AS locked
+  FROM accounts a
+  LEFT JOIN orders o ON o.account_id = a.account_id
+ GROUP BY a.account_id, a.balance, a.quota
+HAVING a.quota <> a.balance - coalesce(sum(o.margin) FILTER (WHERE o.status = 'OPEN'), 0);
+```
+
+No rows is the only acceptable answer. A row here means a transaction moved one
+column and not the other, which is a bug in this service, not a state to reconcile.
+
+## Types, and why
+
+**Money is `numeric(38,10)`, never a float.** 10 fixed decimals, exact decimal
+storage, matching `shopspring/decimal` coefficient-and-exponent on the wire so
+nothing rounds on the way in (ADR-0006). A price at 5 decimals times an integer amount
+divided by 10 is at most 6 decimals, and a realized PnL is at most 5, so the scale is
+above everything the wire can produce. The one place Postgres can round is an
+operator-supplied `balance` or `delta` carrying more than 10 decimals.
+
+**Timestamps are `bigint` Unix nanoseconds, not `timestamptz`.** They come from the
+command envelope and must compare exactly with the timestamps on the wire; a
+`timestamptz` round trip normalizes them and would break "the row carries the time the
+sender stamped". `updated_at` on a write is this process's clock, not the envelope's,
+because it records when we applied rather than when it was asked.
+
+This is a deliberate divergence from `fxts_gateway`, which uses `timestamptz` for its
+own tables. The two services do not share a database, and their timestamps answer
+different questions: the gateway's are wall-clock audit times, ours are wire values
+that must survive a round trip unchanged.
+
+**UUIDs are `uuid` columns.** Go uses the stdlib `uuid` package, matching the gateway;
+pgx has no UUID codec, so `internal/repo` converts at the boundary with
+`uuidArg`/`uuidArgs`/`uuidOf` and `pgtype.UUID`.
+
+## Indexes
+
+| Index | For |
+|---|---|
+| `accounts_user_id` on `(user_id)` | An operator listing one user's accounts. Several accounts per user is expected. |
+| `orders_account_status` on `(account_id, status)` | The delete guard ("does this account still hold positions?") and the view of one account's open positions. |
+| `closes(order_id)` UNIQUE | The close-once guard, and the replay lookup: a redelivered close finds its row by `order_id`. |
+| `closes_account_id` on `(account_id)` | One account's close history. |
+
+## Constraints are load-bearing
+
+The CHECK constraints and the unique index are the last line of defence, not
+decoration: `orders.status IN ('OPEN','CLOSED')`, `closes.order_id UNIQUE`,
+`amount > 0 AND amount <= 1000000000`, `margin > 0`, `order_quote > 0`,
+`close_quote > 0`, `source IN ('USER','RISK_ENGINE')`.
+
+A constraint violation from a bug in the application is surfaced by the drain as a
+business rejection — never retried as an infrastructure error — so a bug fails one
+command and not a whole batch after a retry storm.
+
+## Concurrency
+
+Postgres is the serialization point (ADR-0002). The rules that keep it that way:
+
+- **Lock order is fixed**: the account row first, then the order row, and account ids
+  sorted before any row is touched. The batch path and the one-at-a-time drain take
+  them in the same order, because two paths acquiring the same rows in opposite orders
+  is exactly how `40P01` appears under load.
+- **Isolation is the default `READ COMMITTED`.** Guards are written as conditional
+  statements or re-read under `FOR UPDATE`, so PostgreSQL re-checks them after the
+  lock and sees the competing transaction's committed value. Serializable would cost
+  more than it buys.
+- **`TX_TIMEOUT`** bounds one batch transaction (default 5s). A transaction that blows
+  it is rolled back and the batch is drained item by item.
+
+`DB_MAX_CONNS` bounds the pool. Raise it together with the number of partition
+workers, or workers queue on the pool instead of on the broker;
+`fxts_db_acquire_waits_total` tells you which is happening, and `fxts_db_connections`
+shows what the pool is holding.
+
+## What is deliberately not here
+
+- **No `users` table.** Trading does not know what a valid user is, and does not
+  pretend to (ADR-0009).
+- **No ledger or dedupe table.** Idempotency comes from the natural keys of the rows a
+  command writes (ADR-0001), so there is no extra write on the hot path and nothing to
+  compact.
+- **No events table.** `fx.trades` is the notification; the rows are the record. A
+  consumer that lost an event reconstructs the outcome from `orders` and `closes`
+  using the ids its commands supplied (ADR-0008).
+- **No quotes table.** Prices arrive on `fx.quotes` and live in memory only. A close
+  stores the price it used, so quotes are never needed retrospectively.
+- **No per-symbol leverage.** Leverage is fixed at 10 in code. Per-symbol leverage
+  would need a symbols table and a decision about who owns it.
+
+## Retention
+
+Nothing deletes rows. `accounts` and `orders` are permanently the current state;
+`closes` is permanently the history. Soft delete means an account is queryable after
+deletion, which is what an audit needs. Growth is bounded by the number of positions
+ever opened, so a long-lived deployment will want a retention decision for `closes`
+before it needs one — that decision belongs in a new ADR, and no deletion exists yet.

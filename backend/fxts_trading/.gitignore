@@ -1,0 +1,22 @@
+# Local secrets and local configuration. .env is the only file that carries real
+# connection strings.
+.env
+.env.*
+!.env.example
+
+# Built binaries.
+/bin/
+/tradingd
+/loadgen
+fxts-trading
+
+# Test and coverage output.
+*.test
+coverage.out
+coverage.html
+
+# Editors and OS cruft.
+.DS_Store
+*.swp
+.idea/
+.vscode/

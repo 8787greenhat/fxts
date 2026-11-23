@@ -1,0 +1,619 @@
+package exec
+
+import (
+	"context"
+	"errors"
+	"math/rand"
+	"sync/atomic"
+	"time"
+
+	"fxts_trading/internal/broker"
+	"fxts_trading/internal/logger"
+	"fxts_trading/internal/metrics"
+	"fxts_trading/internal/model"
+	"fxts_trading/internal/quote"
+	"fxts_trading/internal/state"
+)
+
+// Engine is one partition worker: it validates and prices incoming commands,
+// batches them, applies them transactionally, publishes status events, and
+// acknowledges exactly the messages whose work is durable.
+//
+// One Engine per assigned Kafka partition, one per Pulsar subscription. A blocked
+// Handle stops that partition's polling without touching any other partition, and
+// a batch that has to drain stops intake for its own partition only.
+type Engine struct {
+	Applier  Applier
+	Producer broker.Producer
+	Quotes   *quote.Cache
+	Accounts *state.Cache
+
+	// Topic is the command topic this engine serves. Poison messages go to
+	// <Topic>.dlq.
+	Topic  string
+	Trades string
+
+	MaxMsgs     int
+	MaxAge      time.Duration
+	Retries     int
+	TxTimeout   time.Duration
+	QuoteMaxAge time.Duration
+	CmdMaxAge   time.Duration
+	CmdMaxSkew  time.Duration
+
+	// ShutdownBudget is how long the engine gets to finish what it has already
+	// read after intake stops. Work we acknowledged nothing for is left for the
+	// next owner of the partition; work we read must still be answered.
+	ShutdownBudget time.Duration
+
+	queue chan unit
+}
+
+type unit struct {
+	item Item
+	job  *job
+}
+
+// job tracks the messages delivered together. Commit fires once every message in
+// the job has been resolved — committed, refused, or dead-lettered.
+type job struct {
+	b    broker.Job
+	left int32
+}
+
+// NewEngine returns an engine with its queue sized at ten batches of headroom:
+// enough that one slow transaction does not stall the poller immediately, small
+// enough that a stalled partition cannot hoard work.
+func NewEngine(e Engine) *Engine {
+	cap := 10 * e.MaxMsgs
+	if cap <= 0 {
+		cap = 1000
+	}
+	e.queue = make(chan unit, cap)
+	return &e
+}
+
+// Handle is the broker.Handler for this engine. It blocks when the queue is full,
+// which is the backpressure path: the broker stops fetching this partition and lag
+// grows instead of memory.
+func (e *Engine) Handle(ctx context.Context, b broker.Job) error {
+	j := &job{b: b, left: int32(len(b.Msgs))}
+	for _, m := range b.Msgs {
+		item, immediate, poison := e.prepare(m)
+		switch {
+		case poison != nil:
+			e.deadLetter(ctx, m, *poison)
+			e.resolve(ctx, j)
+		case immediate != nil:
+			e.publish(ctx, []model.Event{*immediate})
+			e.resolve(ctx, j)
+		default:
+			select {
+			case e.queue <- unit{item: item, job: j}:
+			case <-ctx.Done():
+				// Everything unresolved in this job stays unacked; whoever owns the
+				// partition next gets it.
+				return ctx.Err()
+			}
+		}
+		metrics.QueueDepth.WithLabelValues(b.Topic).Set(float64(len(e.queue)))
+	}
+	return nil
+}
+
+// Run flushes batches until ctx is cancelled, then finishes what it has already
+// read under a budget of its own.
+//
+// A batch runs on a context detached from ctx, because cancelling the process must
+// not abort a transaction that could still commit: the alternative is answering
+// every command in it FAILED for a reason the sender cannot act on. TxTimeout
+// bounds each attempt, so a wedged database cannot make a flush last forever.
+// Work still outstanding when the budget runs out stays unacknowledged, so the
+// next owner of the partition reads it again.
+func (e *Engine) Run(ctx context.Context) error {
+	batch := make([]unit, 0, e.MaxMsgs)
+	var oldest time.Time
+	timer := time.NewTimer(e.MaxAge)
+	defer timer.Stop()
+
+	budget := e.ShutdownBudget
+	if budget <= 0 {
+		budget = defaultShutdownBudget
+	}
+
+	// stranded counts messages a flush could not acknowledge. They are gone from
+	// the batch but still unread by anyone, which is what the shutdown warning
+	// reports.
+	var stranded int
+
+	// flush applies the batch under a deadline of its own and reports whether the
+	// messages in it were acknowledged.
+	flush := func(within time.Duration) bool {
+		if len(batch) == 0 {
+			return true
+		}
+		metrics.BatchSize.Observe(float64(len(batch)))
+		if !oldest.IsZero() {
+			metrics.BatchAge.Observe(time.Since(oldest).Seconds())
+		}
+
+		at, cancel := context.WithTimeout(context.Background(), within)
+		defer cancel()
+
+		e.flush(at, batch)
+		acknowledged := at.Err() == nil
+		if !acknowledged {
+			stranded += len(batch)
+		}
+
+		batch = batch[:0]
+		oldest = time.Time{}
+		metrics.QueueDepth.WithLabelValues(e.Topic).Set(float64(len(e.queue)))
+		return acknowledged
+	}
+
+	for {
+		select {
+		case u := <-e.queue:
+			if len(batch) == 0 {
+				oldest = time.Now()
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(e.MaxAge)
+			}
+			batch = append(batch, u)
+			if len(batch) >= e.MaxMsgs {
+				flush(budget)
+			}
+		case <-timer.C:
+			flush(budget)
+			timer.Reset(e.MaxAge)
+		case <-ctx.Done():
+			// Intake stopped. Answer everything already read, spending the budget
+			// as it goes, and stop the moment there is no budget left.
+			left := budget
+			for {
+				if len(batch) == 0 {
+					for len(e.queue) > 0 && len(batch) < e.MaxMsgs {
+						batch = append(batch, <-e.queue)
+					}
+					if len(batch) == 0 {
+						return ctx.Err()
+					}
+				}
+				if left <= 0 {
+					break
+				}
+				started := time.Now()
+				acknowledged := flush(left)
+				left -= time.Since(started)
+				if !acknowledged {
+					break
+				}
+			}
+			logger.L.Warn("shutdown budget exhausted, leaving work unacknowledged",
+				"topic", e.Topic, "items", stranded+len(batch)+len(e.queue))
+			return ctx.Err()
+		}
+	}
+}
+
+// defaultShutdownBudget is how long a worker gets to answer commands it has
+// already read once intake stops. It is the same window the process gives itself,
+// so a worker cannot be the thing that makes the process get SIGKILLed.
+const defaultShutdownBudget = 10 * time.Second
+
+// prepare validates a message and returns either a ready-to-apply item, an
+// immediate rejection event, or a dead-letter reason.
+func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
+	now := time.Now()
+	// Without a broker timestamp there is no honest start for the latency
+	// histogram, so arrival time stands in.
+	published := m.PublishTime
+	if published.IsZero() {
+		published = now
+	}
+
+	cmd, err := model.ParseEnvelope(m.Value)
+	if err != nil {
+		// VALIDATION means unparseable: we cannot even name the command, so there
+		// is nothing to answer, and it goes to the DLQ. UNKNOWN_COMMAND is not a
+		// client error — the sender may be newer than we are — so echoing a
+		// rejection downstream would teach a wrong lesson. Both are dead-lettered.
+		r := asReject(err)
+		return Item{}, nil, &r
+	}
+
+	item := Item{Command: cmd, Kind: KindForCommand(cmd.CommandType), Published: published}
+
+	if err := cmd.CheckAge(e.CmdMaxAge, e.CmdMaxSkew, now); err != nil {
+		// The payload may be unreadable, so the event may not know the account.
+		return e.reject(item, asReject(err))
+	}
+
+	switch item.Kind {
+	case KindPlace:
+		p, err := model.ParsePlaceOrder(cmd.Payload)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Account, item.OrderID = p.AccountID, p.OrderID
+		item.UserID, item.Symbol, item.Side, item.Amount = p.UserID, p.Symbol, p.Side, p.Amount
+
+		q, err := e.quoteAt(item.Symbol, now)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Price = p.OpenPrice(q)
+		item.Margin = p.Margin(item.Price)
+		if !item.Margin.IsPositive() {
+			return e.reject(item, model.Rejectf(model.CodeValidation, "margin computed to %s", item.Margin))
+		}
+
+		// Optimistic pre-check. A stale cache entry can only refuse a command the
+		// database would have accepted; it can never accept one it would refuse.
+		if a, ok := e.Accounts.Get(item.Account); ok {
+			if a.Deleted {
+				return e.reject(item, model.Rejectf(model.CodeAccountDeleted, "account %s is deleted", item.Account))
+			}
+			if a.Quota.LessThan(item.Margin) {
+				return e.reject(item, model.Rejectf(model.CodeInsufficientQuota,
+					"cached quota %s below margin %s", a.Quota, item.Margin))
+			}
+		}
+		return item, nil, nil
+
+	case KindClose:
+		p, err := model.ParseCloseOrder(cmd.Payload)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Account, item.CloseID, item.OrderID = p.AccountID, p.CloseID, p.OrderID
+		// Authorization: only the risk engine may close a position its user did
+		// not ask to close. Checked after the payload so the rejection can name
+		// the account.
+		if cmd.CommandType == model.ForceClose && cmd.Source != model.SourceRiskEngine {
+			return e.reject(item, model.Rejectf(model.CodeValidation,
+				"FORCE_CLOSE requires source %s, got %q", model.SourceRiskEngine, cmd.Source))
+		}
+		// No quote check here: a close payload carries only order_id, and the
+		// symbol — hence the price — lives on the order row. The transaction reads
+		// the row and asks for the quote at that moment, so a stale price is
+		// rejected inside the transaction and answered by the drain.
+		return item, nil, nil
+
+	case KindCreate:
+		p, err := model.ParseCreateAccount(cmd.Payload)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Account, item.UserID, item.Balance = p.AccountID, p.UserID, p.Balance
+		return item, nil, nil
+
+	case KindUpdate:
+		p, err := model.ParseUpdateBalance(cmd.Payload)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Account, item.UserID, item.Delta = p.AccountID, p.UserID, p.Delta
+		return item, nil, nil
+
+	case KindDelete:
+		p, err := model.ParseDeleteAccount(cmd.Payload)
+		if err != nil {
+			return e.reject(item, asReject(err))
+		}
+		item.Account, item.UserID = p.AccountID, p.UserID
+		return item, nil, nil
+	}
+
+	r := model.Rejectf(model.CodeUnknownCommand, "unhandled command_type %q", cmd.CommandType)
+	return Item{}, nil, &r
+}
+
+// quoteAt is the freshness rule: the newest quote we hold must not be older than
+// QuoteMaxAge. It is also what the repository calls mid-transaction for a close.
+func (e *Engine) quoteAt(symbol string, now time.Time) (model.Quote, error) {
+	q, ok := e.Quotes.Get(symbol)
+	if !ok {
+		metrics.ObserveReject(model.CodeNoQuote)
+		return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", symbol)
+	}
+	if age := now.Sub(time.Unix(0, q.Timestamp)); age > e.QuoteMaxAge {
+		metrics.ObserveReject(model.CodeQuoteStale)
+		return model.Quote{}, model.Rejectf(model.CodeQuoteStale,
+			"quote for %s is %s old", symbol, age.Round(time.Millisecond))
+	}
+	return q, nil
+}
+
+// QuoteAt returns the freshness-checked lookup for one flush. The timestamp is
+// fixed at the start of the flush so every item in a batch is priced against the
+// same notion of "now".
+func (e *Engine) QuoteAt(now time.Time) QuoteAt {
+	return func(symbol string, _ time.Time) (model.Quote, error) {
+		return e.quoteAt(symbol, now)
+	}
+}
+
+func (e *Engine) reject(item Item, r model.Reject) (Item, *model.Event, *model.Reject) {
+	metrics.ObserveReject(r.Code)
+	ev := outcomeEvent(Outcome{Item: item, Status: model.StatusRejected, Code: r.Code, Err: r})
+	return item, &ev, nil
+}
+
+// flush resolves a batch: places first, then closes, then account commands, each
+// in its own transaction. Ordering places before closes matters — a close whose
+// order was created in the same batch has to be able to see it.
+func (e *Engine) flush(ctx context.Context, batch []unit) {
+	var places, closes, accounts []Item
+	for _, u := range batch {
+		switch u.item.Kind {
+		case KindPlace:
+			places = append(places, u.item)
+		case KindClose:
+			closes = append(closes, u.item)
+		default:
+			accounts = append(accounts, u.item)
+		}
+	}
+
+	at := e.QuoteAt(time.Now())
+	var outcomes []Outcome
+	if len(places) > 0 {
+		outcomes = append(outcomes, e.runGroup(ctx, places, func(ctx context.Context, items []Item) ([]Outcome, error) {
+			return e.Applier.ApplyPlace(ctx, items)
+		})...)
+	}
+	if len(closes) > 0 {
+		outcomes = append(outcomes, e.runGroup(ctx, closes, func(ctx context.Context, items []Item) ([]Outcome, error) {
+			return e.Applier.ApplyClose(ctx, items, at)
+		})...)
+	}
+	if len(accounts) > 0 {
+		outcomes = append(outcomes, e.runGroup(ctx, accounts, func(ctx context.Context, items []Item) ([]Outcome, error) {
+			return e.Applier.ApplyAccount(ctx, items)
+		})...)
+	}
+
+	// The answer is the only thing a caller still wants from a batch that blew its
+	// budget, so it gets a short window of its own rather than an expired context.
+	pubCtx := ctx
+	if pubCtx.Err() != nil {
+		var cancel context.CancelFunc
+		pubCtx, cancel = context.WithTimeout(context.Background(), answerGrace)
+		defer cancel()
+	}
+	e.publishOutcomes(pubCtx, outcomes)
+
+	if ctx.Err() != nil {
+		// The batch ran out of the budget it was given, so nothing in it is
+		// acknowledged: the messages are still unacknowledged and whoever reads
+		// them next answers them.
+		logger.L.Warn("flush out of budget, messages left unacknowledged",
+			"topic", e.Topic, "items", len(batch), "err", ctx.Err())
+		return
+	}
+	for _, u := range batch {
+		e.resolve(ctx, u.job)
+	}
+}
+
+// answerGrace is how long an event is given to reach fx.trades after the work
+// behind it has already run out of time.
+const answerGrace = 2 * time.Second
+
+// runGroup applies a group in one transaction, retrying infrastructure errors and
+// falling back to the one-by-one drain when the batch is rolled back.
+func (e *Engine) runGroup(ctx context.Context, items []Item, apply func(context.Context, []Item) ([]Outcome, error)) []Outcome {
+	start := time.Now()
+	var lastErr error
+	for attempt := 0; attempt < e.Retries; attempt++ {
+		tctx, cancel := context.WithTimeout(ctx, e.TxTimeout)
+		outcomes, err := apply(tctx, items)
+		cancel()
+		if err == nil {
+			metrics.TxDuration.Observe(time.Since(start).Seconds())
+			return outcomes
+		}
+		lastErr = err
+		if errors.Is(err, ErrRollback) {
+			// A guard refused something. Retrying cannot change the outcome; the
+			// drain finds each item's own reason.
+			break
+		}
+		if !IsInfra(err) {
+			break
+		}
+		if attempt == e.Retries-1 {
+			break
+		}
+		metrics.InfraRetries.Inc()
+		if !sleepCtx(ctx, backoff(attempt)) {
+			return failedAll(items, err)
+		}
+	}
+
+	logger.L.Warn("batch rolled back", "topic", e.Topic, "size", len(items), "err", lastErr)
+	metrics.BatchRollbacks.Inc()
+	return e.drain(ctx, items)
+}
+
+// drain replays a rolled-back batch one item at a time, in arrival order, so a
+// per-account command sequence keeps its order in fx.trades even after a rollback.
+func (e *Engine) drain(ctx context.Context, items []Item) []Outcome {
+	metrics.DrainItems.Add(float64(len(items)))
+	at := e.QuoteAt(time.Now())
+	out := make([]Outcome, 0, len(items))
+	for _, item := range items {
+		out = append(out, e.drainOne(ctx, item, at))
+	}
+	return out
+}
+
+func (e *Engine) drainOne(ctx context.Context, item Item, at QuoteAt) Outcome {
+	var lastErr error
+	for attempt := 0; attempt < e.Retries; attempt++ {
+		tctx, cancel := context.WithTimeout(ctx, e.TxTimeout)
+		o, err := e.Applier.ApplyOne(tctx, item, at)
+		cancel()
+		if err == nil {
+			return o
+		}
+		lastErr = err
+		if !IsInfra(err) {
+			return Failed(item, err)
+		}
+		if attempt == e.Retries-1 {
+			break
+		}
+		metrics.InfraRetries.Inc()
+		if !sleepCtx(ctx, backoff(attempt)) {
+			return Failed(item, err)
+		}
+	}
+	metrics.InfraFailures.Inc()
+	return Failed(item, lastErr)
+}
+
+func failedAll(items []Item, err error) []Outcome {
+	out := make([]Outcome, 0, len(items))
+	for _, item := range items {
+		out = append(out, Failed(item, err))
+	}
+	return out
+}
+
+func (e *Engine) publishOutcomes(ctx context.Context, outcomes []Outcome) {
+	events := make([]model.Event, 0, len(outcomes))
+	for _, o := range outcomes {
+		switch o.Status {
+		case model.StatusOK:
+			metrics.ObserveAccept(o.Item.Command.CommandType)
+			// The SLO is written against this number: broker publish time to the
+			// answer, which includes queue lag no in-process timer can show.
+			metrics.CommandLatency.Observe(time.Since(o.Item.Published).Seconds())
+		case model.StatusRejected:
+			metrics.ObserveReject(o.Code)
+		}
+		events = append(events, outcomeEvent(o))
+	}
+	e.publish(ctx, events)
+}
+
+// publish sends every event once. A failure is logged and counted, never retried:
+// the row in Postgres is the durable record, so a consumer can always recover the
+// outcome by reading the database.
+func (e *Engine) publish(ctx context.Context, events []model.Event) {
+	if len(events) == 0 {
+		return
+	}
+	msgs := make([]broker.Message, 0, len(events))
+	for _, ev := range events {
+		msgs = append(msgs, broker.Message{
+			Topic:   e.Trades,
+			Key:     ev.AccountID,
+			Value:   ev.Marshal(),
+			Headers: map[string]string{"command_id": ev.CommandID.String()},
+		})
+	}
+	if err := e.Producer.Produce(ctx, msgs); err != nil {
+		metrics.ProduceFailures.Add(float64(len(msgs)))
+		logger.L.Error("produce failed, events dropped",
+			"topic", e.Trades, "count", len(msgs), "err", err)
+	}
+}
+
+// deadLetter parks a poison message on <Topic>.dlq.
+func (e *Engine) deadLetter(ctx context.Context, m broker.Message, r model.Reject) {
+	DeadLetter(ctx, e.Producer, m, r)
+}
+
+// DeadLetter parks a poison message on <Topic>.dlq. The message is acked either
+// way: a partition must never stall on garbage, and if the DLQ publish itself
+// fails the payload is logged rather than retried forever.
+//
+// It is exported so the quote consumer can use the same path as the command
+// engines without going through an Engine.
+func DeadLetter(ctx context.Context, p broker.Producer, m broker.Message, r model.Reject) {
+	err := p.Produce(ctx, []broker.Message{{
+		Topic: m.Topic + ".dlq",
+		Key:   m.Key,
+		Value: m.Value,
+		Headers: map[string]string{
+			"error_code":   string(r.Code),
+			"error":        r.Message,
+			"source_topic": m.Topic,
+		},
+	}})
+	if err != nil {
+		logger.L.Error("dead-letter publish failed, message dropped",
+			"topic", m.Topic, "code", string(r.Code), "key", m.Key, "err", err)
+		return
+	}
+	metrics.DLQPublished.WithLabelValues(m.Topic).Inc()
+	logger.L.Warn("dead-lettered", "topic", m.Topic, "code", string(r.Code), "key", m.Key)
+}
+
+// resolve decrements a job's outstanding count and acknowledges it once everything
+// in the job is durable. Commit happens after the transaction committed, so a
+// crash in between replays the batch and the natural keys absorb the duplicates.
+func (e *Engine) resolve(ctx context.Context, j *job) {
+	if atomic.AddInt32(&j.left, -1) != 0 {
+		return
+	}
+	if err := j.b.Commit(); err != nil {
+		logger.L.Warn("commit failed, messages will be redelivered",
+			"topic", j.b.Topic, "partition", j.b.Partition, "count", len(j.b.Msgs), "err", err)
+	}
+}
+
+func asReject(err error) model.Reject {
+	var r model.Reject
+	if errors.As(err, &r) {
+		return r
+	}
+	return model.Reject{Code: model.CodeValidation, Message: err.Error()}
+}
+
+// outcomeEvent renders an outcome as an fx.trades event. Rejections and failures
+// carry no data block: the error_code is the answer.
+func outcomeEvent(o Outcome) model.Event {
+	at := time.Now()
+	switch o.Status {
+	case model.StatusOK:
+		return model.NewEvent(o.Item.Command, o.Item.Account, at, o.Data)
+	case model.StatusRejected:
+		r := model.Reject{Code: o.Code}
+		if o.Err != nil {
+			r.Message = o.Err.Error()
+		}
+		return model.RejectedEvent(o.Item.Command, o.Item.Account, at, r)
+	default:
+		return model.FailedEvent(o.Item.Command, o.Item.Account, at, o.Err)
+	}
+}
+
+// backoff is exponential with jitter: ~7ms, ~15ms, ~30ms … capped near 375ms.
+func backoff(attempt int) time.Duration {
+	d := time.Duration(1<<uint(attempt)) * 5 * time.Millisecond
+	if d > 250*time.Millisecond {
+		d = 250 * time.Millisecond
+	}
+	return d + time.Duration(rand.Int63n(int64(d)/2+1))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}

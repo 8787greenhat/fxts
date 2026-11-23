@@ -1,0 +1,159 @@
+# Architecture
+
+The shape of the system and the reasoning behind it. Nothing here duplicates the
+detail documents:
+
+| Question                                     | Where the answer is   |
+| -------------------------------------------- | --------------------- |
+| What do the words mean here?                 | `GLOSSARY.md`         |
+| What is on the wire?                         | `docs/MESSAGES.md`    |
+| What is in the database, and why those types? | `docs/DATABASE.md`   |
+| Why is a decision made this way?             | `docs/adr/0001…0009`  |
+| How do I run and measure it?                 | `README.md`           |
+
+## The shape
+
+One binary, `cmd/tradingd`, on several machines. It consumes commands, applies them
+to its own Postgres, and publishes one status event per command.
+
+```
+fx.orders ─┐
+fx.accounts ┼─► consumer ─► engine (queue → batch → flush) ─► repo (Postgres) ─► fx.trades
+fx.quotes ─┘        ▲                                             │
+                    └── quote cache (broadcast, atomic snapshot)  └─► <topic>.dlq
+```
+
+- **One engine per command-topic partition** (`internal/exec`). Each has its own
+  queue, its own transactions, its own view of what it answered. A blocked worker
+  stalls its partition and leaves the others alone.
+- **One seam to the broker** (`internal/broker`). Kafka (franz-go) and Pulsar
+  (pulsar-client-go) are both compiled in; `MQ_KIND` picks one at startup. Above the
+  seam there are no offsets, no partitions as objects, no subscription types — only
+  `Job` and `Job.Commit`.
+- **`exec` never imports `repo`.** It talks to an `Applier` interface, so the whole
+  engine is unit-testable without a database, and the integration tests are where the
+  decisions Postgres actually makes get proved.
+- **Quotes are broadcast** (every instance sees every price) and **commands are
+  partitioned** (6 partitions keyed by `account_id`). Both are contracts, so the
+  compose stack creates topics with `rpk` rather than letting auto-creation decide:
+  an auto-created topic silently has one partition, which caps throughput and puts
+  every account on one worker.
+
+## Money
+
+`shopspring/decimal` in Go, `numeric(38, 10)` in Postgres, decimal strings with
+exactly 10 decimals on the wire. No `float64` in the money path or the parse path.
+
+Two numbers per account, and mixing them up is the easiest way to get this wrong:
+
+- **balance** — the operator's number plus realized PnL.
+- **quota** — free margin: `balance − Σ(margin of OPEN orders)`.
+
+| Command                        | balance moves by                    | quota moves by              |
+| ------------------------------ | ----------------------------------- | --------------------------- |
+| `CREATE_ACCOUNT`               | `+balance`                          | `+balance`                  |
+| `UPDATE_BALANCE`               | `+delta`                            | `+delta`                    |
+| `PLACE_ORDER`                  | nothing                             | `−margin`                   |
+| `CLOSE_ORDER` / `FORCE_CLOSE`  | `+balance_change` (the PnL)         | `+balance_change + margin`  |
+
+Margin is collateral, not a fee: a place never touches balance, and a close returns
+the margin to quota — crediting it to balance as well pays the same money twice. Both
+columns may go negative. There is no clamping and no margin call, because the risk
+engine decides that and says so with a `FORCE_CLOSE`.
+
+The invariant `quota = balance − Σ(open margins)` is asserted by every test that moves
+money, and `docs/DATABASE.md` carries the SQL to check it in a live database.
+
+Leverage is fixed at 10. `amount` is integer units (> 0, ≤ 1e9), not money. A BUY
+opens and closes at the ask, a SELL at the bid.
+
+## Reliability
+
+At-least-once in both directions, with the row's own primary key as the idempotency
+key. No dedupe ledger, no transactional producer, no DLQ for failures.
+
+- Acknowledge after the transaction commits *and* after the `fx.trades` publish.
+- `account_id`, `order_id`, `close_id` are caller-supplied UUIDv7s and the service
+  never mints an id, so redelivery collides with the row it already wrote and is
+  answered `OK` from the stored row — never recomputed at a price that has moved. A
+  replay reports `data.duplicate: true` and omits the post-state it did not read.
+- A publish failure is logged, counted (`fxts_produce_failures_total`) and dropped:
+  the row is the durable record, so a lost event is recoverable from `orders` and
+  `closes` (`docs/adr/0008`).
+- Only uninterpretable messages are dead-lettered: unparseable payloads and unknown
+  `command_type`. A business rejection gets an event, not a DLQ.
+- A flush that runs out of its shutdown budget answers what it can and does not
+  acknowledge, so one command can be reported `FAILED` and then `OK` on redelivery.
+  That is in the contract (`docs/MESSAGES.md`), not a bug.
+
+## Concurrency
+
+Postgres decides. Every guard is evaluated in SQL after the row lock is held;
+partitioning is for ordering and locality, never for correctness (`docs/adr/0002`).
+
+- Lock order is fixed — account row first, then order row, account ids sorted — on
+  both the batch path and the drain path, because two paths taking the same rows in
+  opposite orders is how `40P01` appears at thousands of requests per second.
+- Isolation is the default `READ COMMITTED`. Guards are conditional statements or
+  re-reads under `FOR UPDATE`.
+- The in-memory account cache (`internal/state`, bounded LRU) is an optimistic
+  pre-check that can only refuse a command the database would have accepted. It is
+  populated only from committed post-states and dropped on partition revocation
+  (`docs/adr/0005`).
+
+## Batching and failure taxonomy
+
+A flush is three transactions in a fixed order — places, then closes, then account
+commands — so a close whose order was created in the same flush can see it. Triggers:
+`BATCH_MAX_MSGS` (100) or `BATCH_MAX_AGE` (5ms).
+
+- Guard failure and `pgx.ErrNoRows` are `exec.ErrRollback`: no retry. The batch rolls
+  back and every item is replayed individually, in arrival order, each getting its own
+  diagnosis (`ACCOUNT_NOT_FOUND` vs `ACCOUNT_DELETED`, `INSUFFICIENT_QUOTA` vs
+  `ORDER_NOT_OPEN`). A batch is an optimization, not a semantic (`docs/adr/0003`).
+- Infra errors — `40001`, `40P01`, connection loss (`exec.IsInfra`) — are retried up
+  to `RETRY_ATTEMPTS` with jittered backoff, then answered `FAILED`.
+- Close arithmetic is computed inside the transaction from the order row, because that
+  row is the only trustworthy source of the side, the amount and the price the order
+  opened at. The quote is fetched after that read, so a close cannot be priced from a
+  snapshot the engine held when the message arrived.
+
+## Conventions borrowed from `fxts_gateway`
+
+`DATABASE_URL`, `DB_MAX_CONNS`, `HOST`, `PORT`, `LOG_LEVEL`; an `internal/config`
+package of package-level variables plus `Load()`; a `log/slog` text logger; an
+idempotent `schema.sql` applied at startup (`docs/adr/0007`); `.env.example` with a
+gitignored `.env`; a `podman compose` stack. Two services set up the same way are two
+services an operator can reason about.
+
+## Where this diverges from the original spec, and why
+
+The original sketch is the source of the wire contract. These are the places it was
+wrong, incomplete, or unsafe to follow literally.
+
+| The spec said                       | What is built                        | Why                                                                    |
+| ----------------------------------- | ------------------------------------ | ---------------------------------------------------------------------- |
+| `source: "API_GATEWAY"`             | `USER` \| `RISK_ENGINE`              | The rule that matters is who may `FORCE_CLOSE`. A gateway is not a source of trading instructions; the user and the risk engine are. |
+| `"qoutes"`, symbol `EGBPUSD`        | `quotes` (accepting `qoutes` as an alias), `GBPUSD` | `EGBPUSD` was a typo. The misspelling is accepted because a producer carrying it must not be the reason a symbol looks untradeable. |
+| `CREATE_ACCOUNT` has no `account_id`| requires `account_id`                | It is the idempotency key and the partition key. Without it a replayed create makes a second account. |
+| `orders.order_side`, `closes.order_side` | `side`                          | One name for one concept across the wire and the row.                  |
+| BUY realizes `(bid − order_quote) × amount` | BUY realizes `(ask − order_quote) × amount` | The spec priced a long's exit at the bid, which is where a *short* is exited. A long closes where a long can actually close. |
+| "Cannot delete if there are orders" | only **open** orders block deletion  | Closed positions are history; refusing them would mean an account that ever traded could never be removed. |
+| `closes.order_id` non-unique        | `UNIQUE`                             | Two closes crediting one order is the money bug the whole design guards. The index makes it structurally impossible. |
+| `numeric` untyped                   | `numeric(38, 10)`                    | An exact scale is what makes "what we write is what we read back" true, which is what lets a replay report the stored row. |
+| no `status` on orders or accounts   | `orders.status OPEN\|CLOSED`, `accounts.status ACTIVE\|DELETED` | The close-once guard and the delete guard need state, and deletion has to be soft for audit. |
+| no freshness rule                   | `QUOTE_MAX_AGE`, `CMD_MAX_AGE`, `CMD_MAX_SKEW` | A stale price is not a cheap price, it is no price. Replaying a minute-old order against today's market trades a market the sender never saw. |
+| quotes consumed like commands       | broadcast to every instance          | A partitioned quote feed leaves a worker unable to price a symbol it never received (`docs/adr/0004`). |
+| `DELETE_ACCOUNT` hard delete implied| soft delete                          | Trading must be able to answer what an account was.                    |
+| `closes … ON DELETE CASCADE`        | `RESTRICT`, and nothing is ever deleted | Cascade would erase the audit record of a position because an account was removed. |
+| no dedupe rule                      | natural keys                         | The spec's flow re-publishes success messages; without keys, redelivery pays twice (`docs/adr/0001`). |
+
+## What is deliberately not here
+
+- No margin call, no clamping, no per-symbol leverage table.
+- No transactional producer, no ledger table, no retry or DLQ for business failures.
+- No `user_id` validation: trading owns its own database and has no way to know what a
+  user is (`docs/adr/0009`).
+- No retention policy for `closes`; that decision belongs in an ADR, not in code.
+- Pulsar compiles and satisfies the same `broker` contract, but it has never been run
+  on this machine — the `--profile pulsar` path is untested.
