@@ -45,3 +45,32 @@ func TestShardOfSpreadsAccounts(t *testing.T) {
 		}
 	}
 }
+
+// symbolNames is capped on purpose. A batch that carries one symbol twice gets its
+// second entry discarded as not newer, so a run configured for more symbols than exist
+// would report the cache dropping quotes when it is the generator repeating them.
+
+func TestSymbolNamesAreDistinct(t *testing.T) {
+	seen := make(map[string]bool, len(currencyPairs))
+	for _, s := range symbolNames(len(currencyPairs)) {
+		if seen[s] {
+			t.Fatalf("symbol %s appears twice in one run's symbol list", s)
+		}
+		seen[s] = true
+	}
+}
+
+func TestSymbolNamesCapped(t *testing.T) {
+	for _, want := range []int{1, 3, len(currencyPairs), len(currencyPairs) + 12, 500} {
+		got := symbolNames(want)
+		if len(got) > len(currencyPairs) {
+			t.Fatalf("symbolNames(%d) returned %d symbols, the cap is %d", want, len(got), len(currencyPairs))
+		}
+		if len(got) != min(want, len(currencyPairs)) {
+			t.Fatalf("symbolNames(%d) returned %d symbols, want %d", want, len(got), min(want, len(currencyPairs)))
+		}
+		if len(got) == 0 {
+			t.Fatalf("symbolNames(%d) returned nothing, so a run would have no price to trade", want)
+		}
+	}
+}

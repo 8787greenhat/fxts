@@ -9,7 +9,8 @@ detail documents:
 | What is on the wire?                         | `docs/MESSAGES.md`    |
 | What is in the database, and why those types? | `docs/DATABASE.md`   |
 | Why is a decision made this way?             | `docs/adr/0001…0009`  |
-| How do I run and measure it?                 | `README.md`           |
+| How do I run it?                             | `README.md`           |
+| How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 
 ## The shape
 

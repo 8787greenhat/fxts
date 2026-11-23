@@ -358,6 +358,20 @@ The dead letter carries the original payload unchanged, with headers:
 `fx.quotes` is dead-lettered when the message is not valid JSON or has no timestamp;
 individual bad entries inside a valid batch are dropped instead.
 
+The load generator deliberately cannot exercise this path — it only emits well-formed
+commands — so garbage has to be published by hand while an instance is running:
+
+```bash
+printf '{"command_id":"not-a-uuid","command_type":"PLACE_ORDER","source":"USER","timestamp":1}\n' \
+  | podman exec -i fxts-trading-redpanda rpk topic produce fx.orders -k dead1 --brokers 127.0.0.1:9092
+podman exec fxts-trading-redpanda rpk topic consume fx.orders.dlq -n 1 --brokers 127.0.0.1:9092
+podman exec fxts-trading-redpanda rpk group describe fxts-trading-orders -t --brokers 127.0.0.1:9092
+```
+
+The payload comes back unchanged, with the three headers, and the group's lag stays at
+zero: a partition never stalls on garbage. An unknown `command_type` is the other kind
+of dead letter and arrives as `UNKNOWN_COMMAND`.
+
 ## Versioning
 
 `schema_version` is 1. Adding a field is backward compatible and does not bump it;

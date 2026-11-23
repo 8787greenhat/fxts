@@ -132,7 +132,7 @@ if [ $# -gt 0 ]; then
 	measure "$1" "$2" "$3" "$4" "$5"
 else
 	# Where the p99 ≤ 50ms target holds on this machine, then the target itself. A
-	# laptop cannot offer 2 000 cmd/s to a containerized broker; see README.md.
+	# laptop cannot offer 2 000 cmd/s to a containerized broker; see docs/MEASUREMENT.md.
 	measure r200 200 100 8 4
 	measure r500 500 100 8 4
 	measure r2000 2000 1000 20 12

@@ -59,6 +59,11 @@ func main() {
 		// One worker is the smallest design that still keeps per-account order.
 		*workers = 1
 	}
+	if *symbols < 1 {
+		// A run with no symbol has no price to trade against, and picking one
+		// would divide by zero.
+		*symbols = 1
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -88,7 +93,11 @@ func main() {
 	if err := g.seed(ctx); err != nil {
 		fail(err)
 	}
-	fmt.Printf("seeded %d accounts on %s, trading %d symbols\n", *accounts, cfg.kind, *symbols)
+	fmt.Printf("seeded %d accounts on %s, trading %d symbols\n", *accounts, cfg.kind, len(g.symbols))
+	if len(g.symbols) < *symbols {
+		fmt.Printf("  only %d currency pairs exist, so %d symbols were asked for and %d are traded\n",
+			len(currencyPairs), *symbols, len(g.symbols))
+	}
 
 	g.startProducers(cctx, *workers)
 
@@ -337,12 +346,25 @@ func (g *generator) publish(ctx context.Context, batch []command) {
 	g.timed.Add(int64(len(batch)))
 }
 
-func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbols int, closeRate float64) *generator {
-	pairs := []string{"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "NZDUSD", "USDCHF", "EURGBP"}
-	syms := make([]string, 0, symbols)
-	for i := 0; i < symbols; i++ {
-		syms = append(syms, pairs[i%len(pairs)])
+// currencyPairs are the symbols this generator can quote. They are real pairs on
+// purpose: a symbol invented to reach a count would trade against a price nobody
+// else can check.
+var currencyPairs = []string{"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "NZDUSD", "USDCHF", "EURGBP"}
+
+// symbolNames returns n distinct symbols, capped at the pairs that exist. Cycling
+// past the end would put one symbol twice in the same quote batch, and the cache
+// discards the second entry as not newer — a run configured for "20 symbols" would
+// price 8 and discard 12 of every 20 entries, which reads like the service dropping
+// quotes when it is the generator repeating them.
+func symbolNames(n int) []string {
+	if n > len(currencyPairs) {
+		n = len(currencyPairs)
 	}
+	return currencyPairs[:n]
+}
+
+func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbols int, closeRate float64) *generator {
+	syms := symbolNames(symbols)
 	accs := make([]account, accounts)
 	for i := range accs {
 		accs[i] = account{userID: uuid.NewV7(), id: uuid.NewV7()}
