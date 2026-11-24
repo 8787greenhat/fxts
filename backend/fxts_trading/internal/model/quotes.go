@@ -15,9 +15,9 @@ type Quote struct {
 // timestamp: they are one snapshot of the market, and asking the producer to
 // stamp every symbol separately buys nothing.
 //
-// The wire field is `quotes`. `qoutes` — the misspelling in the original spec —
-// is still accepted, because a producer that shipped the typo must not be the
-// reason a symbol looks untradeable.
+// The wire field is `quotes`, spelled that way and only that way. The original
+// spec's `qoutes` is not accepted: an unknown field parses to nothing here, so a
+// producer carrying the misspelling produces an empty batch rather than an error.
 type QuoteBatch struct {
 	Timestamp int64
 	Quotes    []Quote
@@ -26,7 +26,6 @@ type QuoteBatch struct {
 type wireQuoteBatch struct {
 	Timestamp Nano        `json:"timestamp"`
 	Quotes    []wireQuote `json:"quotes"`
-	Misnamed  []wireQuote `json:"qoutes"`
 }
 
 type wireQuote struct {
@@ -46,12 +45,8 @@ func ParseQuoteBatch(data []byte) (QuoteBatch, error) {
 	if w.Timestamp <= 0 {
 		return QuoteBatch{}, Rejectf(CodeValidation, "quote message timestamp is required")
 	}
-	entries := w.Quotes
-	if len(entries) == 0 {
-		entries = w.Misnamed
-	}
 	out := QuoteBatch{Timestamp: int64(w.Timestamp)}
-	for _, q := range entries {
+	for _, q := range w.Quotes {
 		if !symbolPattern.MatchString(q.Symbol) {
 			continue
 		}

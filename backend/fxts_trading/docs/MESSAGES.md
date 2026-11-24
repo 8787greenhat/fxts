@@ -220,9 +220,11 @@ message's timestamp:
 - Entries with a bad symbol or a non-positive price are **dropped**, not rejected: a
   zero price is a valid-looking quote with a fresh timestamp, and it would silently
   price orders at nothing. Dropping is logged as `fxts_quote_discarded_total`.
-- `qoutes` is accepted as an alias for `quotes` — the misspelling shipped in the
-  original spec, and a producer that carries it must not be the reason a symbol looks
-  untradeable. (`EGBPUSD` in the same spec was a typo for `GBPUSD`.)
+- The field is `quotes`, spelled that way and only that way. The original spec's
+  `qoutes` is **not** accepted: an unknown field decodes to nothing, so a producer
+  carrying the misspelling publishes an empty batch and its symbols stay unpriced
+  (`NO_QUOTE`) with no error to say why. (`EGBPUSD` in the same spec was a typo for
+  `GBPUSD`.)
 - A batch stamped more than `CMD_MAX_SKEW` ahead of this clock is dropped whole, so a
   producer with a broken clock cannot pin a price that never expires.
 - Last-wins by timestamp: a replayed or reordered batch cannot overwrite a newer

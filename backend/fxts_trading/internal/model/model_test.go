@@ -237,12 +237,13 @@ func TestQuoteBatchParsing(t *testing.T) {
 	}
 	require.Equal(t, "1.08512", good.Quotes[0].Ask.String())
 
-	// The spec's typo must still work: a producer that shipped it is not the
-	// reason a symbol looks untradeable.
-	typo, err := ParseQuoteBatch(json.RawMessage(`{"timestamp":` + strconv.FormatInt(at, 10) +
+	// `qoutes` was the original spec's misspelling. It is not an alias: an
+	// unknown field decodes to nothing, so a producer carrying it yields an
+	// empty batch and leaves its symbols unpriced.
+	misspelled, err := ParseQuoteBatch(json.RawMessage(`{"timestamp":` + strconv.FormatInt(at, 10) +
 		`,"qoutes":[{"symbol":"EURUSD","ask":1.085,"bid":1.084}]}`))
 	require.NoError(t, err)
-	require.Len(t, typo.Quotes, 1)
+	require.Len(t, misspelled.Quotes, 0)
 
 	// Garbage entries are dropped rather than poisoning the cache: a zero price is
 	// a fresh-looking quote that would price orders at nothing.

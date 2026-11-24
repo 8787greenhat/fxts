@@ -153,7 +153,7 @@ wrong, incomplete, or unsafe to follow literally.
 | The spec said                       | What is built                        | Why                                                                    |
 | ----------------------------------- | ------------------------------------ | ---------------------------------------------------------------------- |
 | `source: "API_GATEWAY"`             | `USER` \| `RISK_ENGINE`              | The rule that matters is who may `FORCE_CLOSE`. A gateway is not a source of trading instructions; the user and the risk engine are. |
-| `"qoutes"`, symbol `EGBPUSD`        | `quotes` (accepting `qoutes` as an alias), `GBPUSD` | `EGBPUSD` was a typo. The misspelling is accepted because a producer carrying it must not be the reason a symbol looks untradeable. |
+| `"qoutes"`, symbol `EGBPUSD`        | `quotes`, `GBPUSD` | Both were typos. Neither is accepted: the field is only ever `quotes`. A producer still carrying `qoutes` publishes an empty batch, so its symbols answer `NO_QUOTE` — a visible misspelling on the producer is better than a trading service that guesses at field names. |
 | `CREATE_ACCOUNT` has no `account_id`| requires `account_id`                | It is the idempotency key and the partition key. Without it a replayed create makes a second account. |
 | `orders.order_side`, `closes.order_side` | `side`                          | One name for one concept across the wire and the row.                  |
 | BUY realizes `(bid − order_quote) × amount` | BUY realizes `(ask − order_quote) × amount` | The spec priced a long's exit at the bid, which is where a *short* is exited. A long closes where a long can actually close. |
