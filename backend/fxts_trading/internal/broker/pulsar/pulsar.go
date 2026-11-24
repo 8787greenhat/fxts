@@ -13,14 +13,32 @@ package pulsar
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	pulsarlog "github.com/apache/pulsar-client-go/pulsar/log"
 
 	"fxts_trading/internal/broker"
 	"fxts_trading/internal/logger"
 )
+
+// clientOptions is what every Pulsar client in this process uses. The Logger
+// matters: without it the client writes through its own logrus logger, in a
+// different format and at a level `LOG_LEVEL` does not control, which on a
+// busy deploy means a second, unthrottled stream of connection lines.
+func clientOptions(url string) pulsar.ClientOptions {
+	return pulsar.ClientOptions{
+		URL:                     url,
+		Logger:                  pulsarlog.NewLoggerWithSlog(logger.L),
+		ConnectionTimeout:       10 * time.Second,
+		OperationTimeout:        10 * time.Second,
+		KeepAliveInterval:       30 * time.Second,
+		MaxConnectionsPerBroker: 4,
+	}
+}
 
 // ConsumerOptions configures one subscription on one topic.
 type ConsumerOptions struct {
@@ -47,13 +65,7 @@ type Consumer struct {
 }
 
 func NewConsumer(o ConsumerOptions) (*Consumer, error) {
-	client, err := pulsar.NewClient(pulsar.ClientOptions{
-		URL:                     o.URL,
-		ConnectionTimeout:       10 * time.Second,
-		OperationTimeout:        10 * time.Second,
-		KeepAliveInterval:       30 * time.Second,
-		MaxConnectionsPerBroker: 4,
-	})
+	client, err := pulsar.NewClient(clientOptions(o.URL))
 	if err != nil {
 		return nil, fmt.Errorf("pulsar: client: %w", err)
 	}
@@ -106,11 +118,16 @@ func (c *Consumer) Start(ctx context.Context, handler broker.Handler) error {
 			continue
 		}
 		id := msg.ID()
+		// The client reports the partition topic (`…-partition-3`), while the
+		// service keys its dead-letter names, metric labels and routing on the
+		// topic it was configured with. Report that one; which partition a
+		// message came from is the client's business under Shared and
+		// Key_Shared subscriptions, so Partition stays -1.
 		job := broker.Job{
-			Topic:     msg.Topic(),
+			Topic:     c.topic,
 			Partition: -1,
 			Msgs: []broker.Message{{
-				Topic:       msg.Topic(),
+				Topic:       c.topic,
 				Key:         msg.Key(),
 				Value:       msg.Payload(),
 				Headers:     msg.Properties(),
@@ -135,23 +152,30 @@ func (c *Consumer) Close() error {
 
 // Producer publishes with broker-acknowledged sends, batched lightly so a burst
 // of status events becomes a few requests rather than hundreds.
+//
+// This client binds a producer to exactly one topic, and the service writes to
+// several: `fx.trades` for answers and one `<topic>.dlq` per input topic. So a
+// producer is created the first time a message names a topic and reused after
+// that. Creating it here rather than at startup keeps a dead-letter topic nobody
+// has needed yet from being a startup dependency; its failure is an ordinary
+// produce failure, which the caller already reports and counts.
 type Producer struct {
-	client   pulsar.Client
-	producer pulsar.Producer
+	client  pulsar.Client
+	mu      sync.Mutex
+	byTopic map[string]pulsar.Producer
 }
 
 func NewProducer(url string) (*Producer, error) {
-	client, err := pulsar.NewClient(pulsar.ClientOptions{
-		URL:                     url,
-		ConnectionTimeout:       10 * time.Second,
-		OperationTimeout:        10 * time.Second,
-		KeepAliveInterval:       30 * time.Second,
-		MaxConnectionsPerBroker: 4,
-	})
+	client, err := pulsar.NewClient(clientOptions(url))
 	if err != nil {
 		return nil, fmt.Errorf("pulsar: client: %w", err)
 	}
-	producer, err := client.CreateProducer(pulsar.ProducerOptions{
+	return &Producer{client: client, byTopic: map[string]pulsar.Producer{}}, nil
+}
+
+func producerOptions(topic string) pulsar.ProducerOptions {
+	return pulsar.ProducerOptions{
+		Topic:                   topic,
 		SendTimeout:             5 * time.Second,
 		MaxPendingMessages:      1000,
 		BatchingMaxPublishDelay: time.Millisecond,
@@ -160,25 +184,71 @@ func NewProducer(url string) (*Producer, error) {
 		// database transaction that has already committed, so waiting is better
 		// than dropping a status event the client is waiting for.
 		DisableBlockIfQueueFull: false,
-	})
-	if err != nil {
-		client.Close()
-		return nil, fmt.Errorf("pulsar: producer: %w", err)
 	}
-	return &Producer{client: client, producer: producer}, nil
 }
 
-// Produce sends every message once and returns the first send error. The caller
-// logs and counts it rather than retrying: the database row already records what
-// happened, so a lost status message is recoverable by reading Postgres.
+// producerFor returns the producer bound to topic, creating it on first use.
+//
+// A producer the client closed on its own is dropped and rebuilt. When the
+// broker reports the topic is gone, the client stops reconnecting and closes
+// the producer (producer_partition.go:512-516), and every send after that
+// returns ErrProducerClosed — so a cached producer would keep failing even
+// once the topic exists again, and a topic that appears later could never be
+// used. A transiently fenced topic is the opposite case: the client retries
+// those itself, so nothing is dropped here.
+func (p *Producer) producerFor(topic string) (pulsar.Producer, error) {
+	if topic == "" {
+		return nil, errors.New("pulsar: message carries no topic")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.client == nil {
+		return nil, errors.New("pulsar: producer closed")
+	}
+	if pr, ok := p.byTopic[topic]; ok {
+		return pr, nil
+	}
+	pr, err := p.client.CreateProducer(producerOptions(topic))
+	if err != nil {
+		return nil, fmt.Errorf("pulsar: producer for %s: %w", topic, err)
+	}
+	p.byTopic[topic] = pr
+	return pr, nil
+}
+
+// forget drops topic's cached producer so the next send creates a fresh one.
+func (p *Producer) forget(topic string) {
+	p.mu.Lock()
+	delete(p.byTopic, topic)
+	p.mu.Unlock()
+}
+
+// producerGone reports the errors that mean there is no producer left to keep
+// using: the client closed it because the topic was not found, or it is closed.
+// Anything else — fencing, connection loss, a full queue — the client works
+// through without us replacing the producer.
+func producerGone(err error) bool {
+	return errors.Is(err, pulsar.ErrTopicNotfound) || errors.Is(err, pulsar.ErrProducerClosed)
+}
+
+// Produce sends every message once, on the topic the message names, and returns
+// the first send error. The caller logs and counts it rather than retrying: the
+// database row already records what happened, so a lost status message is
+// recoverable by reading Postgres.
 func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
 	var firstErr error
 	for _, m := range msgs {
-		_, err := p.producer.Send(ctx, &pulsar.ProducerMessage{
-			Key:        m.Key,
-			Payload:    m.Value,
-			Properties: m.Headers,
-		})
+		pr, err := p.producerFor(m.Topic)
+		if err == nil {
+			_, err = pr.Send(ctx, &pulsar.ProducerMessage{
+				Key:        m.Key,
+				Payload:    m.Value,
+				Properties: m.Headers,
+			})
+			if err != nil && producerGone(err) {
+				p.forget(m.Topic)
+			}
+		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -187,7 +257,12 @@ func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
 }
 
 func (p *Producer) Close() error {
-	p.producer.Close()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for topic, pr := range p.byTopic {
+		pr.Close()
+		delete(p.byTopic, topic)
+	}
 	p.client.Close()
 	return nil
 }
