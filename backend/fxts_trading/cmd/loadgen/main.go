@@ -53,6 +53,7 @@ func main() {
 		closeRate = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
 		warmup    = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
 		workers   = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
+		balance   = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
 	)
 	flag.Parse()
 	if *workers < 1 {
@@ -63,6 +64,10 @@ func main() {
 		// A run with no symbol has no price to trade against, and picking one
 		// would divide by zero.
 		*symbols = 1
+	}
+	seedBalance, err := decimal.NewFromString(*balance)
+	if err != nil {
+		fail(fmt.Errorf("--balance must be an exact decimal string, got %q", *balance))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -83,7 +88,7 @@ func main() {
 	// The trades subscription is opened before anything is published, so no answer
 	// can be missed.
 	results := newResults()
-	g := newGenerator(producer, results, cfg, *accounts, *symbols, *closeRate)
+	g := newGenerator(producer, results, cfg, *accounts, *symbols, *closeRate, seedBalance)
 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -93,7 +98,8 @@ func main() {
 	if err := g.seed(ctx); err != nil {
 		fail(err)
 	}
-	fmt.Printf("seeded %d accounts on %s, trading %d symbols\n", *accounts, cfg.kind, len(g.symbols))
+	fmt.Printf("seeded %d accounts at balance %s on %s, trading %d symbols\n",
+		*accounts, seedBalance.String(), cfg.kind, len(g.symbols))
 	if len(g.symbols) < *symbols {
 		fmt.Printf("  only %d currency pairs exist, so %d symbols were asked for and %d are traded\n",
 			len(currencyPairs), *symbols, len(g.symbols))
@@ -211,6 +217,7 @@ type generator struct {
 	symbols   []string
 	accounts  []account
 	closeRate float64
+	balance   decimal.Decimal
 
 	openMu sync.Mutex
 	open   map[int][]uuid.UUID // account index -> order ids we may still close
@@ -363,7 +370,7 @@ func symbolNames(n int) []string {
 	return currencyPairs[:n]
 }
 
-func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbols int, closeRate float64) *generator {
+func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbols int, closeRate float64, balance decimal.Decimal) *generator {
 	syms := symbolNames(symbols)
 	accs := make([]account, accounts)
 	for i := range accs {
@@ -371,8 +378,9 @@ func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbol
 	}
 	return &generator{
 		producer: p, res: res, cfg: c, symbols: syms, accounts: accs, closeRate: closeRate,
-		open: make(map[int][]uuid.UUID, accounts),
-		rnd:  rand.New(rand.NewSource(time.Now().UnixNano())),
+		balance: balance,
+		open:    make(map[int][]uuid.UUID, accounts),
+		rnd:     rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -415,6 +423,13 @@ func (g *generator) startQuotes(ctx context.Context) {
 // seed creates every account before the timed loop. Doing it here rather than in
 // the loop keeps the measured rate honest: a CREATE_ACCOUNT is a different database
 // shape from a place, and mixing them makes the number mean something else.
+//
+// The balance is the same for every account, which is what makes a small one useful:
+// the margin on an order is amount x price / 10, so an account funded in the tens
+// cannot support the orders this generator sends once it holds a few positions. That
+// run measures refusals rather than throughput, and it is the only run that exercises
+// the quota guard at all — a balance of a million never runs out at any rate a laptop
+// can generate.
 func (g *generator) seed(ctx context.Context) error {
 	const chunk = 200
 	for i := 0; i < len(g.accounts); i += chunk {
@@ -424,7 +439,7 @@ func (g *generator) seed(ctx context.Context) error {
 			raw, err := json.Marshal(wireCreateAccount{
 				UserID:    a.userID.String(),
 				AccountID: a.id.String(),
-				Balance:   text(1_000_000),
+				Balance:   g.balance.String(),
 			})
 			if err != nil {
 				return err
@@ -673,8 +688,18 @@ func (r *results) handle(ctx context.Context, job broker.Job) error {
 			}
 			r.ok++
 		case model.StatusRejected:
+			// A refusal is an answer: it leaves the pending set so it cannot read as
+			// an unanswered command, but it is not timed — mixing refusals into a
+			// latency percentile would make the SLO number depend on how much load
+			// the generator chose to send.
+			if _, ok := r.pending[ev.CommandID]; ok {
+				delete(r.pending, ev.CommandID)
+			}
 			r.rejected[ev.ErrorCode]++
 		case model.StatusFailed:
+			if _, ok := r.pending[ev.CommandID]; ok {
+				delete(r.pending, ev.CommandID)
+			}
 			r.failed++
 		}
 		r.mu.Unlock()

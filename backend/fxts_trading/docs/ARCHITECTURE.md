@@ -8,7 +8,7 @@ detail documents:
 | What do the words mean here?                 | `GLOSSARY.md`         |
 | What is on the wire?                         | `docs/MESSAGES.md`    |
 | What is in the database, and why those types? | `docs/DATABASE.md`   |
-| Why is a decision made this way?             | `docs/adr/0001…0009`  |
+| Why is a decision made this way?             | `docs/adr/0001…0010`  |
 | How do I run it?                             | `README.md`           |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 
@@ -92,15 +92,16 @@ key. No dedupe ledger, no transactional producer, no DLQ for failures.
 Postgres decides. Every guard is evaluated in SQL after the row lock is held;
 partitioning is for ordering and locality, never for correctness (`docs/adr/0002`).
 
-- Lock order is fixed — account row first, then order row, account ids sorted — on
-  both the batch path and the drain path, because two paths taking the same rows in
-  opposite orders is how `40P01` appears at thousands of requests per second.
+- Lock order is fixed — account rows sorted, then order rows sorted, then the close
+  history as an unlocked read — on both the batch path and the drain path, because two
+  paths taking the same rows in opposite orders is how `40P01` appears at thousands of
+  requests per second.
 - Isolation is the default `READ COMMITTED`. Guards are conditional statements or
   re-reads under `FOR UPDATE`.
-- The in-memory account cache (`internal/state`, bounded LRU) is an optimistic
-  pre-check that can only refuse a command the database would have accepted. It is
-  populated only from committed post-states and dropped on partition revocation
-  (`docs/adr/0005`).
+- The process holds no account state. There is no cache to be stale, no invalidation to
+  get wrong, and nothing in memory that can accept an order Postgres would refuse
+  (`docs/adr/0010`). The quote cache is the only state the engine owns, because a price is
+  not a fact about an account.
 
 ## Batching and failure taxonomy
 
@@ -108,10 +109,25 @@ A flush is three transactions in a fixed order — places, then closes, then acc
 commands — so a close whose order was created in the same flush can see it. Triggers:
 `BATCH_MAX_MSGS` (100) or `BATCH_MAX_AGE` (5ms).
 
-- Guard failure and `pgx.ErrNoRows` are `exec.ErrRollback`: no retry. The batch rolls
-  back and every item is replayed individually, in arrival order, each getting its own
-  diagnosis (`ACCOUNT_NOT_FOUND` vs `ACCOUNT_DELETED`, `INSUFFICIENT_QUOTA` vs
-  `ORDER_NOT_OPEN`). A batch is an optimization, not a semantic (`docs/adr/0003`).
+A place or close batch reads the rows it is about to write, under the locks it is about to
+take them under, and decides every item before it writes anything (`docs/adr/0010`). What
+it can commit, it commits — one guarded `UPDATE accounts`, then a `COPY` of the accepted
+rows — and what it cannot, it answers per item, in arrival order, with the code that names
+the reason. A refusal is an event inside a transaction that committed.
+
+Two rules bound what a batch may decide, and they are the only place the flush's contents
+matter: an account is judged against the total demand this flush makes of it, so orders
+that fit only together are refused together rather than accepted in arrival order; and one
+id writes one row, however many copies of it arrive, so margin is taken once and every copy
+reports what the copy that wrote reported.
+
+- The account-command batch is the exception, and deliberately all-or-nothing: a
+  conditional statement cannot say whether an account was missing, deleted, or holding
+  positions. It rolls back and the drain names each command. Provisioning is not the hot
+  path, so diagnosis is worth the rollback there.
+- `exec.ErrRollback` is what the batch cannot diagnose: the guarded write affecting no rows
+  after the locked read promised it would, a unique index the read did not see, a
+  transaction timeout. Those roll back and drain, in arrival order, each item diagnosed.
 - Infra errors — `40001`, `40P01`, connection loss (`exec.IsInfra`) — are retried up
   to `RETRY_ATTEMPTS` with jittered backoff, then answered `FAILED`.
 - Close arithmetic is computed inside the transaction from the order row, because that

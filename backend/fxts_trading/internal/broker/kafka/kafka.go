@@ -41,11 +41,6 @@ type ConsumerOptions struct {
 	// QueueSize is how many Jobs may wait for a partition worker. Full means the
 	// poll loop stops, so lag grows rather than memory.
 	QueueSize int
-	// OnRevoked runs after the lost partitions have stopped being served and
-	// their workers have finished. The service uses it to drop the account
-	// pre-check cache: after a rebalance we may be reading partitions we read
-	// before, and the rows we remember may have moved.
-	OnRevoked func(topics []string)
 }
 
 // Consumer polls assigned partitions and delivers one Job per partition poll.
@@ -218,12 +213,12 @@ func (c *Consumer) revoke(ctx context.Context, _ *kgo.Client, revoked map[string
 			delete(c.workers, key)
 		}
 	}
-	if c.opts.OnRevoked != nil && len(revoked) > 0 {
+	if len(revoked) > 0 {
 		topics := make([]string, 0, len(revoked))
 		for topic := range revoked {
 			topics = append(topics, topic)
 		}
-		c.opts.OnRevoked(topics)
+		logger.L.Info("partitions revoked", "topics", topics)
 	}
 }
 

@@ -74,17 +74,22 @@ Routine, not an error: the natural keys absorb it.
 partition must never stall on garbage. A business rejection is not a dead letter —
 it gets an event.
 
-**Rollback** — a batch transaction that a guard refused, in whole. A batch cannot
-answer per item, so it rolls back and every item is replayed individually.
+**Rollback** — a batch transaction that committed nothing because something it could
+not diagnose went wrong: the guarded write affected no rows after the locked read
+promised it would, a unique index the read did not see, a transaction timeout, or an
+account-command guard. A refused order is *not* a rollback — the batch answers it
+itself, inside a transaction that commits.
 
 **Drain** — replaying a rolled-back batch one item at a time, in arrival order, so
 per-account event ordering survives the rollback and each item gets its own
-diagnosis.
+diagnosis. A safety net for accidents, not the road a business refusal travels.
 
 **Guard** — the condition a command must satisfy to apply, evaluated in SQL after
 the row lock is held: account exists and is `ACTIVE`, quota covers the margin, order
-is `OPEN`, account has no open orders when being deleted. A guard failure is a
-business answer, never a retry.
+is `OPEN`, account has no open orders when being deleted. On the batch path the read
+under the lock *is* the guard, and the conditional write (`WHERE quota >= $1`,
+`WHERE status = 'OPEN'`) is the assertion that the read was still true at the moment
+of writing. A guard failure is a business answer, never a retry.
 
 **Infra failure** — a database error that replaying can plausibly fix: serialization
 (`40001`), deadlock (`40P01`), connection loss. Retried with jittered backoff; after
@@ -98,10 +103,6 @@ was created in the same flush must be able to see it.
 **Partition worker** — one engine consuming one partition of one command topic. The
 unit of concurrency; every worker has its own queue, its own transactions and its
 own view of what it answered.
-
-**Pre-check** — the in-memory account cache consulted before a command reaches the
-database. Optimistic and one-directional: a stale entry can only refuse a command
-the database would have accepted. The database is the authority for every decision.
 
 **Broadcast** — how `fx.quotes` is consumed: every instance receives every quote
 message, because a close must be priced from a price this process saw. Command
@@ -117,6 +118,10 @@ clamped; the risk engine decides, and says so with a `FORCE_CLOSE`.
 
 **Ledger** — there is no ledger table. Idempotency comes from the natural keys of
 the rows a command writes.
+
+**Pre-check** — there is none, and there must not be one. The process holds no
+account state, so no in-memory number can refuse an order the database would have
+accepted, or accept one it would refuse (`docs/adr/0010`).
 
 **User validation** — `user_id` is carried, stored and never checked against
 anything: trading has no `users` table and does not know what a valid user is. See

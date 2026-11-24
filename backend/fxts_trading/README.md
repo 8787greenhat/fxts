@@ -30,12 +30,13 @@ float.
   transaction commits, so a crash replays the batch and replays answer from the stored
   row (`docs/adr/0001`).
 - **Postgres is the serialization point, not the partitioner.** Quota, "this order is
-  OPEN" and "this position has not been closed" are re-checked after the row lock is
-  held; in-memory state is an optimistic pre-check that can only refuse something the
-  database would have allowed (`docs/adr/0002`, `docs/adr/0005`).
-- **A batch is an optimization, never a semantic.** A rolled-back batch drains one
-  command at a time in arrival order, so batching changes latency and never an outcome
-  (`docs/adr/0003`).
+  OPEN" and "this position has not been closed" are decided in SQL after the row lock
+  is held, and the process holds no account state that could pre-empt them
+  (`docs/adr/0002`, `docs/adr/0010`).
+- **A batch is an optimization, never a semantic.** It reads the rows it is about to
+  write before it writes any of them, commits what it can and answers the rest per
+  item; only what it cannot diagnose rolls back and drains one command at a time in
+  arrival order (`docs/adr/0003`, `docs/adr/0010`).
 - **Quotes are broadcast, commands are partitioned.** Every instance sees every price,
   because a close must be priced from a price this process saw; command topics have six
   partitions keyed by `account_id` (`docs/adr/0004`).
@@ -48,7 +49,7 @@ float.
 | What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
 | What is on the wire, including every status and error code? | `docs/MESSAGES.md` |
 | What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
-| Why was a decision made this way? | `docs/adr/0001…0009` |
+| Why was a decision made this way? | `docs/adr/0001…0010` |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 | What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
 
@@ -62,7 +63,6 @@ internal/exec/      the batch engine: validate, price, apply, drain, publish, ac
 internal/repo/      Postgres: pool, schema.sql, batch applies, one-at-a-time apply
 internal/model/     the wire contract: envelopes, payloads, quotes, events
 internal/quote/     the price snapshot every worker reads
-internal/state/     the account pre-check cache
 internal/metrics/   what a batch looked like and why commands were refused
 internal/config/    environment reading; nothing guessable has a default
 internal/logger/    text logging, same shape as fxts_gateway
@@ -116,27 +116,38 @@ On `PORT` (8081 by default, `8090` for local runs — see `docs/MEASUREMENT.md`)
 ## Tests
 
 ```bash
-go test ./...                 # unit: engine against a fake Applier, money, caches
+go test ./...                 # unit: engine against a fake Applier, money, quote cache
 INTEGRATION=1 go test ./...   # needs the compose stack: real Postgres + broker
 ```
 
 The unit tests cover what a fake can decide: batch splitting, the drain path,
-idempotent replay, quote staleness, per-account ordering. The integration tests cover
-what only Postgres can decide: two workers racing the same account, a close that lands
-twice, and the invariant `quota == balance − Σ(open margins)`. The failure taxonomy is
-proved there rather than by a load generator, because a healthy run never reaches it.
+idempotent replay, quote staleness, per-account ordering — and that nothing the engine
+remembers decides an order, since it remembers no accounts at all. The integration
+tests cover what only Postgres can decide: two workers racing the same account, a close
+that lands twice, a batch that commits the orders it can fund and refuses the rest, and
+the invariant `quota == balance − Σ(open margins)`. Refusals are proved there rather than
+by a load generator, because a run with money to spare never reaches them. The run that
+does is the last one below.
 
 ## What a laptop can prove
 
-Correctness, not latency. Six runs against a clean state with `scripts/measure.sh` —
-200/s and 500/s at 100 accounts, 2 000/s offered at 1 000 accounts, 20s windows — all
-answered 100% `OK`, with orders plus closes equal to the commands published, the quota
-invariant and close-uniqueness violations at zero, consumer lag back to zero, and no
-rollback, drain, infra retry, produce failure or dead letter anywhere. The ledger is the
-oracle and it agreed every time.
+Correctness, not latency. Runs against a clean state with `scripts/measure.sh` — 200/s
+and 500/s at 100 accounts, 2 000/s offered at 1 000 accounts, 20s windows — answer 100%
+`OK`, with orders plus closes equal to the commands published, the quota invariant and
+close-uniqueness violations at zero, consumer lag back to zero, and no rollback, drain,
+infra retry, produce failure or dead letter anywhere. The ledger is the oracle and it
+agreed every time.
 
-Latency is a range on this machine, not a number: two sweeps of identical configuration,
-an hour apart, gave p99 13.4ms and 39.9ms at 200/s and 29.2ms and 216.5ms at 500/s, while
+The run that actually exercises the quota guard funds those 1 000 accounts with 25
+instead of a million (`scripts/measure.sh quota 2000 1000 8 12 25`). Nearly every
+command is then a refusal, and the service answers all of them: 100% answered,
+`INSUFFICIENT_QUOTA` and `ORDER_NOT_OPEN` by code, zero rollbacks, zero drain items, lag
+back to zero. Before this change, the same workload answered 37% of what it was given and
+spent 13 453 commands outside batching — because a refusal used to roll the batch back
+and drain it, item by item (`docs/adr/0010`, `docs/MEASUREMENT.md`).
+
+Latency is a range on this machine, not a number: sweeps of identical configuration, an
+hour apart, gave p99 13.4ms and 39.9ms at 200/s and 29.2ms and 216.5ms at 500/s, while
 both spent the same ~2.6s of a 20s window inside transactions. Rootless podman proxies
 host-to-container TCP through `pasta`, in user space, and the desktop is on the other end
 of it. The service's own counters bound its work at 8.5–21ms mean at 200/s; the extra
@@ -144,5 +155,6 @@ round trip is not the service.
 
 2 000 commands per second — the SLO's rate — cannot be offered here at all: the generator
 publishes at most ~1.5k/s with the service stopped. So the p99 ≤ 50ms at 2 000 cmd/s
-target is a load-platform measurement. `docs/MEASUREMENT.md` has the protocol, both
-recorded sweeps, the service-side counters behind them, and the ceiling experiment.
+target is a load-platform measurement. `docs/MEASUREMENT.md` has the protocol, all three
+recorded sweeps, the quota-exhausted pair, the service-side counters behind them, and the
+ceiling experiment.

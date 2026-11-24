@@ -4,9 +4,10 @@
 // events.
 //
 // The whole point of this package is that a batch is an optimization, not a
-// semantic. One transaction resolves a run of commands; if that transaction is
-// rolled back, every command in it is replayed individually, in the order it
-// arrived, so per-account event ordering survives the failure.
+// semantic. One transaction resolves a run of commands, and it answers each command
+// it refuses on its own; a transaction that cannot resolve itself at all is rolled
+// back and every command in it is replayed individually, in the order it arrived, so
+// per-account event ordering survives the failure.
 package exec
 
 import (

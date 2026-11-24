@@ -25,7 +25,6 @@ import (
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
-	"fxts_trading/internal/state"
 )
 
 //go:embed schema.sql
@@ -38,8 +37,7 @@ const ApplyTimeout = 5 * time.Second
 
 // DB is the Postgres side of the service.
 type DB struct {
-	pool     *pgxpool.Pool
-	accounts *state.Cache
+	pool *pgxpool.Pool
 
 	// acquireWaits is the pool's cumulative wait count at the last metrics tick.
 	// Only the metrics goroutine reads and writes it.
@@ -49,7 +47,7 @@ type DB struct {
 // Open connects the pool and applies schema.sql. Startup fails on a database it
 // cannot reach or cannot make correct: there is no point serving a trading service
 // whose ledger is unavailable.
-func Open(ctx context.Context, url string, maxConns int, accounts *state.Cache) (*DB, error) {
+func Open(ctx context.Context, url string, maxConns int) (*DB, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("repo: parse DATABASE_URL: %w", err)
@@ -72,7 +70,7 @@ func Open(ctx context.Context, url string, maxConns int, accounts *state.Cache) 
 		pool.Close()
 		return nil, fmt.Errorf("repo: apply schema: %w", err)
 	}
-	return &DB{pool: pool, accounts: accounts}, nil
+	return &DB{pool: pool}, nil
 }
 
 func (d *DB) Close() { d.pool.Close() }
@@ -137,42 +135,55 @@ func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) 
 	return outcome, tx.Commit(tctx)
 }
 
-// accountTotals collapses items per account so one account is touched once per
-// transaction, and returns the account ids sorted. Sorted order is what keeps two
-// concurrent batches from locking the same rows in opposite orders — the deadlock
-// we would otherwise see at thousands of requests per second.
-func accountTotals(items []exec.Item) (map[uuid.UUID]money.Money, []uuid.UUID) {
-	totals := make(map[uuid.UUID]money.Money)
+// accountIDs returns the distinct accounts a batch touches, sorted. Sorted order is
+// the deadlock rule: every transaction locks the rows it needs in the same order, so
+// a batch and a one-at-a-time drain cannot take the same rows in opposite orders.
+// See docs/adr/0002.
+func accountIDs(items []exec.Item) []uuid.UUID {
+	return distinctIDs(items, func(it exec.Item) uuid.UUID { return it.Account })
+}
+
+// orderIDs returns the distinct orders a batch touches, sorted, for the same reason.
+func orderIDs(items []exec.Item) []uuid.UUID {
+	return distinctIDs(items, func(it exec.Item) uuid.UUID { return it.OrderID })
+}
+
+func distinctIDs(items []exec.Item, id func(exec.Item) uuid.UUID) []uuid.UUID {
+	seen := make(map[uuid.UUID]bool, len(items))
+	out := make([]uuid.UUID, 0, len(items))
 	for _, it := range items {
-		totals[it.Account] = totals[it.Account].Add(totalFor(it))
+		i := id(it)
+		if !seen[i] {
+			seen[i] = true
+			out = append(out, i)
+		}
 	}
-	ids := make([]uuid.UUID, 0, len(totals))
-	for id := range totals {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i].Compare(ids[j]) < 0 })
-	return totals, ids
+	sort.Slice(out, func(i, j int) bool { return out[i].Compare(out[j]) < 0 })
+	return out
 }
 
-func totalFor(it exec.Item) money.Money {
-	switch it.Kind {
-	case exec.KindPlace:
-		return it.Margin
-	case exec.KindClose:
-		return it.BalanceChange
-	case exec.KindUpdate:
-		return it.Delta
-	}
-	return money.Zero
+// moneyPair is the post-state a guarded UPDATE returned: what a row holds after this
+// transaction wrote it, which is what an OK event reports.
+type moneyPair struct {
+	Balance money.Money
+	Quota   money.Money
 }
 
-// moneyFrom turns a returned numeric into a decimal. A NULL here means the query
-// shape is wrong, not that the value is zero.
-func moneyFrom(n pgtype.Numeric) (money.Money, error) {
-	if !n.Valid {
-		return money.Zero, errors.New("repo: expected a numeric, got NULL")
+// moneyPairFrom reads the two numerics back. A NULL means the query shape is wrong,
+// not that the value is zero.
+func moneyPairFrom(balance, quota pgtype.Numeric) (moneyPair, error) {
+	if !balance.Valid || !quota.Valid {
+		return moneyPair{}, errors.New("repo: expected two numerics, got a NULL")
 	}
-	return money.FromNumeric(n)
+	b, err := money.FromNumeric(balance)
+	if err != nil {
+		return moneyPair{}, err
+	}
+	q, err := money.FromNumeric(quota)
+	if err != nil {
+		return moneyPair{}, err
+	}
+	return moneyPair{Balance: b, Quota: q}, nil
 }
 
 // uuidArg is how an id crosses the wire. pgx has no codec for the standard

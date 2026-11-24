@@ -17,7 +17,6 @@ import (
 	"fxts_trading/internal/broker"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/quote"
-	"fxts_trading/internal/state"
 )
 
 // The engine is tested against an Applier that records calls rather than a
@@ -220,7 +219,6 @@ func newHarness(t *testing.T, tune func(*Engine)) *harness {
 		Applier:        applier,
 		Producer:       prod,
 		Quotes:         quotes,
-		Accounts:       state.NewCache(100),
 		Topic:          "fx.orders",
 		Trades:         "fx.trades",
 		MaxMsgs:        10,
@@ -675,20 +673,28 @@ func TestCloseIsPricedInsideTheApplyNotFromTheItem(t *testing.T) {
 	require.Equal(t, orderID, it.OrderID, "the order id is what the transaction locks on")
 }
 
-func TestDeletedAccountInCacheIsRefusedBeforeTheDatabase(t *testing.T) {
+// The engine holds no account state at all, so a command's fate is decided where the
+// money is: in the transaction. An in-memory copy of quota could only ever answer
+// for a row it had not read since, and a wrong answer from memory is indistinguishable
+// from a wrong answer from the database to whoever receives it.
+func TestPlaceIsNotDecidedByAnythingTheEngineRemembers(t *testing.T) {
 	h := newHarness(t, nil)
-	accountID := uuid.NewV7()
-	h.engine.Accounts.Put(accountID, state.Account{Deleted: true})
 
-	msg := orderMsg(accountID, uuid.NewV7(), "EURUSD", "BUY", 10)
+	msg := orderMsg(uuid.NewV7(), uuid.NewV7(), "EURUSD", "BUY", 10)
 	job := broker.Job{Topic: "fx.orders", Msgs: []broker.Message{msg},
 		Commit: func() error { return nil }}
 	require.NoError(t, h.engine.Handle(context.Background(), job))
-
 	events := h.awaitEvents(1)
-	require.Equal(t, string(model.CodeAccountDeleted), events[0].ErrorCode)
-	require.Empty(t, h.applier.snapshot(),
-		"the pre-check exists to save a transaction, and it may only ever refuse")
+
+	calls := h.applier.snapshot()
+	require.Len(t, calls, 1, "an account this engine has never seen still reaches the database")
+	require.Equal(t, "place", calls[0].kind)
+	require.Equal(t, 1, len(calls[0].items))
+	// Priced here, because the quote cache is the one state the engine owns; the
+	// margin the guard is applied to is computed from it, and nothing else.
+	require.True(t, calls[0].items[0].Margin.IsPositive())
+
+	require.Equal(t, model.StatusOK, events[0].Status)
 }
 
 func TestShutdownAnswersWhatWasAlreadyRead(t *testing.T) {

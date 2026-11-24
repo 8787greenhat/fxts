@@ -12,7 +12,6 @@ import (
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/quote"
-	"fxts_trading/internal/state"
 )
 
 // Engine is one partition worker: it validates and prices incoming commands,
@@ -26,7 +25,6 @@ type Engine struct {
 	Applier  Applier
 	Producer broker.Producer
 	Quotes   *quote.Cache
-	Accounts *state.Cache
 
 	// Topic is the command topic this engine serves. Poison messages go to
 	// <Topic>.dlq.
@@ -253,18 +251,10 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		if !item.Margin.IsPositive() {
 			return e.reject(item, model.Rejectf(model.CodeValidation, "margin computed to %s", item.Margin))
 		}
-
-		// Optimistic pre-check. A stale cache entry can only refuse a command the
-		// database would have accepted; it can never accept one it would refuse.
-		if a, ok := e.Accounts.Get(item.Account); ok {
-			if a.Deleted {
-				return e.reject(item, model.Rejectf(model.CodeAccountDeleted, "account %s is deleted", item.Account))
-			}
-			if a.Quota.LessThan(item.Margin) {
-				return e.reject(item, model.Rejectf(model.CodeInsufficientQuota,
-					"cached quota %s below margin %s", a.Quota, item.Margin))
-			}
-		}
+		// Nothing here decides whether the order is affordable. Quota lives in one
+		// row, and only the transaction that reads it can answer for it — a second
+		// copy of that number in memory would be a second source of truth that can
+		// disagree with the first. See docs/adr/0010.
 		return item, nil, nil
 
 	case KindClose:
@@ -282,8 +272,9 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		}
 		// No quote check here: a close payload carries only order_id, and the
 		// symbol — hence the price — lives on the order row. The transaction reads
-		// the row and asks for the quote at that moment, so a stale price is
-		// rejected inside the transaction and answered by the drain.
+		// the row and asks for the quote at that moment, so an order on an
+		// unquoted symbol is refused per item, with the price the batch actually
+		// had.
 		return item, nil, nil
 
 	case KindCreate:
@@ -422,8 +413,10 @@ func (e *Engine) runGroup(ctx context.Context, items []Item, apply func(context.
 		}
 		lastErr = err
 		if errors.Is(err, ErrRollback) {
-			// A guard refused something. Retrying cannot change the outcome; the
-			// drain finds each item's own reason.
+			// The batch could not resolve itself: a guard disagreed with what the
+			// read said, or a write collided with another worker. Re-running the
+			// same transaction cannot settle either — the drain answers each item
+			// on its own.
 			break
 		}
 		if !IsInfra(err) {

@@ -15,7 +15,6 @@ import (
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/quote"
-	"fxts_trading/internal/state"
 )
 
 // These wire the real engine to a real PostgreSQL: validation, batching, the
@@ -134,7 +133,6 @@ func startEngine(t *testing.T, db *DB, maxMsgs int, quotes *quote.Cache) *engine
 		Applier:        db,
 		Producer:       prod,
 		Quotes:         quotes,
-		Accounts:       state.NewCache(1000),
 		Topic:          "fx.orders",
 		Trades:         "fx.trades",
 		MaxMsgs:        maxMsgs,
@@ -332,7 +330,7 @@ func TestEngineAbsorbsARedeliveredJob(t *testing.T) {
 
 // A batch a guard rolls back is drained item by item, and the drain has to name
 // each item's own reason — from the real database, not from a fake.
-func TestEngineDrainsARefusedBatchWithRealDiagnosis(t *testing.T) {
+func TestEngineAnswersAMixedBatchWithRealDiagnosis(t *testing.T) {
 	db := testDB(t)
 	h := startEngine(t, db, 4, nil)
 	seedPrices(t, h.quotes, "EURUSD", "1.08500", "1.08512")
@@ -343,8 +341,10 @@ func TestEngineDrainsARefusedBatchWithRealDiagnosis(t *testing.T) {
 	require.Equal(t, model.StatusOK, events[0].Status)
 	require.Equal(t, model.StatusOK, events[1].Status)
 
-	// One order the account can fund and one it cannot, delivered together: the
-	// transaction must roll back, because a batch cannot answer per item.
+	// One order the account can fund, one it cannot, and one whose account does not
+	// exist, delivered together in one batch. The batch reads all three accounts,
+	// writes the one order and answers the other two itself — no rollback, and the
+	// answers are the ones the one-at-a-time path would have given.
 	h.send(t,
 		msgPlace(t, funded, uuid.NewV7(), "EURUSD", "BUY", 100),
 		msgPlace(t, poor, uuid.NewV7(), "EURUSD", "BUY", 100),
@@ -356,7 +356,7 @@ func TestEngineDrainsARefusedBatchWithRealDiagnosis(t *testing.T) {
 	require.Equal(t, model.StatusRejected, events[3].Status)
 	require.Equal(t, string(model.CodeInsufficientQuota), events[3].ErrorCode)
 	require.Equal(t, string(model.CodeAccountNotFound), events[4].ErrorCode)
-	require.Equal(t, 2, h.prod.commits(), "a drained batch is still acknowledged")
+	require.Equal(t, 2, h.prod.commits(), "a batch that answered per item is still acknowledged once")
 
 	require.Equal(t, 1, db.snapshot(t, funded).Open)
 	require.Equal(t, 0, db.snapshot(t, poor).Open, "the refused order left no row")

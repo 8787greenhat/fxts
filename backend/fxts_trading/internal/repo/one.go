@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"time"
-	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -13,12 +12,13 @@ import (
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
-	"fxts_trading/internal/state"
 )
 
-// ApplyOne runs a single command in its own transaction and names the exact
-// reason it failed. This is the drain path: a rolled-back batch has told us
-// nothing about which item was at fault, so each item is replayed here.
+// ApplyOne runs a single command in its own transaction and names the exact reason
+// it failed. This is the drain path: a batch that could not resolve itself — a write
+// that raced another worker, a statement that outlived its deadline, a database that
+// went away — has told us nothing about which item is at fault, so each item is
+// replayed here.
 //
 // A business refusal comes back as an Outcome with a nil error — retrying cannot
 // make it succeed. Only database trouble comes back as an error, which is what the
@@ -91,7 +91,7 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it exec.Item) (exec.Outcom
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return exec.Outcome{}, err
 	}
-	if _, err := d.remember(it.Account, afterBalance, afterQuota); err != nil {
+	if _, err := moneyPairFrom(afterBalance, afterQuota); err != nil {
 		return exec.Outcome{}, err
 	}
 	return exec.OK(it, model.NewPlaceOrderData(
@@ -239,7 +239,7 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it exec.Item, at exec.Quot
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return exec.Outcome{}, err
 	}
-	a, err := d.remember(it.Account, afterBalance, afterQuota)
+	post, err := moneyPairFrom(afterBalance, afterQuota)
 	if err != nil {
 		return exec.Outcome{}, err
 	}
@@ -250,8 +250,8 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it exec.Item, at exec.Quot
 		CloseQuote:     money.Text(it.CloseQuote),
 		BalanceChange:  money.Text(it.BalanceChange),
 		MarginReturned: money.Text(it.Margin),
-		BalanceAfter:   money.Text(a.Balance),
-		QuotaAfter:     money.Text(a.Quota),
+		BalanceAfter:   money.Text(post.Balance),
+		QuotaAfter:     money.Text(post.Quota),
 	}), nil
 }
 
@@ -363,18 +363,14 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it exec.Item) (exec.Outc
 		}
 	}
 
-	a, err := d.remember(it.Account, balance, quota)
+	post, err := moneyPairFrom(balance, quota)
 	if err != nil {
 		return exec.Outcome{}, err
 	}
-	if it.Kind == exec.KindDelete {
-		a.Deleted = true
-		d.accounts.Put(it.Account, a)
-	}
 	return exec.OK(it, model.AccountData{
 		AccountID:    it.Account.String(),
-		BalanceAfter: money.Text(a.Balance),
-		QuotaAfter:   money.Text(a.Quota),
+		BalanceAfter: money.Text(post.Balance),
+		QuotaAfter:   money.Text(post.Quota),
 		Delta:        deltaText(it),
 		Duplicate:    duplicate,
 	}), nil
@@ -419,22 +415,6 @@ func (d *DB) diagnoseDelete(ctx context.Context, tx pgx.Tx, it exec.Item) (exec.
 	}
 	return rejected(it, model.Rejectf(model.CodeAccountHasOrders,
 		"account %s has %d open order(s)", it.Account, open)), nil
-}
-
-// remember publishes the post-state the database just returned. It is a cache
-// write, not a decision: the next command's guard is still evaluated in SQL.
-func (d *DB) remember(id uuid.UUID, balance, quota pgtype.Numeric) (state.Account, error) {
-	b, err := moneyFrom(balance)
-	if err != nil {
-		return state.Account{}, err
-	}
-	q, err := moneyFrom(quota)
-	if err != nil {
-		return state.Account{}, err
-	}
-	a := state.Account{Balance: b, Quota: q}
-	d.accounts.Put(id, a)
-	return a, nil
 }
 
 func rejected(it exec.Item, r model.Reject) exec.Outcome {

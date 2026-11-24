@@ -16,7 +16,7 @@ func baseEnv(t *testing.T) {
 		"MQ_KIND", "KAFKA_BROKERS", "PULSAR_URL", "DATABASE_URL", "DB_MAX_CONNS",
 		"BATCH_MAX_MSGS", "BATCH_MAX_AGE", "QUEUE_MAX_MSGS", "QUOTE_QUEUE_MAX",
 		"QUOTE_MAX_AGE", "CMD_MAX_AGE", "CMD_MAX_SKEW", "TX_TIMEOUT", "RETRY_ATTEMPTS",
-		"ACCOUNTS_MAX", "INSTANCE_ID", "TOPIC_ORDERS", "TOPIC_ACCOUNTS", "TOPIC_QUOTES",
+		"INSTANCE_ID", "TOPIC_ORDERS", "TOPIC_ACCOUNTS", "TOPIC_QUOTES",
 		"TOPIC_TRADES", "GROUP_ORDERS", "GROUP_ACCOUNTS", "GROUP_QUOTES", "HOST", "PORT",
 	} {
 		t.Setenv(name, "")
@@ -84,7 +84,6 @@ func TestLoadDefaults(t *testing.T) {
 	require.Equal(t, 5*time.Second, CmdMaxSkew)
 	require.Equal(t, 5*time.Second, TxTimeout)
 	require.Equal(t, 3, RetryAttempts)
-	require.Equal(t, 100_000, AccountsMax)
 	require.Equal(t, "0.0.0.0", Host)
 	require.Equal(t, "8081", Port)
 }
@@ -103,7 +102,6 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv("CMD_MAX_SKEW", "0") // zero means "no skew limit"
 	t.Setenv("TX_TIMEOUT", "2s")
 	t.Setenv("RETRY_ATTEMPTS", "1")
-	t.Setenv("ACCOUNTS_MAX", "10000")
 	t.Setenv("TOPIC_ORDERS", "stage.orders")
 	t.Setenv("GROUP_ORDERS", "stage-orders")
 	t.Setenv("HOST", "127.0.0.1")
@@ -123,7 +121,6 @@ func TestLoadOverrides(t *testing.T) {
 	require.Equal(t, time.Duration(0), CmdMaxSkew)
 	require.Equal(t, 2*time.Second, TxTimeout)
 	require.Equal(t, 1, RetryAttempts)
-	require.Equal(t, 10_000, AccountsMax)
 	require.Equal(t, "stage.orders", TopicOrders)
 	require.Equal(t, "stage-orders", GroupOrders)
 	require.Equal(t, "127.0.0.1", Host)

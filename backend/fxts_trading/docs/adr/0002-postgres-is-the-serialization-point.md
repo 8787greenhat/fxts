@@ -28,10 +28,14 @@ trying to survive, and buys latency on the hot path.
 Postgres decides. Every command's guard is evaluated in SQL after the row lock is
 held, and no correctness decision is ever taken in memory.
 
-- Lock order is fixed: the account row first, then the order row, and account ids
-  sorted before any row is touched. Same order on the batch path and the drain path,
-  because two paths acquiring the same rows in opposite orders is precisely how
-  `40P01` appears at thousands of requests per second.
+- Lock order is fixed: the account rows first, ids sorted; then the order rows the batch
+  touches, ids sorted; then, on the close path only, an unlocked read of the close
+  history — replay diagnosis does not need to block a row it will not write. Same order
+  on the batch path and the drain path, because two paths acquiring the same rows in
+  opposite orders is precisely how `40P01` appears at thousands of requests per second.
+  ADR-0010 extended the order to the rows a batch reads before it writes; the account row
+  still comes first, which is what makes a batch close and a one-at-a-time close
+  non-deadlocking.
 - Isolation is the default `READ COMMITTED`. We do not need serializable: the guard
   is re-checked after the lock, and `SELECT ... FOR UPDATE` blocks until the
   competing transaction resolves and then reads the committed value.
@@ -60,3 +64,8 @@ held, and no correctness decision is ever taken in memory.
 - The database is on the critical path of every command, so pool exhaustion shows up
   as latency rather than as correctness risk. `DB_MAX_CONNS` bounds it and
   `fxts_db_acquire_waits_total` says whether workers are queueing on the pool.
+- Since ADR-0010 the sentence "no correctness decision is ever taken in memory" is
+  literally true: there is no account state in the process at all. What the batch reads
+  under the lock is the decision; the conditional write (`WHERE quota >= $1`,
+  `WHERE status = 'OPEN'`) is the assertion that the read was still true at the moment of
+  writing, and a failure there is a race or a bug, never a business answer.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 	"uuid"
 
@@ -14,16 +13,16 @@ import (
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
-	"fxts_trading/internal/state"
 )
 
-// ApplyPlace inserts every order and decrements each affected account's quota
-// once, in one transaction.
+// ApplyPlace resolves a batch of PLACE_ORDER in one transaction: it reads the rows
+// it is about to write, commits the orders that can succeed, and answers each order
+// it cannot write with the guard that refused it.
 //
-// Accounts are locked in sorted order before any order row is written, which is
-// what keeps two concurrent batches from taking the same rows in opposite orders
-// — the deadlock we would otherwise see at thousands of requests per second. The
-// same order (account, then order) is used on the one-at-a-time path.
+// Accounts are locked in sorted order before any order row is read or written, and
+// the order rows are locked in sorted order after them — the same order the
+// one-at-a-time path takes them in, which is what keeps two concurrent transactions
+// from deadlocking on the same rows (docs/adr/0002).
 func (d *DB) ApplyPlace(ctx context.Context, items []exec.Item) ([]exec.Outcome, error) {
 	var outcomes []exec.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
@@ -37,122 +36,245 @@ func (d *DB) ApplyPlace(ctx context.Context, items []exec.Item) ([]exec.Outcome,
 	return outcomes, nil
 }
 
+// placeTx decides every item's answer before it writes anything, then writes the
+// accepted subset. Refusing an order is that order's outcome, not the batch's: a
+// batch is a transport artifact, so what else happened to be loaded into the same
+// flush must not change an answer beyond the one rule below — one account is judged
+// against the whole demand this flush makes of it.
 func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.Outcome, error) {
-	totals, ids := accountTotals(items)
-
-	rows, err := tx.Query(ctx, `
-		SELECT account_id, status, quota FROM accounts
-		 WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE`, uuidArgs(ids))
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[uuid.UUID]bool, len(ids))
-	for rows.Next() {
-		var raw pgtype.UUID
-		var status string
-		var quota pgtype.Numeric
-		if err := rows.Scan(&raw, &status, &quota); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		id := uuidOf(raw)
-		seen[id] = true
-
-		q, err := money.FromNumeric(quota)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		// A guard failure here is a business answer about one account, but a batch
-		// cannot report partial success, so it rolls back and the drain names the
-		// reason per item.
-		if status != "ACTIVE" {
-			rows.Close()
-			return nil, fmt.Errorf("%w: account %s is %s", exec.ErrRollback, id, status)
-		}
-		if q.LessThan(totals[id]) {
-			rows.Close()
-			return nil, fmt.Errorf("%w: account %s quota %s below margin %s",
-				exec.ErrRollback, id, q, totals[id])
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(seen) != len(ids) {
-		return nil, fmt.Errorf("%w: %d of %d accounts do not exist",
-			exec.ErrRollback, len(ids)-len(seen), len(ids))
-	}
-
-	values := make([][]any, 0, len(items))
-	for _, it := range items {
-		at := int64(it.Command.Timestamp)
-		values = append(values, []any{
-			uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
-			money.ToNumeric(it.Price), money.ToNumeric(it.Margin),
-			"OPEN", at, at,
-		})
-	}
-	cols := []string{
-		"order_id", "account_id", "symbol", "side", "amount",
-		"order_quote", "margin", "status", "created_at", "updated_at",
-	}
-	n, err := tx.CopyFrom(ctx, pgx.Identifier{"orders"}, cols, pgx.CopyFromRows(values))
-	if err != nil {
-		// A duplicate order_id surfaces here as a constraint violation. That is not
-		// an infrastructure error, so the caller drains instead of retrying, and the
-		// drain reports the real reason.
-		return nil, err
-	}
-	if n != int64(len(items)) {
-		return nil, fmt.Errorf("%w: copied %d of %d orders", exec.ErrRollback, n, len(items))
-	}
-
-	// The locks are held, so this needs no quota guard: it can only succeed.
 	now := time.Now().UnixNano()
+
+	accIDs := accountIDs(items)
+	accounts, err := lockAccounts(ctx, tx, accIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	ordIDs := orderIDs(items)
+
+	// The rows this batch would write, read under the same row locks it would write
+	// them under. Reading first is what turns "a guard refused something" from a
+	// rolled-back transaction into a per-item answer.
+	existing, err := lockOrders(ctx, tx, ordIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	verdicts := make([]placeVerdict, len(items))
+	for i, it := range items {
+		if r, seen := existing[it.OrderID]; seen {
+			if r.AccountID != it.Account || r.Symbol != it.Symbol ||
+				r.Side != it.Side || r.Amount != it.Amount {
+				verdicts[i] = refusePlace(it, model.Rejectf(model.CodeOrderConflict,
+					"order %s already exists with different fields", it.OrderID))
+				continue
+			}
+			// A redelivered PLACE_ORDER: the row exists, so the first attempt
+			// committed. Answer from that row and take no margin a second time.
+			verdicts[i] = placeVerdict{state: vEcho, item: it,
+				data: model.NewPlaceOrderData(it.OrderID, r.Symbol, r.Side, r.Amount, r.Quote, r.Margin)}
+			continue
+		}
+
+		a, ok := accounts[it.Account]
+		if !ok {
+			verdicts[i] = refusePlace(it, model.Rejectf(model.CodeAccountNotFound,
+				"account %s does not exist", it.Account))
+			continue
+		}
+		if a.status != "ACTIVE" {
+			verdicts[i] = refusePlace(it, model.Rejectf(model.CodeAccountDeleted,
+				"account %s is deleted", it.Account))
+			continue
+		}
+		verdicts[i] = placeVerdict{state: vWaiting, item: it}
+	}
+
+	// The order id is the primary key, so exactly one copy of it can be written.
+	// Settling that before any money is judged matters: a copy that will not be
+	// written must not be counted against the account it claims to trade for.
+	// Same fields means the same command arriving twice; different fields is an id
+	// collision, which replaying cannot resolve.
+	winner := make(map[uuid.UUID]int, len(items))
+	for i, it := range items {
+		v := &verdicts[i]
+		if v.state != vWaiting {
+			continue
+		}
+		j, taken := winner[it.OrderID]
+		if !taken {
+			winner[it.OrderID] = i
+			continue
+		}
+		other := items[j]
+		if other.Account != it.Account || other.Symbol != it.Symbol ||
+			other.Side != it.Side || other.Amount != it.Amount {
+			v.state = vRefuse
+			v.reject = model.Rejectf(model.CodeOrderConflict,
+				"order %s already exists with different fields", it.OrderID)
+			continue
+		}
+		// A follower, not an answer yet: what it reports is whatever the copy that
+		// writes this order id ends up reporting, including a refusal.
+		v.state = vFollow
+		v.writer = j
+	}
+
+	// What each account is asked for, counted over the orders this batch will
+	// actually write for it.
+	need := make(map[uuid.UUID]money.Money, len(accIDs))
+	for _, id := range ordIDs {
+		i, ok := winner[id]
+		if !ok {
+			continue
+		}
+		it := items[i]
+		need[it.Account] = need[it.Account].Add(it.Margin)
+	}
+
+	// One quota decision per account, against everything this flush demands from it.
+	// Deciding order by order would make an order's answer depend on the accident of
+	// batch composition: two orders that fit together must both be accepted, and two
+	// that do not fit together must both be refused.
+	short := make(map[uuid.UUID]bool, len(need))
+	for id, total := range need {
+		if accounts[id].quota.LessThan(total) {
+			short[id] = true
+		}
+	}
+
+	for _, id := range ordIDs {
+		i, ok := winner[id]
+		if !ok {
+			continue
+		}
+		v := &verdicts[i]
+		it := items[i]
+		if short[it.Account] {
+			v.state = vRefuse
+			v.reject = model.Rejectf(model.CodeInsufficientQuota,
+				"quota %s below the %s account %s needs for this batch",
+				accounts[it.Account].quota, need[it.Account], it.Account)
+			continue
+		}
+		v.state = vWrite
+	}
+
+	// Followers report what the copy that wrote their order id reported — the same
+	// success, or the same refusal. Two copies of one command cannot answer twice
+	// with different news.
+	for i, it := range items {
+		v := &verdicts[i]
+		if v.state != vFollow {
+			continue
+		}
+		if verdicts[v.writer].state == vRefuse {
+			v.state = vRefuse
+			v.reject = verdicts[v.writer].reject
+			continue
+		}
+		v.state = vEcho
+		v.data = model.NewPlaceOrderData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)
+	}
+
+	// Deduct first, with the guard inside the statement. PostgreSQL re-checks it
+	// after the lock it already holds, so the row is still the authority even though
+	// the comparison above ran: a disagreement here is an assertion about this
+	// transaction, not a business answer, and the batch rolls back for the drain.
 	var batch pgx.Batch
-	for _, id := range ids {
+	deduct := make([]uuid.UUID, 0, len(need))
+	for _, id := range accIDs {
+		if short[id] || !need[id].IsPositive() {
+			continue
+		}
 		batch.Queue(`
 			UPDATE accounts SET quota = quota - $1, updated_at = $2
-			 WHERE account_id = $3 RETURNING balance, quota`,
-			money.ToNumeric(totals[id]), now, uuidArg(id))
+			 WHERE account_id = $3 AND quota >= $1`,
+			money.ToNumeric(need[id]), now, uuidArg(id))
+		deduct = append(deduct, id)
 	}
-	br := tx.SendBatch(ctx, &batch)
-	defer br.Close()
+	if len(deduct) > 0 {
+		// The reader must be closed before the COPY below, which needs the same
+		// connection: an open batch reader leaves the connection busy, and PostgreSQL
+		// fails the next statement rather than queuing it.
+		br := tx.SendBatch(ctx, &batch)
+		err := readDeductions(br, deduct, need)
+		if closeErr := br.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 
-	after := make(map[uuid.UUID]state.Account, len(ids))
-	for _, id := range ids {
-		var balance, quota pgtype.Numeric
-		if err := br.QueryRow().Scan(&balance, &quota); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("%w: account %s vanished mid-batch", exec.ErrRollback, id)
-			}
-			return nil, err
+	writes := make([]exec.Item, 0, len(winner))
+	for _, id := range ordIDs {
+		i, ok := winner[id]
+		if ok && verdicts[i].state == vWrite {
+			writes = append(writes, items[i])
 		}
-		b, err := moneyFrom(balance)
+	}
+	if len(writes) > 0 {
+		values := make([][]any, 0, len(writes))
+		for _, it := range writes {
+			values = append(values, []any{
+				uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
+				money.ToNumeric(it.Price), money.ToNumeric(it.Margin),
+				"OPEN", int64(it.Command.Timestamp), now,
+			})
+		}
+		cols := []string{
+			"order_id", "account_id", "symbol", "side", "amount",
+			"order_quote", "margin", "status", "created_at", "updated_at",
+		}
+		n, err := tx.CopyFrom(ctx, pgx.Identifier{"orders"}, cols, pgx.CopyFromRows(values))
 		if err != nil {
+			// A duplicate order_id that the read above did not see is a race with
+			// another worker, not a business answer. The drain re-runs every item
+			// and names each one, so a replay answers from the committed row.
 			return nil, err
 		}
-		q, err := moneyFrom(quota)
-		if err != nil {
-			return nil, err
+		if n != int64(len(writes)) {
+			return nil, fmt.Errorf("%w: copied %d of %d orders", exec.ErrRollback, n, len(writes))
 		}
-		after[id] = state.Account{Balance: b, Quota: q}
 	}
 
 	outcomes := make([]exec.Outcome, 0, len(items))
-	for _, it := range items {
-		outcomes = append(outcomes, exec.OK(it, model.NewPlaceOrderData(
-			it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
-	}
-	for id, a := range after {
-		d.accounts.Put(id, a)
+	for i, it := range items {
+		v := verdicts[i]
+		switch v.state {
+		case vWrite:
+			outcomes = append(outcomes, exec.OK(v.item, model.NewPlaceOrderData(
+				it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
+		case vEcho:
+			outcomes = append(outcomes, exec.OK(v.item, v.data))
+		default:
+			outcomes = append(outcomes, exec.Rejected(v.item, v.reject))
+		}
 	}
 	return outcomes, nil
 }
 
-// ApplyClose closes orders and credits the accounts that owned them.
+// readDeductions reads one result per guarded deduction. A statement that affected no
+// row is the guard refusing what the locked read had already promised: that
+// disagreement is an assertion about this transaction, not a business answer, so it
+// rolls the batch back and the drain names each item on its own.
+func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]money.Money) error {
+	for _, id := range deduct {
+		tag, err := br.Exec()
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: quota guard refused %s on account %s after the lock",
+				exec.ErrRollback, need[id], id)
+		}
+	}
+	return nil
+}
+
+// ApplyClose closes orders and credits the accounts that owned them, in one
+// transaction, answering per item exactly as ApplyPlace does.
 //
 // The order rows are read because they, not the payload, decide the arithmetic:
 // side, amount and the price the order opened at. Quotes are fetched after that
@@ -171,6 +293,8 @@ func (d *DB) ApplyClose(ctx context.Context, items []exec.Item, at exec.QuoteAt)
 	return outcomes, nil
 }
 
+// orderRow is what a close needs from an order: the row is the only trustworthy
+// source of the side, the amount and the price the order opened at.
 type orderRow struct {
 	AccountID uuid.UUID
 	Symbol    string
@@ -181,133 +305,196 @@ type orderRow struct {
 	Status    string
 }
 
+// closeRow is the history of a position that has already been closed. Its close_id
+// is what tells a redelivered CLOSE_ORDER from a second close of the same order.
+type closeRow struct {
+	CloseID uuid.UUID
+	Symbol  string
+	Amount  int64
+	Quote   money.Money
+	Change  money.Money
+}
+
 func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.QuoteAt) ([]exec.Outcome, error) {
-	orderIDs := make([]uuid.UUID, 0, len(items))
-	for _, it := range items {
-		orderIDs = append(orderIDs, it.OrderID)
-	}
-
-	// Account locks first, in sorted order — the same order the drain path takes
-	// them in, and the reason a close in this batch cannot deadlock against a
-	// one-at-a-time close in another worker.
-	accountIDs := make([]uuid.UUID, 0, len(items))
-	seenAccount := make(map[uuid.UUID]bool, len(items))
-	for _, it := range items {
-		if !seenAccount[it.Account] {
-			seenAccount[it.Account] = true
-			accountIDs = append(accountIDs, it.Account)
-		}
-	}
-	sortIDs(accountIDs)
-
-	accounts, err := tx.Query(ctx, `
-		SELECT account_id FROM accounts WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE`,
-		uuidArgs(accountIDs))
-	if err != nil {
-		return nil, err
-	}
-	found := 0
-	for accounts.Next() {
-		found++
-	}
-	accounts.Close()
-	if err := accounts.Err(); err != nil {
-		return nil, err
-	}
-	if found != len(accountIDs) {
-		return nil, fmt.Errorf("%w: %d of %d accounts do not exist",
-			exec.ErrRollback, len(accountIDs)-found, len(accountIDs))
-	}
-
-	rows := map[uuid.UUID]orderRow{}
-	q, err := tx.Query(ctx, `
-		SELECT order_id, account_id, symbol, side, amount, margin, order_quote, status
-		  FROM orders WHERE order_id = ANY($1) FOR UPDATE`, uuidArgs(orderIDs))
-	if err != nil {
-		return nil, err
-	}
-	for q.Next() {
-		var rawID, rawAccount pgtype.UUID
-		var r orderRow
-		var margin, quote pgtype.Numeric
-		if err := q.Scan(&rawID, &rawAccount, &r.Symbol, &r.Side, &r.Amount, &margin, &quote, &r.Status); err != nil {
-			q.Close()
-			return nil, err
-		}
-		r.AccountID = uuidOf(rawAccount)
-		if r.Margin, err = money.FromNumeric(margin); err != nil {
-			q.Close()
-			return nil, err
-		}
-		if r.Quote, err = money.FromNumeric(quote); err != nil {
-			q.Close()
-			return nil, err
-		}
-		rows[uuidOf(rawID)] = r
-	}
-	q.Close()
-	if err := q.Err(); err != nil {
-		return nil, err
-	}
-
 	now := time.Now()
-	priced := make([]exec.Item, 0, len(items))
-	for _, it := range items {
-		r, ok := rows[it.OrderID]
+
+	// Account locks first, in sorted order, then order rows in sorted order, then
+	// the close history. This is the same order closeOne takes the rows in, and the
+	// reason a close in this batch cannot deadlock against a one-at-a-time close in
+	// another worker.
+	accIDs := accountIDs(items)
+	accounts, err := lockAccounts(ctx, tx, accIDs)
+	if err != nil {
+		return nil, err
+	}
+	ordIDs := orderIDs(items)
+	orders, err := lockOrders(ctx, tx, ordIDs)
+	if err != nil {
+		return nil, err
+	}
+	closed, err := closeHistories(ctx, tx, ordIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	verdicts := make([]closeVerdict, len(items))
+	for i, it := range items {
+		if _, ok := accounts[it.Account]; !ok {
+			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeAccountNotFound,
+				"account %s does not exist", it.Account))
+			continue
+		}
+		r, ok := orders[it.OrderID]
 		if !ok {
-			return nil, fmt.Errorf("%w: order %s does not exist", exec.ErrRollback, it.OrderID)
+			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+				"order %s does not exist", it.OrderID))
+			continue
 		}
 		if r.AccountID != it.Account {
-			return nil, fmt.Errorf("%w: order %s belongs to another account", exec.ErrRollback, it.OrderID)
+			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderConflict,
+				"order %s belongs to account %s, not %s", it.OrderID, r.AccountID, it.Account))
+			continue
+		}
+		// The row, not the payload, decides the arithmetic from here on.
+		it.Symbol, it.Side, it.Amount, it.Margin = r.Symbol, r.Side, r.Amount, r.Margin
+
+		if c, seen := closed[it.OrderID]; seen {
+			if c.CloseID == it.CloseID {
+				// The same close arriving twice. The stored row is the truth about
+				// what was credited, so it is what we report: a replay must not
+				// claim different numbers than the first attempt. It reads no
+				// account row, so it reports no post-state either.
+				verdicts[i] = closeVerdict{state: vEcho, item: it, data: model.CloseData{
+					CloseID:        c.CloseID.String(),
+					OrderID:        it.OrderID.String(),
+					Symbol:         c.Symbol,
+					CloseQuote:     money.Text(c.Quote),
+					BalanceChange:  money.Text(c.Change),
+					MarginReturned: money.Text(it.Margin),
+				}}
+				continue
+			}
+			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+				"order %s was closed by %s, not %s", it.OrderID, c.CloseID, it.CloseID))
+			continue
 		}
 		if r.Status != "OPEN" {
-			return nil, fmt.Errorf("%w: order %s is already closed", exec.ErrRollback, it.OrderID)
+			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+				"order %s is closed and has no close row", it.OrderID))
+			continue
 		}
+
 		quote, err := at(r.Symbol, now)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", exec.ErrRollback, err)
+			// NO_QUOTE and QUOTE_STALE are answers, not accidents: an order on a
+			// symbol nobody is quoting does not become closable by trying again.
+			verdicts[i] = refuseClose(it, rejectFromErr(err))
+			continue
 		}
-		it.Symbol, it.Side, it.Amount, it.Margin = r.Symbol, r.Side, r.Amount, r.Margin
 		it.CloseQuote = closePrice(r.Side, quote)
 		it.BalanceChange = realizedPnl(r, it.CloseQuote)
-		priced = append(priced, it)
+		verdicts[i] = closeVerdict{state: vWrite, item: it}
 	}
 
-	// The close-once guard, in one statement: a row that is not OPEN cannot be
-	// flipped, so a short count means something in this batch was already closed.
-	tag, err := tx.Exec(ctx, `
-		UPDATE orders SET status = 'CLOSED', updated_at = $2
-		 WHERE order_id = ANY($1) AND status = 'OPEN'`, uuidArgs(orderIDs), now.UnixNano())
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() != int64(len(items)) {
-		return nil, fmt.Errorf("%w: flipped %d of %d orders",
-			exec.ErrRollback, tag.RowsAffected(), len(items))
+	// One position closes exactly once, so at most one copy of an order earns a close
+	// row. A second copy carrying the same close_id is that close arriving twice and
+	// is answered from the copy that writes it; a different close_id is the close-once
+	// violation, which the unique index on closes(order_id) would refuse anyway.
+	winner := make(map[uuid.UUID]int, len(items))
+	for i, it := range items {
+		v := &verdicts[i]
+		if v.state != vWrite {
+			continue
+		}
+		j, taken := winner[it.OrderID]
+		if !taken {
+			winner[it.OrderID] = i
+			continue
+		}
+		if items[j].CloseID == it.CloseID {
+			v.state = vFollow
+			v.writer = j
+			continue
+		}
+		v.state = vRefuse
+		v.reject = model.Rejectf(model.CodeOrderNotOpen,
+			"order %s was closed by %s, not %s", it.OrderID, items[j].CloseID, it.CloseID)
 	}
 
-	cols := []string{
-		"close_id", "order_id", "account_id", "symbol", "amount",
-		"close_quote", "balance_change", "source", "created_at",
+	// A follower reports the numbers the winner credited. Nothing here re-reads the
+	// account row, so it reports no post-state — as a replay never does.
+	for i, it := range items {
+		v := &verdicts[i]
+		if v.state != vFollow {
+			continue
+		}
+		w := verdicts[v.writer]
+		v.state = vEcho
+		v.data = model.CloseData{
+			CloseID:        it.CloseID.String(),
+			OrderID:        it.OrderID.String(),
+			Symbol:         it.Symbol,
+			CloseQuote:     money.Text(w.item.CloseQuote),
+			BalanceChange:  money.Text(w.item.BalanceChange),
+			MarginReturned: money.Text(it.Margin),
+		}
 	}
-	closes := make([][]any, 0, len(priced))
-	for _, it := range priced {
-		closes = append(closes, []any{
-			uuidArg(it.CloseID), uuidArg(it.OrderID), uuidArg(it.Account),
-			it.Symbol, it.Amount,
-			money.ToNumeric(it.CloseQuote), money.ToNumeric(it.BalanceChange),
-			it.Command.Source, int64(it.Command.Timestamp),
-		})
+
+	// The close-once guard, in one statement over the accepted subset. The rows are
+	// locked, so a short count means another transaction closed one of them between
+	// our read and our lock — a race the drain answers exactly.
+	var flipped []uuid.UUID
+	for _, id := range ordIDs {
+		if _, ok := winner[id]; ok {
+			flipped = append(flipped, id)
+		}
 	}
-	n, err := tx.CopyFrom(ctx, pgx.Identifier{"closes"}, cols, pgx.CopyFromRows(closes))
-	if err != nil {
-		// A duplicate close_id, or a second close on the same order, trips a unique
-		// index. The drain distinguishes an idempotent replay from a real double
-		// close.
-		return nil, err
+	if len(flipped) > 0 {
+		rows, err := tx.Query(ctx, `
+			UPDATE orders SET status = 'CLOSED', updated_at = $2
+			 WHERE order_id = ANY($1) AND status = 'OPEN'
+			 RETURNING order_id`, uuidArgs(flipped), now.UnixNano())
+		if err != nil {
+			return nil, err
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if count != len(flipped) {
+			return nil, fmt.Errorf("%w: flipped %d of %d orders", exec.ErrRollback, count, len(flipped))
+		}
 	}
-	if n != int64(len(priced)) {
-		return nil, fmt.Errorf("%w: copied %d of %d closes", exec.ErrRollback, n, len(priced))
+
+	if len(flipped) > 0 {
+		cols := []string{
+			"close_id", "order_id", "account_id", "symbol", "amount",
+			"close_quote", "balance_change", "source", "created_at",
+		}
+		values := make([][]any, 0, len(flipped))
+		for _, id := range flipped {
+			v := verdicts[winner[id]]
+			values = append(values, []any{
+				uuidArg(v.item.CloseID), uuidArg(v.item.OrderID), uuidArg(v.item.Account),
+				v.item.Symbol, v.item.Amount,
+				money.ToNumeric(v.item.CloseQuote), money.ToNumeric(v.item.BalanceChange),
+				v.item.Command.Source, int64(v.item.Command.Timestamp),
+			})
+		}
+		n, err := tx.CopyFrom(ctx, pgx.Identifier{"closes"}, cols, pgx.CopyFromRows(values))
+		if err != nil {
+			// A unique index on close_id or order_id firing here means another
+			// worker wrote the close our read did not see. The drain tells a
+			// redelivered close from a real double close.
+			return nil, err
+		}
+		if n != int64(len(flipped)) {
+			return nil, fmt.Errorf("%w: copied %d of %d closes", exec.ErrRollback, n, len(flipped))
+		}
 	}
 
 	// The account is credited whether or not it is still ACTIVE: the margin was
@@ -316,14 +503,20 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 	// Balance moves by the PnL alone. Quota moves by the PnL plus the margin the
 	// order had locked: a place took that margin from quota and left balance
 	// untouched, so crediting it to balance too would pay the same money twice.
-	credited := make(map[uuid.UUID]money.Money, len(accountIDs))
-	released := make(map[uuid.UUID]money.Money, len(accountIDs))
-	for _, it := range priced {
+	credited := make(map[uuid.UUID]money.Money, len(accIDs))
+	released := make(map[uuid.UUID]money.Money, len(accIDs))
+	for _, id := range flipped {
+		it := verdicts[winner[id]].item
 		credited[it.Account] = credited[it.Account].Add(it.BalanceChange)
 		released[it.Account] = released[it.Account].Add(it.BalanceChange.Add(it.Margin))
 	}
+
 	var batch pgx.Batch
-	for _, id := range accountIDs {
+	paid := make([]uuid.UUID, 0, len(accIDs))
+	for _, id := range accIDs {
+		if _, ok := credited[id]; !ok {
+			continue
+		}
 		batch.Queue(`
 			UPDATE accounts
 			   SET balance = balance + $1, quota = quota + $2, updated_at = $3
@@ -331,45 +524,50 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 			 RETURNING balance, quota`,
 			money.ToNumeric(credited[id]), money.ToNumeric(released[id]),
 			now.UnixNano(), uuidArg(id))
+		paid = append(paid, id)
 	}
-	br := tx.SendBatch(ctx, &batch)
-	defer br.Close()
 
-	after := make(map[uuid.UUID]state.Account, len(accountIDs))
-	for _, id := range accountIDs {
-		var balance, quota pgtype.Numeric
-		if err := br.QueryRow().Scan(&balance, &quota); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("%w: account %s vanished mid-close", exec.ErrRollback, id)
+	after := make(map[uuid.UUID]moneyPair, len(paid))
+	if len(paid) > 0 {
+		br := tx.SendBatch(ctx, &batch)
+		defer br.Close()
+		for _, id := range paid {
+			var balance, quota pgtype.Numeric
+			if err := br.QueryRow().Scan(&balance, &quota); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil, fmt.Errorf("%w: account %s vanished mid-close", exec.ErrRollback, id)
+				}
+				return nil, err
 			}
-			return nil, err
+			m, err := moneyPairFrom(balance, quota)
+			if err != nil {
+				return nil, err
+			}
+			after[id] = m
 		}
-		b, err := moneyFrom(balance)
-		if err != nil {
-			return nil, err
-		}
-		q2, err := moneyFrom(quota)
-		if err != nil {
-			return nil, err
-		}
-		after[id] = state.Account{Balance: b, Quota: q2}
 	}
 
-	outcomes := make([]exec.Outcome, 0, len(priced))
-	for _, it := range priced {
-		outcomes = append(outcomes, exec.OK(it, model.CloseData{
-			CloseID:        it.CloseID.String(),
-			OrderID:        it.OrderID.String(),
-			Symbol:         it.Symbol,
-			CloseQuote:     money.Text(it.CloseQuote),
-			BalanceChange:  money.Text(it.BalanceChange),
-			MarginReturned: money.Text(it.Margin),
-			BalanceAfter:   money.Text(after[it.Account].Balance),
-			QuotaAfter:     money.Text(after[it.Account].Quota),
-		}))
-	}
-	for id, a := range after {
-		d.accounts.Put(id, a)
+	outcomes := make([]exec.Outcome, 0, len(items))
+	for i := range items {
+		v := verdicts[i]
+		switch v.state {
+		case vWrite:
+			post := after[v.item.Account]
+			outcomes = append(outcomes, exec.OK(v.item, model.CloseData{
+				CloseID:        v.item.CloseID.String(),
+				OrderID:        v.item.OrderID.String(),
+				Symbol:         v.item.Symbol,
+				CloseQuote:     money.Text(v.item.CloseQuote),
+				BalanceChange:  money.Text(v.item.BalanceChange),
+				MarginReturned: money.Text(v.item.Margin),
+				BalanceAfter:   money.Text(post.Balance),
+				QuotaAfter:     money.Text(post.Quota),
+			}))
+		case vEcho:
+			outcomes = append(outcomes, exec.OK(v.item, v.data))
+		default:
+			outcomes = append(outcomes, exec.Rejected(v.item, v.reject))
+		}
 	}
 	return outcomes, nil
 }
@@ -398,6 +596,12 @@ func realizedPnl(r orderRow, closeQuote money.Money) money.Money {
 
 // ApplyAccount runs CREATE_ACCOUNT, UPDATE_BALANCE and DELETE_ACCOUNT as one
 // pipelined transaction: no COPY needed, and the guard lives in each statement.
+//
+// Unlike places and closes, this batch is all-or-nothing. Its guards refuse for
+// reasons a read cannot pre-decide — an update against an account that is not
+// ACTIVE says nothing about whether the account is missing or deleted — so a
+// refused statement rolls the transaction back and the drain diagnoses each item
+// exactly. Account commands are provisioning, not the hot path.
 func (d *DB) ApplyAccount(ctx context.Context, items []exec.Item) ([]exec.Outcome, error) {
 	var outcomes []exec.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
@@ -484,21 +688,14 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 			}
 		}
 
-		b, err := moneyFrom(balance)
+		m, err := moneyPairFrom(balance, quota)
 		if err != nil {
 			return nil, err
 		}
-		q, err := moneyFrom(quota)
-		if err != nil {
-			return nil, err
-		}
-		d.accounts.Put(it.Account, state.Account{
-			Balance: b, Quota: q, Deleted: it.Kind == exec.KindDelete,
-		})
 		outcomes = append(outcomes, exec.OK(it, model.AccountData{
 			AccountID:    it.Account.String(),
-			BalanceAfter: money.Text(b),
-			QuotaAfter:   money.Text(q),
+			BalanceAfter: money.Text(m.Balance),
+			QuotaAfter:   money.Text(m.Quota),
 			Delta:        deltaText(it),
 			Duplicate:    duplicate,
 		}))
@@ -513,6 +710,154 @@ func deltaText(it exec.Item) string {
 	return money.Text(it.Delta)
 }
 
-func sortIDs(ids []uuid.UUID) {
-	sort.Slice(ids, func(i, j int) bool { return ids[i].Compare(ids[j]) < 0 })
+// verdict is one item's answer inside a batch, decided before the batch writes.
+type verdict int
+
+const (
+	// vWrite is accepted: the item is written and its account is touched.
+	vWrite verdict = iota
+	// vEcho answers OK from a row that already exists, or from the first copy of the
+	// same command in this flush. It writes nothing and moves no money.
+	vEcho
+	// vRefuse answers REJECTED with the guard that refused it.
+	vRefuse
+	// vWaiting is a place whose account's total demand is not yet known.
+	vWaiting
+	// vFollow is a second copy of one command inside this flush. It reports whatever
+	// the copy that writes the row reported, which is settled by the time it is read.
+	vFollow
+)
+
+// placeVerdict is a place's answer plus the data its OK carries.
+type placeVerdict struct {
+	state  verdict
+	writer int
+	item   exec.Item
+	data   model.PlaceOrderData
+	reject model.Reject
+}
+
+// closeVerdict is a close's answer. It carries its own copy of the item because a
+// close's symbol, side, amount and margin come from the order row, not the payload.
+type closeVerdict struct {
+	state  verdict
+	writer int
+	item   exec.Item
+	data   model.CloseData
+	reject model.Reject
+}
+
+func refusePlace(it exec.Item, r model.Reject) placeVerdict {
+	return placeVerdict{state: vRefuse, item: it, reject: r}
+}
+
+func refuseClose(it exec.Item, r model.Reject) closeVerdict {
+	return closeVerdict{state: vRefuse, item: it, reject: r}
+}
+
+// accountState is the part of an account row a batch needs to decide an answer.
+type accountState struct {
+	status string
+	quota  money.Money
+}
+
+// lockAccounts locks every account the batch touches, in sorted order, and returns
+// what each one can support. Sorted order is the deadlock rule (docs/adr/0002): a
+// batch that locked rows in arrival order would deadlock against a drain that locks
+// one account at a time.
+func lockAccounts(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]accountState, error) {
+	out := make(map[uuid.UUID]accountState, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT account_id, status, quota FROM accounts
+		 WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE`, uuidArgs(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw pgtype.UUID
+		var status string
+		var quota pgtype.Numeric
+		if err := rows.Scan(&raw, &status, &quota); err != nil {
+			return nil, err
+		}
+		q, err := money.FromNumeric(quota)
+		if err != nil {
+			return nil, err
+		}
+		out[uuidOf(raw)] = accountState{status: status, quota: q}
+	}
+	return out, rows.Err()
+}
+
+// lockOrders locks the order rows a batch touches, in sorted order, and returns the
+// ones that exist. Absent means "this order does not exist", which is an answer the
+// batch can give without a rollback.
+func lockOrders(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]orderRow, error) {
+	out := make(map[uuid.UUID]orderRow, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT order_id, account_id, symbol, side, amount, margin, order_quote, status
+		  FROM orders WHERE order_id = ANY($1) ORDER BY order_id FOR UPDATE`, uuidArgs(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rawID, rawAccount pgtype.UUID
+		var r orderRow
+		var margin, quote pgtype.Numeric
+		if err := rows.Scan(&rawID, &rawAccount, &r.Symbol, &r.Side, &r.Amount,
+			&margin, &quote, &r.Status); err != nil {
+			return nil, err
+		}
+		r.AccountID = uuidOf(rawAccount)
+		if r.Margin, err = money.FromNumeric(margin); err != nil {
+			return nil, err
+		}
+		if r.Quote, err = money.FromNumeric(quote); err != nil {
+			return nil, err
+		}
+		out[uuidOf(rawID)] = r
+	}
+	return out, rows.Err()
+}
+
+// closeHistories reads the close rows for these orders. No lock: the order row
+// above already serializes anyone closing the same position, so this read only has
+// to tell a redelivered close from a second close of an already-closed order.
+func closeHistories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]closeRow, error) {
+	out := make(map[uuid.UUID]closeRow, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT order_id, close_id, symbol, amount, close_quote, balance_change
+		  FROM closes WHERE order_id = ANY($1) ORDER BY order_id`, uuidArgs(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rawOrder, rawClose pgtype.UUID
+		var c closeRow
+		var quote, change pgtype.Numeric
+		if err := rows.Scan(&rawOrder, &rawClose, &c.Symbol, &c.Amount, &quote, &change); err != nil {
+			return nil, err
+		}
+		c.CloseID = uuidOf(rawClose)
+		if c.Quote, err = money.FromNumeric(quote); err != nil {
+			return nil, err
+		}
+		if c.Change, err = money.FromNumeric(change); err != nil {
+			return nil, err
+		}
+		out[uuidOf(rawOrder)] = c
+	}
+	return out, rows.Err()
 }

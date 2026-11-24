@@ -68,10 +68,6 @@ var (
 	// before the item is reported as INTERNAL.
 	RetryAttempts int
 
-	// AccountsMax bounds the account pre-check cache. Below it the bound never
-	// binds; it exists so a long-lived process cannot grow without limit.
-	AccountsMax int
-
 	InstanceID string
 	Host       string
 	Port       string
@@ -146,10 +142,6 @@ func Load() error {
 	if err != nil {
 		return err
 	}
-	accountsMax, err := intFromEnv("ACCOUNTS_MAX", 100_000)
-	if err != nil {
-		return err
-	}
 
 	BrokerKind = kind
 	KafkaBrokers = kafkaBrokers
@@ -172,7 +164,6 @@ func Load() error {
 	CmdMaxSkew = cmdMaxSkew
 	TxTimeout = txTimeout
 	RetryAttempts = retries
-	AccountsMax = accountsMax
 	InstanceID = instanceID()
 	Host = stringFromEnv("HOST", "0.0.0.0")
 	Port = stringFromEnv("PORT", "8081")

@@ -6,7 +6,13 @@
 # an empty database, or the numbers describe whatever an earlier run left behind.
 #
 #   scripts/measure.sh            # the laptop sweep below
+#   scripts/measure.sh quota 2000 1000 8 12 25   # one run, accounts funded in the tens
 #   OUTDIR=/tmp/m BIN=/tmp/tradingd scripts/measure.sh
+#
+# The last argument is the balance every seeded account starts with. It matters more
+# than the rate: an order's margin is amount x price / 10, so a balance of a million
+# never runs out and the quota guard is never exercised, while a balance of 25 makes
+# most orders a refusal.
 #
 # What it refuses to report is the point: an instance that never bound its port, a
 # second member in the consumer group, or a topic carrying a previous run's backlog
@@ -17,6 +23,10 @@ cd "$(dirname "$0")/.."
 OUT="${OUTDIR:-/tmp/opencode}"
 BIN="${BIN:-$OUT/tradingd}"
 CONTAINER="${CONTAINER_PREFIX:-fxts-trading}"
+# Every artifact goes here, so pointing OUTDIR at a new directory keeps one sweep's
+# evidence instead of overwriting another's — and it has to exist before the first
+# redirect does.
+mkdir -p "$OUT"
 
 set -a
 . ./.env
@@ -108,13 +118,40 @@ check() {
 	);" >"$OUT/check-$1.txt"
 }
 
+# What a run cost the service, as distinct from what it cost the client. A rollback
+# is a transaction that committed nothing and had to be replayed one item at a time,
+# and a drain item is a command resolved outside a batch: a refusal that is an answer
+# should not move either number, which is what tells a guard from a failure.
+delta() {
+	name="$1"
+	awk '
+	  FNR==NR { before[$1] = $2; next }
+	  { after[$1] = $2 }
+	  END {
+	    for (k in after) {
+	      d = after[k] - (k in before ? before[k] : 0)
+	      if (d > 0 && k ~ /^fxts_(batch_rollbacks_total|drain_items_total|infra_retries_total|infra_failures_total|rejections_total|accepted_total|produce_failures_total|dlq_published_total)/)
+        printf "  %-70s %d\n", k, d
+	    }
+	  }
+	' "$OUT/m-$name-before.txt" "$OUT/m-$name-after.txt" | sort >"$OUT/delta-$name.txt"
+	echo "  counters that moved:"
+	cat "$OUT/delta-$name.txt" || echo "    none"
+}
+
 measure() {
 	name="$1" rate="$2" accounts="$3" symbols="$4" workers="$5"
+	# Default balance, unless the caller asked for one that runs out. A million is
+	# what the SLO run uses because no laptop rate exhausts it; a small balance is
+	# the only way to exercise the quota guard at all.
+	balance="${6:-1000000}"
 
 	reset
 	start "$name"
 	curl -s -m 3 "http://127.0.0.1:$PORT/metrics" >"$OUT/m-$name-before.txt"
-	(set -a; . ./.env; set +a; "$(dirname "$BIN")/loadgen" -rate "$rate" 		-duration "$DURATION" -accounts "$accounts" -symbols "$symbols" 		-close-ratio 0.5 -workers "$workers") >"$OUT/lg-$name.log" 2>&1
+	(set -a; . ./.env; set +a; "$(dirname "$BIN")/loadgen" -rate "$rate" \
+		-duration "$DURATION" -accounts "$accounts" -symbols "$symbols" \
+		-close-ratio 0.5 -workers "$workers" -balance "$balance") >"$OUT/lg-$name.log" 2>&1
 	# The backlog has to drain before counting: the report times commands, so
 	# answers still in flight would read as unanswered.
 	sleep 5
@@ -123,19 +160,24 @@ measure() {
 		>"$OUT/lag-$name.txt" 2>&1 || true
 	check "$name"
 	grep -c WARN "$OUT/tradingd-run.log" >"$OUT/warn-$name.txt" || true
-	echo "== $name rate=$rate accounts=$accounts workers=$workers done"
+	echo "== $name rate=$rate accounts=$accounts workers=$workers balance=$balance done"
+	delta "$name"
 }
 
-# With arguments — name rate accounts symbols workers — it runs one measurement,
-# which is what DURATION=3s scripts/measure.sh quick 200 20 4 4 is for.
+# With arguments — name rate accounts symbols workers [balance] — it runs one
+# measurement, which is what DURATION=3s scripts/measure.sh quick 200 20 4 4 is for.
 if [ $# -gt 0 ]; then
-	measure "$1" "$2" "$3" "$4" "$5"
+	measure "$1" "$2" "$3" "$4" "$5" "${6:-1000000}"
 else
 	# Where the p99 ≤ 50ms target holds on this machine, then the target itself. A
 	# laptop cannot offer 2 000 cmd/s to a containerized broker; see docs/MEASUREMENT.md.
 	measure r200 200 100 8 4
 	measure r500 500 100 8 4
 	measure r2000 2000 1000 20 12
+	# The same load against accounts funded in the tens: every order past the third
+	# is refused, so this is the run that exercises the quota guard. The numbers to
+	# read are REJECTED by code and the counter delta above, not the percentiles.
+	measure quota2000 2000 1000 8 12 25
 fi
 kill_all
 echo ALL_DONE

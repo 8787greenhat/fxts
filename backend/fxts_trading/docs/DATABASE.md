@@ -152,14 +152,22 @@ command and not a whole batch after a retry storm.
 
 Postgres is the serialization point (ADR-0002). The rules that keep it that way:
 
-- **Lock order is fixed**: the account row first, then the order row, and account ids
-  sorted before any row is touched. The batch path and the one-at-a-time drain take
-  them in the same order, because two paths acquiring the same rows in opposite orders
-  is exactly how `40P01` appears under load.
+- **Lock order is fixed**: the account rows, ids sorted; then the order rows the batch
+  touches, ids sorted; then, on the close path only, an unlocked read of the close
+  history — replay diagnosis does not need to block a row it will not write. The batch
+  path and the one-at-a-time drain take them in the same order, because two paths
+  acquiring the same rows in opposite orders is exactly how `40P01` appears under load
+  (ADR-0002, extended by ADR-0010).
 - **Isolation is the default `READ COMMITTED`.** Guards are written as conditional
   statements or re-read under `FOR UPDATE`, so PostgreSQL re-checks them after the
   lock and sees the competing transaction's committed value. Serializable would cost
   more than it buys.
+- **The read decides, the write asserts.** A batch reads the accounts and orders it is
+  about to write, decides each item from those rows, and then writes with
+  `UPDATE accounts SET quota = quota - $1 WHERE account_id = $2 AND quota >= $1`. If
+  that statement affects no rows, the read was not true at the moment of writing: the
+  transaction rolls back and drains, because nothing can name which item raced.
+  `WHERE status = 'OPEN'` plays the same role on the close path.
 - **`TX_TIMEOUT`** bounds one batch transaction (default 5s). A transaction that blows
   it is rolled back and the batch is drained item by item.
 

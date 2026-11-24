@@ -75,10 +75,6 @@ var (
 		Name: "fxts_quote_discarded_total",
 		Help: "Quote entries discarded as not-newer-or-invalid.",
 	})
-	AccountsCached = promauto.With(Registry).NewGauge(prometheus.GaugeOpts{
-		Name: "fxts_accounts_cached",
-		Help: "Accounts held in the pre-check cache.",
-	})
 	DBConnections = promauto.With(Registry).NewGaugeVec(prometheus.GaugeOpts{
 		Name: "fxts_db_connections",
 		Help: "pgx pool state: used, idle, max.",

@@ -1,6 +1,10 @@
 # 5. Memory is a pre-check, never a decision
 
-Status: accepted.
+Status: superseded by [ADR-0010](0010-a-batch-validates-before-it-writes.md). The cache
+this describes is gone: `internal/state` no longer exists, and quota is decided only inside
+the batch's transaction. The text is kept because the failure it was written to avoid — an
+in-memory number accepting money that does not exist — is still the reason the decision
+below is the one that replaced it.
 
 ## Context
 
@@ -53,3 +57,13 @@ commands out, never to rule them in.
 - Testing the real decision paths does not need the cache populated, so unit tests run
   against an empty cache and the database-backed integration tests are where quota
   behaviour is actually proved.
+
+## What replaced it
+
+The one-directional error was not as bounded as the argument above assumed. `DropAll` ran
+on a Kafka partition revocation and on nothing else, so a Pulsar rebalance widened the
+stale window without invalidating anything, and there was no TTL to close it. Meanwhile the
+read the cache avoided was the read of an order that was going to be refused anyway — the
+accepted path pays for the locked account read regardless — and a refusal the cache missed
+cost a rolled-back batch plus the drain. ADR-0010 removed the second decider instead of
+making it more nearly right.

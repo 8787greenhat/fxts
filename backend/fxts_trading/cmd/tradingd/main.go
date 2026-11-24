@@ -24,10 +24,8 @@ import (
 	"fxts_trading/internal/debug"
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/logger"
-	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/quote"
 	"fxts_trading/internal/repo"
-	"fxts_trading/internal/state"
 )
 
 // shutdownBudget is how long a signal gets: engines finish the commands they have
@@ -36,15 +34,14 @@ import (
 // allowance rather than a correctness one.
 const shutdownBudget = 10 * time.Second
 
-// metricsInterval is how often process-wide gauges refresh. Pool and cache sizes
-// have no worker to report them, so without a ticker they read as zero forever.
+// metricsInterval is how often process-wide gauges refresh. Pool sizes have no
+// worker to report them, so without a ticker they read as zero forever.
 const metricsInterval = 5 * time.Second
 
 // runtime is everything the process owns, so shutdown is one function whose order
 // is readable rather than a defer stack nobody can see.
 type runtime struct {
 	db       *repo.DB
-	accounts *state.Cache
 	producer broker.Producer
 	quotes   *exec.QuoteWorker
 
@@ -101,7 +98,6 @@ func main() {
 	g.Go(func() error {
 		debug.Observe(gctx, metricsInterval, func() {
 			rt.db.ObservePool()
-			metrics.AccountsCached.Set(float64(rt.accounts.Len()))
 		})
 		return nil
 	})
@@ -118,22 +114,21 @@ func main() {
 // topic. Nothing runs yet: main starts everything.
 func build(ctx context.Context) (*runtime, error) {
 	quotes := quote.NewCache()
-	accounts := state.NewCache(config.AccountsMax)
 
-	db, err := repo.Open(ctx, config.DatabaseURL, config.MaxConns, accounts)
+	db, err := repo.Open(ctx, config.DatabaseURL, config.MaxConns)
 	if err != nil {
 		return nil, err
 	}
 
-	rt := &runtime{db: db, accounts: accounts}
+	rt := &runtime{db: db}
 	switch config.BrokerKind {
 	case config.BrokerKafka:
-		if err := rt.buildKafka(quotes, accounts, db); err != nil {
+		if err := rt.buildKafka(quotes, db); err != nil {
 			rt.close()
 			return nil, err
 		}
 	case config.BrokerPulsar:
-		if err := rt.buildPulsar(quotes, accounts, db); err != nil {
+		if err := rt.buildPulsar(quotes, db); err != nil {
 			rt.close()
 			return nil, err
 		}
@@ -144,7 +139,7 @@ func build(ctx context.Context) (*runtime, error) {
 	return rt, nil
 }
 
-func (rt *runtime) buildKafka(quotes *quote.Cache, accounts *state.Cache, db *repo.DB) error {
+func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB) error {
 	producer, err := kafka.NewProducer(config.KafkaBrokers)
 	if err != nil {
 		return err
@@ -152,9 +147,10 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, accounts *state.Cache, db *re
 	rt.producer = producer
 
 	// Command topics: one shared group, so partitions split across instances and
-	// every partition has exactly one worker. Losing a partition drops the
-	// account cache — the rows we were remembering may now belong to somebody
-	// else, and a stale entry can only refuse something the database would allow.
+	// every partition has exactly one worker. Nothing per-account is kept in
+	// memory, so a rebalance costs only the in-flight work that has to be read
+	// again — no stale state to drop, and no instance whose answers differ from
+	// another's because of what it happened to cache.
 	for _, topic := range []string{config.TopicOrders, config.TopicAccount} {
 		group := config.GroupOrders
 		if topic == config.TopicAccount {
@@ -166,14 +162,13 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, accounts *state.Cache, db *re
 			Topics:    []string{topic},
 			MaxPoll:   config.BatchMaxMsgs,
 			QueueSize: jobQueueSize(),
-			OnRevoked: func([]string) { accounts.DropAll() },
 		})
 		if err != nil {
 			return err
 		}
 		rt.commandTopics = append(rt.commandTopics, commandTopic{
 			consumer: c,
-			engine:   newEngine(quotes, accounts, producer, db, topic),
+			engine:   newEngine(quotes, producer, db, topic),
 		})
 	}
 
@@ -196,7 +191,7 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, accounts *state.Cache, db *re
 	return nil
 }
 
-func (rt *runtime) buildPulsar(quotes *quote.Cache, accounts *state.Cache, db *repo.DB) error {
+func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB) error {
 	producer, err := pulsar.NewProducer(config.PulsarURL)
 	if err != nil {
 		return err
@@ -224,7 +219,7 @@ func (rt *runtime) buildPulsar(quotes *quote.Cache, accounts *state.Cache, db *r
 		}
 		rt.commandTopics = append(rt.commandTopics, commandTopic{
 			consumer: c,
-			engine:   newEngine(quotes, accounts, producer, db, topic),
+			engine:   newEngine(quotes, producer, db, topic),
 		})
 	}
 
@@ -243,14 +238,13 @@ func (rt *runtime) buildPulsar(quotes *quote.Cache, accounts *state.Cache, db *r
 	return nil
 }
 
-func newEngine(quotes *quote.Cache, accounts *state.Cache, producer broker.Producer,
+func newEngine(quotes *quote.Cache, producer broker.Producer,
 	db *repo.DB, topic string) *exec.Engine {
 
 	return exec.NewEngine(exec.Engine{
 		Applier:        db,
 		Producer:       producer,
 		Quotes:         quotes,
-		Accounts:       accounts,
 		Topic:          topic,
 		Trades:         config.TopicTrades,
 		MaxMsgs:        config.BatchMaxMsgs,

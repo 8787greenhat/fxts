@@ -314,7 +314,7 @@ this was a replay of a create that already succeeded.
 | `FUTURE_TIMESTAMP` | `REJECTED` | Timestamp further than `CMD_MAX_SKEW` ahead of our clock. |
 | `NO_QUOTE` | `REJECTED` | No price for that symbol yet. |
 | `QUOTE_STALE` | `REJECTED` | Price for that symbol older than `QUOTE_MAX_AGE`. |
-| `INSUFFICIENT_QUOTA` | `REJECTED` | Free margin below the margin this order needs. |
+| `INSUFFICIENT_QUOTA` | `REJECTED` | Free margin below the margin this order needs — where "needs" includes every other order this instance is applying for the same account in the same flush (`docs/adr/0010`). |
 | `ACCOUNT_NOT_FOUND` | `REJECTED` | No such `account_id`. |
 | `ACCOUNT_DELETED` | `REJECTED` | The account exists and is `DELETED`. |
 | `ACCOUNT_HAS_OPEN_ORDERS` | `REJECTED` | A delete refused because positions are open. |

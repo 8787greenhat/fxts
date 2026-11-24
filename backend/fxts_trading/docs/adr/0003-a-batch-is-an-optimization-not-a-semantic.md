@@ -1,6 +1,8 @@
 # 3. A batch is an optimization, not a semantic
 
-Status: accepted.
+Status: accepted, amended by [ADR-0010](0010-a-batch-validates-before-it-writes.md). The
+principle stands; the mechanism in the second bullet below is what the amendment changed —
+see "Amendment" at the end.
 
 ## Context
 
@@ -24,7 +26,9 @@ replay every item individually, in arrival order.
   account commands. Places first so a close whose order was created in the same
   flush can see it — `TestEnginePlacesBeforeItCloses` pins that.
 - Guard failure and `pgx.ErrNoRows` are `exec.ErrRollback`: no retry, straight to the
-  drain, which names each item's own reason.
+  drain, which names each item's own reason. *(This is the bullet ADR-0010 amended: a
+  guard now refuses the item it read, inside the batch, and only what the batch cannot
+  diagnose reaches the drain.)*
 - Infra errors — `40001`, `40P01`, connection loss — are retried up to
   `RETRY_ATTEMPTS` with jittered backoff before anything is answered `FAILED`.
 - The drain replays in arrival order, so a per-account sequence keeps its order in
@@ -40,15 +44,43 @@ replay every item individually, in arrival order.
   N single transactions — so a rollback is an event to watch:
   `fxts_batch_rollbacks_total` and `fxts_drain_items_total`. A rollback rate that is
   not near zero means the pre-check is missing something, or the workload is not what
-  the batching assumed.
+  the batching assumed. (ADR-0010 removed the pre-check, which is why that sentence
+  no longer describes what a nonzero counter means; see the Amendment below.)
 - Retrying a guard failure would be a lie, so the two error classes are kept apart in
   code (`exec.IsInfra`) and the distinction is tested with a fake that wraps
   `io.EOF`, because a plain error is deliberately *not* infra.
 - The drain's per-item path is a complete implementation of every command, not a
   degraded one: it diagnoses `ACCOUNT_NOT_FOUND` versus `ACCOUNT_DELETED`, and
-  `INSUFFICIENT_QUOTA` versus `ORDER_NOT_OPEN`. `TestEngineDrainsARefusedBatchWithRealDiagnosis`
-  checks it against a real database.
+  `INSUFFICIENT_QUOTA` versus `ORDER_NOT_OPEN`. `TestEngineAnswersAMixedBatchWithRealDiagnosis`
+  checks those answers against a real database — of the batch now, which produces them
+  without a rollback, and of the drain, which produces the same ones for what it does
+  have to roll back for.
 - Item preparation happens before the transaction, so pricing and margin are decided
   once. Closes are the exception on purpose: their arithmetic comes from the order
   row inside the transaction, because that row is the only trustworthy source of the
   side, the amount and the price the order opened at.
+
+## Amendment (ADR-0010)
+
+The premise "a batch cannot answer per item" was about a batch that writes before it
+reads. A batch that reads the rows it is about to write, under the locks it is about to
+take them under, can answer per item and still commit what it can. So:
+
+- Place and close batches now validate first, commit the accepted subset, and answer the
+  refused items themselves. A refusal is a `REJECTED` event inside a transaction that
+  committed; it is no longer a rolled-back batch.
+- `exec.ErrRollback` means what the drain cannot diagnose: the guarded write disagreeing
+  with the locked read in the same transaction, a unique index the read did not see, a
+  transaction timeout, or an account command — whose guard cannot say *why* it refused.
+- The drain is unchanged in shape and in purpose, and narrower in reach. It is still the
+  path that preserves arrival order per account, and still a complete implementation of
+  every command; it now runs for accidents rather than for refusals.
+- What a batch may decide is bounded by two rules, both stated in ADR-0010: an account is
+  judged against the whole demand one flush makes of it, and one id writes one row however
+  many copies arrive. Beyond those, what else is in the flush changes nothing — which is
+  what "an optimization, not a semantic" was always claiming, now with tests that would
+  fail if it were false.
+- `fxts_batch_rollbacks_total` and `fxts_drain_items_total` therefore changed meaning.
+  They were "the pre-check missed something"; they are now "the batch could not name this
+  refusal". Near zero is still the expectation, but a run full of refusals is the run that
+  proves it.

@@ -18,7 +18,6 @@ import (
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
-	"fxts_trading/internal/state"
 )
 
 // These tests need a real PostgreSQL, because everything they assert is decided
@@ -42,7 +41,7 @@ func testDB(t *testing.T) *DB {
 		url = defaultTestDatabaseURL
 	}
 
-	db, err := Open(context.Background(), url, 16, state.NewCache(100_000))
+	db, err := Open(context.Background(), url, 16)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
 	return db
@@ -175,7 +174,7 @@ func TestOpenAppliesTheSchemaIdempotently(t *testing.T) {
 
 	// A second Open against the same database is what a restart is, and it must
 	// change nothing: CREATE TABLE IF NOT EXISTS is the whole migration story.
-	again, err := Open(context.Background(), db.pool.Config().ConnString(), 4, state.NewCache(10))
+	again, err := Open(context.Background(), db.pool.Config().ConnString(), 4)
 	require.NoError(t, err)
 	t.Cleanup(again.Close)
 
@@ -322,9 +321,13 @@ func TestQuotaRefusesAnOrderTheAccountCannotFund(t *testing.T) {
 	// margin is 10.8512 against a quota of 5.
 	item := placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")
 
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{item})
-	require.ErrorIs(t, err, exec.ErrRollback)
+	outcomes, err := db.ApplyPlace(context.Background(), []exec.Item{item})
+	require.NoError(t, err, "a refused order is an answer, not a failed transaction")
+	require.Equal(t, model.StatusRejected, outcomes[0].Status)
+	require.Equal(t, model.CodeInsufficientQuota, outcomes[0].Code)
 
+	// The one-at-a-time path reaches the same answer, because it is the same read of
+	// the same row. Paths must not disagree about what the ledger says.
 	outcome, err := db.ApplyOne(context.Background(), item, nil)
 	require.NoError(t, err)
 	require.Equal(t, model.StatusRejected, outcome.Status)
@@ -336,232 +339,290 @@ func TestQuotaRefusesAnOrderTheAccountCannotFund(t *testing.T) {
 	assertQuotaInvariant(t, db, account)
 }
 
-func TestAPlaceAgainstAMissingOrDeletedAccount(t *testing.T) {
+// A batch is how commands travel, not what they mean. What else is in the same flush
+// does not decide an order's answer — with one exception, stated in the second test
+// below: an account is judged against the whole demand this flush makes of it.
+func TestAPlaceBatchWritesWhatItCanAndAnswersTheRest(t *testing.T) {
 	db := testDB(t)
-
-	missing := placeItem(uuid.NewV7(), uuid.NewV7(), "EURUSD", "BUY", 1, "1.08512")
-	outcome, err := db.ApplyOne(context.Background(), missing, nil)
-	require.NoError(t, err)
-	require.Equal(t, model.CodeAccountNotFound, outcome.Code)
-
-	account, user := uuid.NewV7(), uuid.NewV7()
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{deleteItem(account)})
+	funded, poor, ghost, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+		createItem(funded, user, "1000"),
+		createItem(poor, user, "5"),
+	})
 	require.NoError(t, err)
 
-	outcome, err = db.ApplyOne(context.Background(), placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 1, "1.08512"), nil)
-	require.NoError(t, err)
-	require.Equal(t, model.CodeAccountDeleted, outcome.Code)
+	one, two := uuid.NewV7(), uuid.NewV7()
+	items := []exec.Item{
+		placeItem(funded, one, "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(poor, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(ghost, uuid.NewV7(), "EURUSD", "BUY", 1, "1.08512"),
+		placeItem(funded, two, "EURUSD", "SELL", 100, "1.08500"),
+	}
+
+	outcomes, err := db.ApplyPlace(context.Background(), items)
+	require.NoError(t, err, "a refusal rolls back nothing")
+	require.Equal(t, []model.Status{
+		model.StatusOK, model.StatusRejected, model.StatusRejected, model.StatusOK,
+	}, statuses(outcomes), "answers in arrival order, whatever else the batch held")
+	require.Equal(t, []model.Code{
+		"", model.CodeInsufficientQuota, model.CodeAccountNotFound, "",
+	}, codes(outcomes))
+
+	s := db.snapshot(t, funded)
+	require.Equal(t, 2, s.Open, "both orders the account could fund were written")
+	require.True(t, s.Quota.Equal(decimal.RequireFromString("978.2988")),
+		"one deduction of the two margins rather than one statement per order")
+	require.Equal(t, 0, db.snapshot(t, poor).Open, "the refused order left no row")
+	require.True(t, db.snapshot(t, poor).Quota.Equal(decimal.RequireFromString("5")))
+	assertQuotaInvariant(t, db, funded)
+	assertQuotaInvariant(t, db, poor)
 }
 
-// Redelivery is the normal case, not an edge case: an offset commit that never
-// made it means the same command arrives again, and the second application must
-// neither take money twice nor answer with a different number.
-func TestRedeliveredPlaceTakesNothingTwice(t *testing.T) {
+func TestQuotaIsJudgedAgainstTheWholeDemandForOneAccount(t *testing.T) {
 	db := testDB(t)
-	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
+	account, user := uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "15")})
 	require.NoError(t, err)
 
-	item := placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")
-	first, err := db.ApplyOne(context.Background(), item, nil)
+	// Each margin is 10.8512: each would fit alone against a quota of 15, and none
+	// of them can be accepted once the account is asked for three. Accepting the
+	// ones that happen to come first would make the answer depend on the order the
+	// commands were written in.
+	items := []exec.Item{
+		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
+	}
+	outcomes, err := db.ApplyPlace(context.Background(), items)
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, first.Status)
-
-	replay := item
-	replay.Command = command(model.PlaceOrder, model.SourceUser) // a new envelope, the same order_id
-	second, err := db.ApplyOne(context.Background(), replay, nil)
-	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, second.Status,
-		"the original command succeeded, so the replay is a success too")
-
-	require.Equal(t, first.Data, second.Data,
-		"a replay answers with the stored row, not with a recomputed one")
+	require.Equal(t, []model.Code{
+		model.CodeInsufficientQuota, model.CodeInsufficientQuota, model.CodeInsufficientQuota,
+	}, codes(outcomes))
 
 	s := db.snapshot(t, account)
-	require.Equal(t, 1, s.Open)
-	require.True(t, s.Quota.Equal(decimal.RequireFromString("989.1488")), "margin was taken once")
+	require.Equal(t, 0, s.Open)
+	require.True(t, s.Quota.Equal(decimal.RequireFromString("15")),
+		"a demand the account cannot meet takes nothing, not the part that happened to fit")
 	assertQuotaInvariant(t, db, account)
 }
 
-func TestRedeliveredCloseCreditsNothingTwice(t *testing.T) {
+// Redelivered commands can arrive together rather than one at a time, and two copies
+// of one command inside one flush are the same case: one row, one answer each, no
+// margin taken twice.
+func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
+	db := testDB(t)
+	account, fresh, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	other := uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+		createItem(account, user, "1000"),
+		createItem(fresh, other, "1000"),
+	})
+	require.NoError(t, err)
+
+	order := uuid.NewV7()
+	duplicated := uuid.NewV7()
+	first, err := db.ApplyPlace(context.Background(),
+		[]exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
+	require.NoError(t, err)
+
+	// The same order_id twice more, at a price that no longer exists in the feed:
+	// the stored row answers, so the replay cannot report numbers the database never
+	// used. The third copy differs only in side, which is an id collision. The last
+	// two are one command that has not been written yet, arriving twice in one flush.
+	items := []exec.Item{
+		placeItem(account, order, "EURUSD", "BUY", 100, "9.99999"),
+		placeItem(account, order, "EURUSD", "BUY", 100, "9.99999"),
+		placeItem(account, order, "EURUSD", "SELL", 100, "9.99999"),
+		placeItem(fresh, duplicated, "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(fresh, duplicated, "EURUSD", "BUY", 100, "1.08512"),
+	}
+
+	outcomes, err := db.ApplyPlace(context.Background(), items)
+	require.NoError(t, err)
+	require.Equal(t, []model.Status{
+		model.StatusOK, model.StatusOK, model.StatusRejected, model.StatusOK, model.StatusOK,
+	}, statuses(outcomes))
+	require.Equal(t, []model.Code{"", "", model.CodeOrderConflict, "", ""}, codes(outcomes))
+	require.Equal(t, first[0].Data, outcomes[0].Data,
+		"a replay answers with the stored row, not with the price it was re-priced at")
+
+	require.Equal(t, 1, db.snapshot(t, account).Open, "the order row exists once")
+	require.True(t, db.snapshot(t, account).Quota.Equal(decimal.RequireFromString("989.1488")),
+		"the margin was taken once")
+	require.Equal(t, 1, db.snapshot(t, fresh).Open)
+	require.True(t, db.snapshot(t, fresh).Quota.Equal(decimal.RequireFromString("989.1488")))
+	assertQuotaInvariant(t, db, account)
+	assertQuotaInvariant(t, db, fresh)
+}
+
+// A close batch behaves the same way, and its refusals are the ones a sender can act
+// on: an order that is not open, an order that belongs to someone else, a symbol
+// nobody is quoting.
+func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
+	db := testDB(t)
+	a, b, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+		createItem(a, user, "1000"),
+		createItem(b, uuid.NewV7(), "1000"),
+	})
+	require.NoError(t, err)
+
+	orderA, orderB, unquoted := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err = db.ApplyPlace(context.Background(), []exec.Item{
+		placeItem(a, orderA, "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(a, unquoted, "GBPUSD", "BUY", 10, "1.20000"),
+		placeItem(b, orderB, "EURUSD", "SELL", 100, "1.08500"),
+	})
+	require.NoError(t, err)
+
+	// b's position is already closed, by a close_id this batch carries again.
+	committed := uuid.NewV7()
+	_, err = db.ApplyClose(context.Background(),
+		[]exec.Item{closeItem(b, orderB, committed, model.SourceUser)}, quotesExcept("GBPUSD"))
+	require.NoError(t, err)
+
+	items := []exec.Item{
+		closeItem(a, orderA, uuid.NewV7(), model.SourceUser),
+		closeItem(a, unquoted, uuid.NewV7(), model.SourceUser),
+		closeItem(b, orderB, committed, model.SourceUser),
+		closeItem(b, orderB, uuid.NewV7(), model.SourceUser),
+		closeItem(a, orderB, uuid.NewV7(), model.SourceUser),
+		closeItem(a, uuid.NewV7(), uuid.NewV7(), model.SourceUser),
+	}
+	outcomes, err := db.ApplyClose(context.Background(), items, quotesExcept("GBPUSD"))
+	require.NoError(t, err)
+	require.Equal(t, []model.Status{
+		model.StatusOK, model.StatusRejected, model.StatusOK,
+		model.StatusRejected, model.StatusRejected, model.StatusRejected,
+	}, statuses(outcomes))
+	require.Equal(t, []model.Code{
+		"", model.CodeNoQuote, "",
+		model.CodeOrderNotOpen, model.CodeOrderConflict, model.CodeOrderNotOpen,
+	}, codes(outcomes))
+
+	// The replay reports what was credited, and no post-state it did not read.
+	data := outcomes[2].Data.(model.CloseData)
+	require.Equal(t, "-1.4900000000", data.BalanceChange,
+		"the stored close row is the truth about what was credited")
+	require.Empty(t, data.BalanceAfter, "a replay reads the close row, not the account row")
+	raw, err := json.Marshal(outcomes[2].Data)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "balance_after")
+
+	s := db.snapshot(t, a)
+	require.Equal(t, 1, s.Open, "an unpriced close leaves the position open, as a one-at-a-time close does")
+	require.True(t, s.Balance.Equal(decimal.RequireFromString("1001.488")))
+	assertQuotaInvariant(t, db, a)
+
+	s = db.snapshot(t, b)
+	require.Equal(t, 1, s.Closes, "one close row for one order, whatever the batch carried")
+	require.True(t, s.Balance.Equal(decimal.RequireFromString("998.51")))
+	assertQuotaInvariant(t, db, b)
+}
+
+// Two copies of one close inside one flush credit the position once, and the second
+// copy reports the numbers the first one actually wrote.
+func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 	db := testDB(t)
 	account, user, order, closeID := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
 	require.NoError(t, err)
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
+	_, err = db.ApplyPlace(context.Background(),
+		[]exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
 	require.NoError(t, err)
 
-	item := closeItem(account, order, closeID, model.SourceUser)
-	first, err := db.ApplyOne(context.Background(), item, fixedQuote("1.10000", "1.09990"))
+	items := []exec.Item{
+		closeItem(account, order, closeID, model.SourceUser),
+		closeItem(account, order, closeID, model.SourceUser),
+	}
+	outcomes, err := db.ApplyClose(context.Background(), items, fixedQuote("1.10000", "1.09990"))
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, first.Status)
+	require.Equal(t, []model.Status{model.StatusOK, model.StatusOK}, statuses(outcomes))
 
-	// The same close again, after the price has moved: the answer must be the
-	// number we actually credited.
-	replay := closeItem(account, order, closeID, model.SourceUser)
-	second, err := db.ApplyOne(context.Background(), replay, fixedQuote("9.99999", "9.99999"))
-	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, second.Status)
-	require.Equal(t, "1.4880000000", second.Data.(model.CloseData).BalanceChange,
-		"the stored close row is the truth about what was credited")
-
-	// The replay path reads the close row and not the account row, so it must not
-	// claim a post-state it never read: an empty string would read as zero money.
-	raw, err := json.Marshal(second.Data)
-	require.NoError(t, err)
-	require.NotContains(t, string(raw), "balance_after",
-		"a replay reports what was credited, not an account state it did not read")
+	first := outcomes[0].Data.(model.CloseData)
+	second := outcomes[1].Data.(model.CloseData)
+	require.Equal(t, "1.4880000000", first.BalanceChange)
+	require.Equal(t, first.BalanceChange, second.BalanceChange)
+	require.NotEmpty(t, first.BalanceAfter, "the copy that wrote the close reports the account's post-state")
+	require.Empty(t, second.BalanceAfter, "the copy that wrote nothing cannot report one")
 
 	s := db.snapshot(t, account)
 	require.Equal(t, 1, s.Closes)
-	require.True(t, s.Balance.Equal(decimal.RequireFromString("1001.488")))
+	require.True(t, s.Balance.Equal(decimal.RequireFromString("1001.488")), "credited once")
 	assertQuotaInvariant(t, db, account)
 }
 
-// A close-once violation from a *different* close_id is a caller error, and the
-// unique index on closes(order_id) is what catches it even if a guard is buggy.
-func TestClosingTwiceWithDifferentCloseIDs(t *testing.T) {
-	db := testDB(t)
-	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
-	require.NoError(t, err)
-
-	_, err = db.ApplyOne(context.Background(), closeItem(account, order, uuid.NewV7(), model.SourceUser),
-		fixedQuote("1.10000", "1.09990"))
-	require.NoError(t, err)
-
-	outcome, err := db.ApplyOne(context.Background(), closeItem(account, order, uuid.NewV7(), model.SourceUser),
-		fixedQuote("1.10000", "1.09990"))
-	require.NoError(t, err, "a second close on the same order is an answer, not a retry")
-	require.Equal(t, model.StatusRejected, outcome.Status)
-	require.Equal(t, model.CodeOrderNotOpen, outcome.Code)
-
-	s := db.snapshot(t, account)
-	require.Equal(t, 1, s.Closes, "one close row per order, whatever the caller sent")
-	require.True(t, s.Balance.Equal(decimal.RequireFromString("1001.488")),
-		"the second attempt credited nothing")
-	assertQuotaInvariant(t, db, account)
-}
-
-func TestClosingSomeoneElsesOrder(t *testing.T) {
-	db := testDB(t)
-	a, b, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(a, user, "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{createItem(b, uuid.NewV7(), "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(a, order, "EURUSD", "BUY", 100, "1.08512")})
-	require.NoError(t, err)
-
-	outcome, err := db.ApplyOne(context.Background(), closeItem(b, order, uuid.NewV7(), model.SourceUser),
-		fixedQuote("1.1", "1.099"))
-	require.NoError(t, err)
-	require.Equal(t, model.CodeOrderConflict, outcome.Code)
-
-	require.Equal(t, 0, db.snapshot(t, b).Closes, "the other account got nothing")
-	require.Equal(t, 1, db.snapshot(t, a).Open)
-}
-
-// A deleted account still gets its margin back: refusing the credit would destroy
-// value that was already taken.
-func TestCloseCreditsADeletedAccount(t *testing.T) {
-	db := testDB(t)
-	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
-	require.NoError(t, err)
-
-	// Deleting while a position is open is refused — and then the close happens,
-	// and then the delete succeeds.
-	outcome, err := db.ApplyOne(context.Background(), deleteItem(account), nil)
-	require.NoError(t, err)
-	require.Equal(t, model.CodeAccountHasOrders, outcome.Code)
-	require.Equal(t, "ACTIVE", db.snapshot(t, account).Status)
-
-	outcome, err = db.ApplyOne(context.Background(), closeItem(account, order, uuid.NewV7(), model.SourceRiskEngine),
-		fixedQuote("1.10000", "1.09990"))
-	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, outcome.Status)
-
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{deleteItem(account)})
-	require.NoError(t, err)
-
-	s := db.snapshot(t, account)
-	require.Equal(t, "DELETED", s.Status)
-	require.True(t, s.Balance.Equal(decimal.RequireFromString("1001.488")),
-		"a deletion does not confiscate the balance")
-	require.Equal(t, "RISK_ENGINE", closeSource(t, db, order),
-		"the close row records who closed it, and only the risk engine may force one")
-}
-
-func closeSource(t *testing.T, db *DB, order uuid.UUID) string {
-	t.Helper()
-	var source string
-	require.NoError(t, db.pool.QueryRow(context.Background(),
-		`SELECT source FROM closes WHERE order_id = $1`, uuidArg(order)).Scan(&source))
-	return source
-}
-
-func TestCloseWithoutAQuoteIsRejectedNotFailed(t *testing.T) {
-	db := testDB(t)
-	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
-	require.NoError(t, err)
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
-	require.NoError(t, err)
-
-	none := func(string, time.Time) (model.Quote, error) {
-		return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", "EURUSD")
-	}
-	outcome, err := db.ApplyOne(context.Background(), closeItem(account, order, uuid.NewV7(), model.SourceUser), none)
-	require.NoError(t, err)
-	require.Equal(t, model.StatusRejected, outcome.Status)
-	require.Equal(t, model.CodeNoQuote, outcome.Code)
-
-	require.Equal(t, 1, db.snapshot(t, account).Open, "an unpriced close leaves the position open")
-	assertQuotaInvariant(t, db, account)
-}
-
-// The drain path is what turns a rolled-back batch into per-item answers, so the
-// codes it produces are part of the contract with senders.
-func TestDrainDiagnosesEachItem(t *testing.T) {
+// The account batch is the one that still answers as a whole: a conditional statement
+// cannot say whether an account is missing, deleted, or holding positions, so the
+// transaction rolls back and the drain names each command. Provisioning commands are
+// not the hot path, and the drain costs nothing they do not need.
+func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 	db := testDB(t)
 	funded, poor, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	_, err := db.ApplyAccount(context.Background(), []exec.Item{
 		createItem(funded, user, "1000"),
 		createItem(poor, user, "1"),
-		deleteItem(uuid.NewV7()), // a delete of a missing account, in the same batch
-	})
-	require.ErrorIs(t, err, exec.ErrRollback)
-
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{
-		createItem(funded, user, "1000"),
-		createItem(poor, user, "1"),
 	})
 	require.NoError(t, err)
 
+	// A create that replays, an update of an account that does not exist, and a
+	// delete that would have succeeded: the guard cannot say which reason it refused
+	// for, so the transaction rolls back and nothing this batch held is written.
 	items := []exec.Item{
-		placeItem(funded, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
-		placeItem(poor, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
+		createItem(funded, user, "1000"),
 		updateItem(uuid.NewV7(), "10"),
+		deleteItem(poor),
 	}
-
-	_, err = db.ApplyPlace(context.Background(), items)
+	_, err = db.ApplyAccount(context.Background(), items)
 	require.ErrorIs(t, err, exec.ErrRollback)
+	require.True(t, db.snapshot(t, poor).Balance.Equal(decimal.RequireFromString("1")),
+		"the batch committed nothing, including the commands that were valid")
 
+	// The drain is what turns that into answers: the same items, one at a time, each
+	// with its own reason, in arrival order.
 	codes := []model.Code{}
 	for _, it := range items {
 		outcome, err := db.ApplyOne(context.Background(), it, nil)
 		require.NoError(t, err)
 		codes = append(codes, outcome.Code)
 	}
-	require.Equal(t, []model.Code{"", model.CodeInsufficientQuota, model.CodeAccountNotFound}, codes,
-		"the drain answers each item with its own reason, in arrival order")
+	require.Equal(t, []model.Code{"", model.CodeAccountNotFound, ""}, codes)
+
+	require.True(t, db.snapshot(t, funded).Balance.Equal(decimal.RequireFromString("1000")),
+		"a replayed create changed nothing")
+	require.Equal(t, "DELETED", db.snapshot(t, poor).Status,
+		"the delete that was valid on its own is what the drain made it")
+	assertQuotaInvariant(t, db, funded)
+	assertQuotaInvariant(t, db, poor)
+}
+
+func statuses(outcomes []exec.Outcome) []model.Status {
+	out := make([]model.Status, 0, len(outcomes))
+	for _, o := range outcomes {
+		out = append(out, o.Status)
+	}
+	return out
+}
+
+func codes(outcomes []exec.Outcome) []model.Code {
+	out := make([]model.Code, 0, len(outcomes))
+	for _, o := range outcomes {
+		out = append(out, o.Code)
+	}
+	return out
+}
+
+// quotesExcept prices every symbol but the named one, which is how a batch with one
+// unpriced position is built: a symbol nobody quotes is that order's answer, not the
+// batch's.
+func quotesExcept(unpriced string) exec.QuoteAt {
+	fixed := fixedQuote("1.10000", "1.09990")
+	return func(symbol string, now time.Time) (model.Quote, error) {
+		if symbol == unpriced {
+			return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", symbol)
+		}
+		return fixed(symbol, now)
+	}
 }
 
 // Two workers racing one account is the case the ADRs make Postgres responsible
