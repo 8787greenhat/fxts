@@ -36,6 +36,11 @@ concurrency, per ADR-0002.
 `fx.quotes` is broadcast: every instance receives every message, because a close has
 to be priced from a price the process that handles it has seen (ADR-0004).
 
+Whoever operates the cluster creates these topics. An auto-created topic has one
+partition, which is a throughput cap nobody notices and a reason a same-account race
+cannot happen; the partition counts, the group names, and what to pre-create are in
+`docs/DEPLOYING.md`.
+
 ## Command Envelope
 
 Every command on a command topic:

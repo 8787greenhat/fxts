@@ -49,6 +49,7 @@ float.
 | What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
 | What is on the wire, including every status and error code? | `docs/MESSAGES.md` |
 | What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
+| How do I deploy it against a Postgres and a broker I already run? | `docs/DEPLOYING.md` |
 | Why was a decision made this way? | `docs/adr/0001…0010` |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 | What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
@@ -101,6 +102,11 @@ For a measurement rather than a drive, `scripts/measure.sh` resets the broker an
 database first and checks the ledger afterwards. It is destructive, and
 `docs/MEASUREMENT.md` explains why a measurement has to start from an empty state.
 
+The same binary against infrastructure you already run — a Postgres server, an existing
+Kafka or Pulsar cluster — needs no code change and no compose file. `docs/DEPLOYING.md`
+is the checklist: what the database role must be able to do, which topics exist at which
+partition counts, why `INSTANCE_ID` has to be unique, and what to verify afterwards.
+
 On `PORT` (8081 by default, `8090` for local runs — see `docs/MEASUREMENT.md`):
 
 | Path             | What                                   |
@@ -138,9 +144,10 @@ The run that actually exercises the quota guard funds those 1 000 accounts with 
 instead of a million (`scripts/measure.sh quota 2000 1000 8 12 25`). Nearly every
 command is then a refusal, and the service answers all of them: 100% answered,
 `INSUFFICIENT_QUOTA` and `ORDER_NOT_OPEN` by code, zero rollbacks, zero drain items, lag
-back to zero. Before this change, the same workload answered 37% of what it was given and
-spent 13 453 commands outside batching — because a refusal used to roll the batch back
-and drain it, item by item (`docs/adr/0010`, `docs/MEASUREMENT.md`).
+back to zero. Before this change, the same workload answered 36% of what it was given and
+spent 12 549 commands outside batching — because a refusal used to roll the batch back and
+drain it, item by item, refusing 8 675 of them for a price that had gone stale while the
+commands waited in the backlog (`docs/adr/0010`, `docs/MEASUREMENT.md`).
 
 Latency is a range on this machine, not a number: sweeps of identical configuration, an
 hour apart, gave p99 13.4ms and 39.9ms at 200/s and 29.2ms and 216.5ms at 500/s, while

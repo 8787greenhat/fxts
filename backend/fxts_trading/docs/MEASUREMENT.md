@@ -130,36 +130,66 @@ does is below.
 2 000/s workload is a refusal. This is the only measurement that exercises the quota
 guard, and it is the one ADR-0010 changed. Same machine, same protocol, two binaries —
 the service as it was (`master`) and as it is now — recorded minutes apart on
-2026-11-24.
+2026-11-24, each from an empty broker and an empty ledger. Evidence: `/tmp/opencode/qb3`
+and `/tmp/opencode/qa3`. The event-level row is read from the topic itself, not from a
+counter: `/tmp/opencode/trades-before.jsonl` is every event the old run produced, and
+`/tmp/opencode/trades-after.jsonl` every event the new run produced one run earlier, in
+`/tmp/opencode/qa2` (which published 31 896).
 
 | | `master`: cache + rollback + drain | now: validate inside the batch |
 | --- | --- | --- |
-| Published / achieved | 30 366 / 1 468 cmd/s | 32 408 / 1 570 cmd/s |
-| Answered | 37.0% — OK 10 163, REJECTED 1 067, **19 136 unanswered** | **100.0%** — OK 26 320, REJECTED 6 088, unanswered 0 |
-| Refusals counted by the service | `INSUFFICIENT_QUOTA` 833, `ORDER_NOT_OPEN` 3 888, `QUOTE_STALE` 16 172 | `INSUFFICIENT_QUOTA` 3 593, `ORDER_NOT_OPEN` 2 495, `QUOTE_STALE` 0 |
-| Refusals the generator saw | 745 + 322 — the other 19 136 commands were still in the broker | all 6 088 of them |
-| Answers produced vs commands published | 31 969 vs 30 366 — at least 1 603 commands answered twice, from redelivery | 32 408 vs 32 408 — exactly one answer per command |
-| `fxts_batch_rollbacks_total` | 221 | 0 |
-| `fxts_drain_items_total` | 13 453 | 0 |
-| Round trip p50 / p99 | 7 320 ms / 15 317 ms | 1 226 ms / 2 045 ms |
-| Lag 5s after the window | 7 017 | 0 |
-| `WARN` lines | 230 | 0 |
-| Ledger | 6 390 orders (2 704 open), 3 686 closes, 0 invariant violations, 0 double closes | 14 390 orders (3 460 open), 10 930 closes, 0 violations, 0 double closes |
+| Published / achieved | 29 920 / 1 446 cmd/s | 33 318 / 1 616 cmd/s |
+| Answered | 36.1% — OK 9 823, REJECTED 985, **19 112 unanswered** | **100.0%** — OK 27 789, REJECTED 5 529, unanswered 0 |
+| Refusals counted by the service | `INSUFFICIENT_QUOTA` 832, `ORDER_NOT_OPEN` 3 153, `QUOTE_STALE` 7 174 — sampled while 19 112 commands were still being answered | `INSUFFICIENT_QUOTA` 3 268, `ORDER_NOT_OPEN` 2 261, `QUOTE_STALE` 0 — the same integers the generator saw |
+| Refusals the generator saw | 684 + 301 — the rest were answered after it had stopped listening | 3 268 + 2 261 — every one, under the same codes and the same counts as the service's counters |
+| Answers on `fx.trades` | 25 488 events for 29 920 commands, 25 488 distinct `command_id`s: 4 432 commands were answered late or not at all, none twice | 31 896 events for 31 896 published commands, 31 896 distinct `command_id`s — exactly one answer per command |
+| `fxts_batch_rollbacks_total` | 210 | 0 |
+| `fxts_drain_items_total` | 12 549 | 0 |
+| Round trip p50 / p99 | 7 305 ms / 15 677 ms | 1 258 ms / 2 126 ms |
+| Lag 5s after the window | 8 283 | 0 |
+| `WARN` lines | 256 | 0 |
+| Ledger | 6 252 orders (2 702 open), 3 550 closes, 0 invariant violations, 0 double closes | 15 163 orders (3 537 open), 11 626 closes, 0 violations, 0 double closes |
 
 Read the second row, not the percentiles. Under the old code a refusal was a rolled-back
-batch, and a rolled-back batch became one transaction per item: 13 453 commands resolved
-outside batching, and 19 136 of the 30 366 published still unanswered when the report
+batch, and a rolled-back batch became one transaction per item: 12 549 commands resolved
+outside batching, and 19 112 of the 29 920 published still unanswered when the report
 ended. The `QUOTE_STALE` count is the tell. `QUOTE_MAX_AGE` is one second, and commands
 were waiting seven to fifteen; a price that was fresh when the message arrived was old by
-the time the service reached the command, so 16 172 were refused for a reason the backlog
-created. The refusals were not merely slow — they changed what other commands were told.
+the time the service reached the command, so 8 675 of the answers on the topic refused for
+a reason the backlog created — 7 174 of them counted by the time the counters were read. The refusals were not merely slow — they changed what other commands were told.
 
 Now the same workload answers every command it accepts, in the same time the healthy
-2 000/s run takes — p99 2 045ms here against 1 969ms at the default balance, in the sweep
+2 000/s run takes — p99 2 126ms here against 1 969ms at the default balance, in the sweep
 below — with no rollback and no drain. The `INSUFFICIENT_QUOTA` answers come from the
 guarded `UPDATE` inside a transaction that committed (`docs/adr/0010`), and the numbers
 that stayed at zero are the point: a business refusal costs the service nothing it did
 not already spend on an accepted order.
+
+The reconciliation that makes both rows trustworthy: on the new side, 15 163 orders +
+11 626 closes = 26 789, plus the 1 000 seeded creations = 27 789, which is the `OK` count
+to the unit. On the old side, 6 252 + 3 550 = 9 802, plus 1 000 = 10 802 commands the
+service counted as accepted — and the generator saw only 9 823 of them, 979 answers still
+on their way when it stopped listening.
+
+### What the rejection counters count
+
+`fxts_rejections_total` counts answers, not attempts, as of 2026-11-24. A close is
+priced at validation, again inside the transaction, and a third time if the batch is
+drained; the freshness check used to increment the counter at every lookup that failed,
+so one refused command was reported as two or three. `internal/exec/engine.go` now
+counts where the `fx.trades` event is built, and
+`TestARefusedCommandIsCountedOnce` asserts that the counter's delta equals the number of
+rejected events published.
+
+This is why the two runs above can be reconciled at all: on the new side the counter for
+each code and the generator's tally for the same code are the same integer. It also
+corrects a claim this document made earlier. The old run used to be described as
+producing 31 969 answers for 30 366 commands, "at least 1 603 answered twice from
+redelivery" — that number was the sum of counters, and the counters were double
+counting quote refusals. Re-measured with the fixed counters and the topic read
+directly, the old service produced **fewer** answers than commands (25 488 events for
+29 920 commands, every id distinct): its failure was that commands went unanswered, not
+that they were answered twice.
 
 ## The two sweeps
 
@@ -264,6 +294,49 @@ queues in the generator before it reaches the broker — which is why the report
 achieved rate, and why the round trip in those rows is ~1s of queue rather than ~1s of
 service.
 
+## The same runs against Pulsar
+
+Everything above runs on Redpanda. The Pulsar path was measured on 2026-11-24 with the
+same database, the same generator and the same build, against a Pulsar 4.0.4 standalone,
+with topics exactly as `docs/DEPLOYING.md` prescribes — `fx.orders`, `fx.accounts` and
+`fx.trades` partitioned at 6, quotes and the dead-letter topics partitioned at 1, and
+namespace auto-creation disabled.
+
+| Broker | Offered | Round trip p50 / p95 / p99 / max | Ledger after the run |
+| --- | --- | --- | --- |
+| Redpanda | 400/s, 100 acc, 4 workers | 43.74 / 75.24 / 82.74 / 95.13 ms | 100 acc, 2 660 orders (521 open), 2 139 closes |
+| Pulsar, one instance | 400/s, 100 acc, 4 workers | 60.86 / 88.24 / 99.11 / 109.78 ms | 100 acc, 2 689 orders (579 open), 2 110 closes |
+| Pulsar, two instances | 400/s, 100 acc, 4 workers | 28.37 / 46.34 / 54.41 / 62.77 ms | 100 acc, 2 668 orders (537 open), 2 131 closes |
+| Redpanda, sweep C after | 500/s, 100 acc, 4 workers | 110.69 / — / 222.77 / 256.55 ms | 100 acc, 5 345 orders (691 open), 4 654 closes |
+| Pulsar, one instance | 500/s, 100 acc, 4 workers | 129.01 / 203.99 / 226.20 / 254.08 ms | 100 acc, 5 390 orders (781 open), 4 609 closes |
+
+Reconciliation exact on every Pulsar row: 2 689 + 2 110 = 4 799 (+100), 2 668 + 2 131 =
+4 799 (+100), 5 390 + 4 609 = 9 999 (+100). Every command answered, zero batch rollbacks,
+zero drain items, zero produce failures, `msgBacklog` 0 on every partition afterwards, and
+zero rows from the invariant query, the double-close query and the wrong-account query.
+The only `WARN` line in any Pulsar run is the deliberate dead-letter demo.
+
+Read from the service's own counters, the batching behaved the same on both brokers:
+
+| | Redpanda 400/s | Pulsar 400/s | Pulsar 500/s | Pulsar 400/s, 2 instances |
+| --- | --- | --- | --- | --- |
+| Batches, mean size | 218 × 22.5 | 271 × 18.1 | 192 × 52.6 | 729 × 3.5 and 759 × 3.1 |
+| Age at flush | 5.42 ms | 5.49 ms | 5.53 ms | 5.54 ms and 5.55 ms |
+| Transactions, mean | 433 × 6.04 ms | 534 × 5.59 ms | 377 × 9.02 ms | 1 221 × 3.32 and 1 209 × 3.42 ms |
+| `fxts_command_latency_seconds`, mean | 42.68 ms | 41.38 ms | 82.50 ms | 21.83 ms and 21.53 ms |
+| Database work per command | 0.53 ms | 0.61 ms | 0.34 ms | 1.58 ms and 1.77 ms |
+
+The two-instance row is `docs/DEPLOYING.md`'s scaling claim measured: one offered load of
+400/s split 2 560 / 2 339 commands between the two processes, each holding all eight quote
+symbols, and the round trip fell by more than half. The ledger noticed nothing: no double
+close, no close on another account's order, no quota drift.
+
+Which broker is faster on this laptop is not knowable from these rows, for the reason the
+latency section above gives — 82.74ms and 99.11ms p99 are the same configuration minutes
+apart, and both are above the 50ms target while the service's own mean work is 41–43ms.
+What is knowable is that the Pulsar path answers everything, reconciles exactly, and costs
+the database the same fractions of a millisecond per command.
+
 ## On the load platform
 
 What a laptop can carry is that the ledger is exact and every command is answered at
@@ -280,6 +353,6 @@ the number of workers. Four counters tell you which limit you hit:
 | --- | --- |
 | `fxts_db_acquire_waits_total` | Workers queueing on the pool rather than on the broker |
 | `fxts_batch_rollbacks_total`, `fxts_drain_items_total` | What the batch could not diagnose, turned into one-at-a-time applies. Since ADR-0010 a refusal is not a rollback, so anything above zero here is a race, an assertion that failed inside one transaction, or an account command — not an order that ran out of money |
-| `fxts_rejections_total{code=…}` | Refusals, named. This is where a quota-exhausted workload shows up, and it should move without the two counters above moving |
+| `fxts_rejections_total{code=…}` | Refusals, named, one increment per answer published. This is where a quota-exhausted workload shows up, and it should move without the two counters above moving |
 | `fxts_batch_size`, `fxts_batch_age_seconds` | Whether you are paying `BATCH_MAX_AGE` for work that never accumulated: small batches with high lag means workers are starved, not slow |
 | `fxts_tx_duration_seconds` | Database work per transaction, which is what more instances do not reduce |

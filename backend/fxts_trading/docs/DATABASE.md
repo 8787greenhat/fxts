@@ -20,6 +20,11 @@ This is not the gateway's database and must not become one. There is no `users`
 table here, and no foreign key that reaches outside these three tables: `user_id` is
 an opaque owner label that trading stores and never validates (ADR-0009).
 
+Deployed against a server you already run rather than this container, the ownership
+rules are the same and only the container goes away: `docs/DEPLOYING.md`, "Pointing it
+at an existing PostgreSQL" covers what the role needs and how to give trading its own
+database or schema.
+
 ## Tables
 
 ### `accounts`
