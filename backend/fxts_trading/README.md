@@ -42,15 +42,15 @@ float.
 
 ## Where to read next
 
-| Question                                        | Where the answer is   |
+| Question | Where the answer is |
 | ----------------------------------------------- | --------------------- |
-| What do the words mean here — balance, quota, margin? | `GLOSSARY.md`   |
-| What is the shape of the system, and why that shape? | `ARCHITECTURE.md` |
+| What do the words mean here — balance, quota, margin? | `GLOSSARY.md` |
+| What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
 | What is on the wire, including every status and error code? | `docs/MESSAGES.md` |
 | What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
-| Why was a decision made this way?               | `docs/adr/0001…0009`  |
+| Why was a decision made this way? | `docs/adr/0001…0009` |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
-| What is deliberately missing?                   | `ARCHITECTURE.md`, "What is deliberately not here" |
+| What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
 
 ## Layout
 
