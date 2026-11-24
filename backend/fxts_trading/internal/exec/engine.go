@@ -309,14 +309,18 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 
 // quoteAt is the freshness rule: the newest quote we hold must not be older than
 // QuoteMaxAge. It is also what the repository calls mid-transaction for a close.
+//
+// A failed lookup is not an answer, so it is not counted here. One refused command is
+// counted once, where its fx.trades event is built: a close can be priced at
+// validation, again inside the transaction, and again on the drain, and a counter that
+// rose with each attempt would make fxts_rejections_total read as several refusals for
+// one command.
 func (e *Engine) quoteAt(symbol string, now time.Time) (model.Quote, error) {
 	q, ok := e.Quotes.Get(symbol)
 	if !ok {
-		metrics.ObserveReject(model.CodeNoQuote)
 		return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", symbol)
 	}
 	if age := now.Sub(time.Unix(0, q.Timestamp)); age > e.QuoteMaxAge {
-		metrics.ObserveReject(model.CodeQuoteStale)
 		return model.Quote{}, model.Rejectf(model.CodeQuoteStale,
 			"quote for %s is %s old", symbol, age.Round(time.Millisecond))
 	}

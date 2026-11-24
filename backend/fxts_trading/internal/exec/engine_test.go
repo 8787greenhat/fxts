@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fxts_trading/internal/broker"
+	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/quote"
 )
@@ -647,6 +648,59 @@ func TestStaleQuoteIsRefused(t *testing.T) {
 	require.Equal(t, string(model.CodeQuoteStale), events[0].ErrorCode,
 		"trading against a price nobody is quoting any more is worse than refusing")
 	require.Empty(t, h.applier.snapshot())
+}
+
+// counterValue reads one labelled counter out of the process registry — the same
+// registry /metrics serves, so the test asserts on the number an operator would graph.
+func counterValue(tb testing.TB, name, code string) float64 {
+	tb.Helper()
+	families, err := metrics.Registry.Gather()
+	require.NoError(tb, err)
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "code" && l.GetValue() == code {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// fxts_rejections_total is the primary signal (ADR-0010), so it has to count answers,
+// not attempts. A close is priced at validation, again inside the transaction, and
+// possibly a third time on the drain; counting each of those would report one refused
+// command as several, which is exactly the difference between a queue that is refusing
+// and one that is refusing twice.
+func TestARefusedCommandIsCountedOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	before := counterValue(t, "fxts_rejections_total", string(model.CodeNoQuote))
+
+	var msgs []broker.Message
+	for i := 0; i < 6; i++ {
+		// KRMUSD is deliberately not in the cache: every command here is unpriceable.
+		msgs = append(msgs, orderMsg(uuid.NewV7(), uuid.NewV7(), "KRMUSD", "BUY", 10))
+	}
+	job := broker.Job{Topic: "fx.orders", Msgs: msgs, Commit: func() error { return nil }}
+	require.NoError(t, h.engine.Handle(context.Background(), job))
+
+	events := h.awaitEvents(len(msgs))
+	refused := 0
+	for _, ev := range events {
+		if ev.Status == model.StatusRejected {
+			refused++
+		}
+	}
+	require.Len(t, events, len(msgs), "one answer per command")
+	require.Equal(t, len(msgs), refused, "every one of them refused for want of a price")
+
+	delta := counterValue(t, "fxts_rejections_total", string(model.CodeNoQuote)) - before
+	require.InDelta(t, float64(refused), delta, 0.5,
+		"the counter must match the events actually published, not the lookups that failed")
 }
 
 func TestCloseIsPricedInsideTheApplyNotFromTheItem(t *testing.T) {

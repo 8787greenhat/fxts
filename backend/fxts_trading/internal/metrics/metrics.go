@@ -49,7 +49,7 @@ var (
 	})
 	Rejections = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
 		Name: "fxts_rejections_total",
-		Help: "Commands refused, by error_code.",
+		Help: "Commands refused, by error_code; one increment per answer published.",
 	}, []string{"code"})
 	Accepted = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
 		Name: "fxts_accepted_total",
@@ -97,7 +97,9 @@ var (
 	})
 )
 
-// ObserveReject counts a rejection under its code.
+// ObserveReject counts a rejection under its code. Called where the answer is built,
+// never where a price lookup failed: a command can be priced three times and answered
+// once, and this counter is read as refusals per command.
 func ObserveReject(code model.Code) { Rejections.WithLabelValues(string(code)).Inc() }
 
 // ObserveAccept counts an accepted command under its type.

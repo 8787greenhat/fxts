@@ -88,6 +88,13 @@ refusal, and rolls back where they cannot.
   `fxts_drain_items_total` now mean "the batch could not diagnose this", not "an order was
   refused". A run with thousands of `INSUFFICIENT_QUOTA` answers and zero rollbacks is the
   new normal; a rollback at all is the thing worth reading.
+- `fxts_rejections_total` counts answers, not attempts. A close is priced at validation,
+  again inside the transaction, and a third time on the drain; the freshness check used to
+  increment the counter at every lookup that failed, so one refused command was reported as
+  two or three. It is now incremented where the `fx.trades` event is built, which is the
+  only place that knows a command was actually answered — the counter and the events on the
+  topic are then the same number, which is what makes the quota run's rows reconcile
+  (`docs/MEASUREMENT.md`, "What the rejection counters count").
 - Every order pays for the locked account read it already paid for. Deleting the cache
   removes a lookup from the accepted path and a wrong answer from the refused one; it does
   not add a round trip. The measurement that matters is the quota-exhausted run in
