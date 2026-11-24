@@ -264,8 +264,10 @@ in `docs/MEASUREMENT.md`, "The same runs against Pulsar".
 
 Auto-creation is enabled by default (`allowAutoTopicCreation=true`,
 `allowAutoTopicCreationType=non-partitioned`), and a partitioned topic's partition count
-cannot be changed after it exists. So the Kafka rule applies here with one extra step —
-create everything, then turn auto-creation off for the namespace:
+cannot be changed after it exists. So the Kafka rule applies here with two extra steps —
+create everything, then set the namespace's two policies: auto-creation off, and inactive
+deletion off, because the broker deletes topics nobody subscribes to and a dead-letter topic
+is exactly that:
 
 ```bash
 pulsar-admin --admin-url http://broker:8080 tenants create fx
@@ -286,13 +288,25 @@ pulsar-admin --admin-url http://broker:8080 topics create-partitioned-topic \
   persistent://fx/trading/fx.quotes.dlq -p 1
 pulsar-admin --admin-url http://broker:8080 namespaces set-auto-topic-creation \
   --disable fx/trading
+pulsar-admin --admin-url http://broker:8080 namespaces set-inactive-topic-policies \
+  -d -m delete_when_no_subscriptions -t 60s fx/trading
 ```
 
-Every one of them partitioned, including the single-partition topics: a partitioned topic
-is not eligible for the inactive-topic deletion below, and a non-partitioned one with no
-subscriber is. `topics create` is the wrong command here even when the partition count is
-1, and `topics list` shows the difference — partitioned topics appear as
-`…-partition-0`, `…-partition-1`, and so on.
+The last two lines are the namespace's two policies, and both were read back after this run:
+`{"allowAutoTopicCreation": false, "topicType": "non-partitioned"}` and
+`{"inactiveTopicDeleteMode": "delete_when_no_subscriptions", "maxInactiveDurationSeconds":
+60, "deleteWhileInactive": false}`. The second one is why the list survives; without it the
+broker removes topics nobody has subscribed to, as the deletion policy below explains. What
+this produced on a fresh namespace was 22 partition names — six each of `fx.orders`,
+`fx.accounts`, `fx.trades`, and one each of `fx.quotes` and the three `.dlq` topics, each
+listed as `…-partition-0`.
+
+Every one of them partitioned, including the single-partition topics: a partitioned
+topic's partition count is the one thing nobody can change after it exists, and
+auto-creation only ever makes the non-partitioned kind. `topics create` is the wrong
+command here even when the partition count is 1, and `topics list` shows the difference —
+partitioned topics appear as `…-partition-0`, `…-partition-1`, and so on. Partitioning is
+not what keeps a topic alive; the deletion policy below is.
 
 What auto-creation actually does, measured rather than assumed:
 
@@ -351,32 +365,66 @@ the next send. Two verified consequences:
 Recreating a partitioned topic deliberately, with auto-creation off, is the only way to get
 six partitions back: `topics delete-partitioned-topic -f` then
 `topics create-partitioned-topic … -p 6`. Deleting one and letting auto-creation put it
-back yields a single-partition topic under the same name.
+back yields a single-partition topic under the same name. Both commands are needed, not
+just the second: when the broker had already removed the partitions of a topic,
+`create-partitioned-topic` alone answered `Partitioned topic already exists` while
+`topics stats …-partition-0` said the partitions did not exist — see the deletion policy
+below for the whole of that failure.
 
-### Nothing consumes a dead-letter topic, so the broker can delete it
+### Nothing consumes a dead-letter topic, so the broker deletes it
 
 The defaults are `brokerDeleteInactiveTopicsEnabled=true`,
-`brokerDeleteInactiveTopicsMode=delete_when_no_subscriptions`, checked every 60 s. A topic
-nobody subscribes to is therefore eligible for deletion, and that is the normal state of a
-`.dlq` topic — tradingd only produces to them. Measured in one controlled window with
-nothing subscribed to any of them: two `.dlq` topics created as `topics create`
-(non-partitioned) were gone within 140 s, while `topics create-partitioned-topic … -p 1`
-on the same two names survived 150 s and beyond, and the six partitions of a fresh
-`fx.trades` survived too. Auto-creation only ever makes the first kind, so a `.dlq` topic
-that Pulsar created for you is one that the broker will delete again.
+`brokerDeleteInactiveTopicsMode=delete_when_no_subscriptions`, checked every
+`brokerDeleteInactiveTopicsFrequencySeconds=60`. A topic nobody subscribes to is therefore
+eligible for deletion, and that is the normal state of a `.dlq` topic — tradingd only
+produces to them. Auto-creation only ever makes a topic nobody subscribed to, so a `.dlq`
+topic that Pulsar created for you is one the broker is free to remove again.
 
-Create the dead-letter topics **partitioned**, at one partition, and they cannot be deleted
-out from under the producer:
+Four probe topics, none of them ever subscribed and none holding a message, in one
+namespace with the defaults and one with retention set, measured on 2026-11-24:
+
+| Namespace | non-partitioned | partitioned at 1 |
+| --- | --- | --- |
+| retention `null` | gone by 108 s — `topics stats` answers `Topic … not found` | gone by 270 s — `Topic partitions were not yet created` |
+| retention 24 h (`set-retention -t 24h -s -1`) | still there at 792 s | still there at 792 s |
+
+So partitioning buys a topic a few minutes, not immunity: the three `.dlq` topics a
+deployment pre-creates at one partition were gone from `topics list` inside half an hour of
+the run that used them. Three ways to keep them, in the order you should reach for them:
+give the namespace retention (which also decides how long events live, below), consume the
+dead-letter topics so a cursor exists, or switch inactive deletion off for that namespace:
 
 ```bash
+pulsar-admin --admin-url http://broker:8080 namespaces set-inactive-topic-policies \
+  -d -m delete_when_no_subscriptions -t 60s fx/trading
+```
+
+That command reads back as `{"inactiveTopicDeleteMode": "delete_when_no_subscriptions",
+"maxInactiveDurationSeconds": 60, "deleteWhileInactive": false}`, and it is what held: two
+more probes in a namespace with retention `null` and that policy were still listed and
+still stats-able at 374 s, past the 108 s and 270 s at which the same two topics were
+removed where the defaults applied. Retention keeps everything acknowledged for its window,
+which is a disk decision wearing a different hat; `-d` stops only the deletion.
+
+The check is `topics stats <partitioned name>-partition-0`, not the metadata. After the
+broker had removed the partitions of `fx.orders.dlq`,
+`get-partitioned-topic-metadata` still answered `{"partitions" : 1, "deleted" : false}`
+while `topics stats persistent://fx/trading/fx.orders.dlq-partition-0` answered
+`Topic partitions were not yet created`, and `topics create-partitioned-topic` refused to
+put it back: `HTTP 409 {"reason":"Partitioned topic already exists"}`, with no `--force` to
+override it. Recreating it is two commands, and it took 5 s:
+
+```bash
+pulsar-admin --admin-url http://broker:8080 topics delete-partitioned-topic -f \
+  persistent://fx/trading/fx.orders.dlq
 pulsar-admin --admin-url http://broker:8080 topics create-partitioned-topic \
   persistent://fx/trading/fx.orders.dlq -p 1
 ```
 
-The alternative is to consume them — a cursor keeps a topic alive, which is why the one
-`.dlq` a `peek-messages` had touched stayed. Either way, a missing dead-letter topic is not
-fatal: it is the dropped-message `ERROR` above, which looks like a validation problem and is
-actually a missing parking place.
+The service notices in the same shape either way: a missing dead-letter topic is not fatal,
+it is the dropped-message `ERROR` above, which looks like a validation problem and is
+actually a missing parking place. A cursor keeps a topic alive, which is why the one `.dlq`
+that `peek-messages` had touched stayed.
 
 ### How long events live
 
@@ -426,6 +474,13 @@ instance you thought was retired is still consuming. Pass the partitioned name f
 partitioned topic — `persistent://fx/trading/fx.quotes`, not `…-partition-0`. The listing
 is the whole check: `topics subscriptions persistent://fx/trading/fx.quotes` should name
 exactly the running instances.
+
+Retiring the last cursor also hands the topic to the deletion policy above. On a namespace
+that kept the defaults, the moment the last cursors on `fx.quotes` and `fx.trades` were
+removed both topics went: `fx.quotes-partition-0` and six `fx.trades` partitions were gone
+from `topics list` about 24 minutes later and had to be re-created partitioned, at
+`-p 1` and `-p 6`. That is the cost of retiring instances on a namespace without
+`deleteWhileInactive=false`.
 
 The client logs through the process logger, so `LOG_LEVEL` covers its connection lifecycle
 too: the verified Pulsar runs at `LOG_LEVEL=warn` produced no log lines at all while
@@ -575,7 +630,7 @@ design — it deletes every topic, truncates the trading tables and kills any ru
 | `fxts_batch_rollbacks_total`, `fxts_drain_items_total` | Anything above zero is a race between two workers, an assertion that failed inside one transaction, or an account-command failure. Since ADR-0010 a refusal is not a rollback, so sustained growth here is a fault, not load. |
 | `fxts_infra_failures_total` | Commands answered `FAILED` with `error_code=INTERNAL` after `RETRY_ATTEMPTS`; `fxts_infra_retries_total` counts the attempts before that. Postgres or the broker is unreachable or timing out. Senders are told to retry these with the same ids. |
 | `fxts_produce_failures_total` | `fx.trades` publishes dropped. Not a correctness problem (ADR-0008) but clients waiting on answers will see them as one. On Pulsar the usual cause is the topic itself: deleted, or deleted-then-recreated as a single-partition topic by auto-creation. |
-| log line `dead-letter publish failed` | A `.dlq` topic does not exist and the broker will not create it. On Kafka that is `UNKNOWN_TOPIC_OR_PARTITION`; on Pulsar it is `TopicNotFound`, and the usual cause is the broker's own inactive-topic deletion removing a dead-letter topic nobody consumes (see the Pulsar section). Garbage is being dropped. Create the topic — partitioned. |
+| log line `dead-letter publish failed` | A `.dlq` topic does not exist and the broker will not create it. On Kafka that is `UNKNOWN_TOPIC_OR_PARTITION`; on Pulsar it is `TopicNotFound`, and the usual cause is the broker's own inactive-topic deletion removing a dead-letter topic nobody consumes — which it does to partitioned topics too, within minutes of the last message (see the Pulsar section). Garbage is being dropped. Recreate the topic, and set the namespace's inactive-topic policy so it is not removed again; `topics stats …-partition-0` is how you tell "deleted" from "the metadata says it exists". |
 | `fxts_db_acquire_waits_total` | Pool starvation: raise `DB_MAX_CONNS` with `max_connections`, or reduce partition workers. |
 | `fxts_queue_depth`, broker lag | `QUEUE_MAX_MSGS` filled, so the broker stopped fetching that partition. Lag with small batches means workers are starved; lag with full batches means they are behind. |
 | `fxts_command_latency_seconds` | Publish to `fx.trades`, which is what the SLO is written against (p99 ≤ 50ms at 2 000 cmd/s) and the only latency number that includes queue time. |
