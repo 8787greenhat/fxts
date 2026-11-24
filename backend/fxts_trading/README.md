@@ -62,7 +62,7 @@ cmd/loadgen/        fixed-rate generator + fx.trades round-trip percentiles
 internal/broker/    the transport seam — Kafka and Pulsar implementations
 internal/exec/      the batch engine: validate, price, apply, drain, publish, ack
 internal/repo/      Postgres: pool, schema.sql, batch applies, one-at-a-time apply
-internal/model/     the wire contract: envelopes, payloads, quotes, events
+internal/model/     envelopes, payloads, quotes, events — and the apply seam
 internal/quote/     the price snapshot every worker reads
 internal/metrics/   what a batch looked like and why commands were refused
 internal/config/    environment reading; nothing guessable has a default
