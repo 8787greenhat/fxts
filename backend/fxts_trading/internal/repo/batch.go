@@ -71,8 +71,10 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.
 			}
 			// A redelivered PLACE_ORDER: the row exists, so the first attempt
 			// committed. Answer from that row and take no margin a second time.
-			verdicts[i] = placeVerdict{state: vEcho, item: it,
-				data: model.NewPlaceOrderData(it.OrderID, r.Symbol, r.Side, r.Amount, r.Quote, r.Margin)}
+			verdicts[i] = placeVerdict{
+				state: vEcho, item: it,
+				data: model.NewPlaceOrderData(it.OrderID, r.Symbol, r.Side, r.Amount, r.Quote, r.Margin),
+			}
 			continue
 		}
 
@@ -291,28 +293,6 @@ func (d *DB) ApplyClose(ctx context.Context, items []exec.Item, at exec.QuoteAt)
 		return nil, err
 	}
 	return outcomes, nil
-}
-
-// orderRow is what a close needs from an order: the row is the only trustworthy
-// source of the side, the amount and the price the order opened at.
-type orderRow struct {
-	AccountID uuid.UUID
-	Symbol    string
-	Side      string
-	Amount    int64
-	Margin    money.Money
-	Quote     money.Money
-	Status    string
-}
-
-// closeRow is the history of a position that has already been closed. Its close_id
-// is what tells a redelivered CLOSE_ORDER from a second close of the same order.
-type closeRow struct {
-	CloseID uuid.UUID
-	Symbol  string
-	Amount  int64
-	Quote   money.Money
-	Change  money.Money
 }
 
 func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.QuoteAt) ([]exec.Outcome, error) {
@@ -728,37 +708,12 @@ const (
 	vFollow
 )
 
-// placeVerdict is a place's answer plus the data its OK carries.
-type placeVerdict struct {
-	state  verdict
-	writer int
-	item   exec.Item
-	data   model.PlaceOrderData
-	reject model.Reject
-}
-
-// closeVerdict is a close's answer. It carries its own copy of the item because a
-// close's symbol, side, amount and margin come from the order row, not the payload.
-type closeVerdict struct {
-	state  verdict
-	writer int
-	item   exec.Item
-	data   model.CloseData
-	reject model.Reject
-}
-
 func refusePlace(it exec.Item, r model.Reject) placeVerdict {
 	return placeVerdict{state: vRefuse, item: it, reject: r}
 }
 
 func refuseClose(it exec.Item, r model.Reject) closeVerdict {
 	return closeVerdict{state: vRefuse, item: it, reject: r}
-}
-
-// accountState is the part of an account row a batch needs to decide an answer.
-type accountState struct {
-	status string
-	quota  money.Money
 }
 
 // lockAccounts locks every account the batch touches, in sorted order, and returns

@@ -47,18 +47,6 @@ type Engine struct {
 	queue chan unit
 }
 
-type unit struct {
-	item Item
-	job  *job
-}
-
-// job tracks the messages delivered together. Commit fires once every message in
-// the job has been resolved — committed, refused, or dead-lettered.
-type job struct {
-	b    broker.Job
-	left int32
-}
-
 // NewEngine returns an engine with its queue sized at ten batches of headroom:
 // enough that one slow transaction does not stall the poller immediately, small
 // enough that a stalled partition cannot hoard work.

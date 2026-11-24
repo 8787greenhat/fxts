@@ -162,13 +162,6 @@ func distinctIDs(items []exec.Item, id func(exec.Item) uuid.UUID) []uuid.UUID {
 	return out
 }
 
-// moneyPair is the post-state a guarded UPDATE returned: what a row holds after this
-// transaction wrote it, which is what an OK event reports.
-type moneyPair struct {
-	Balance money.Money
-	Quota   money.Money
-}
-
 // moneyPairFrom reads the two numerics back. A NULL means the query shape is wrong,
 // not that the value is zero.
 func moneyPairFrom(balance, quota pgtype.Numeric) (moneyPair, error) {
