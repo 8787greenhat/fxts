@@ -1,3 +1,16 @@
+// Package exec turns decoded commands into database work: it prepares items,
+// batches them per partition worker, applies them transactionally, drains a
+// rolled-back batch one item at a time, and publishes the resulting status
+// events.
+//
+// The whole point of this package is that a batch is an optimization, not a
+// semantic. One transaction resolves a run of commands, and it answers each command
+// it refuses on its own; a transaction that cannot resolve itself at all is rolled
+// back and every command in it is replayed individually, in the order it arrived, so
+// per-account event ordering survives the failure.
+//
+// The item it prepares and the outcome it reads are model's, not this package's:
+// the engine and the repository share them, so neither has to import the other.
 package exec
 
 import (
@@ -195,7 +208,7 @@ const defaultShutdownBudget = 10 * time.Second
 
 // prepare validates a message and returns either a ready-to-apply item, an
 // immediate rejection event, or a dead-letter reason.
-func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
+func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Reject) {
 	now := time.Now()
 	// Without a broker timestamp there is no honest start for the latency
 	// histogram, so arrival time stands in.
@@ -211,10 +224,10 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		// client error — the sender may be newer than we are — so echoing a
 		// rejection downstream would teach a wrong lesson. Both are dead-lettered.
 		r := asReject(err)
-		return Item{}, nil, &r
+		return model.Item{}, nil, &r
 	}
 
-	item := Item{Command: cmd, Kind: KindForCommand(cmd.CommandType), Published: published}
+	item := model.Item{Command: cmd, Kind: model.KindForCommand(cmd.CommandType), Published: published}
 
 	if err := cmd.CheckAge(e.CmdMaxAge, e.CmdMaxSkew, now); err != nil {
 		// The payload may be unreadable, so the event may not know the account.
@@ -222,7 +235,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 	}
 
 	switch item.Kind {
-	case KindPlace:
+	case model.KindPlace:
 		p, err := model.ParsePlaceOrder(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
@@ -245,7 +258,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		// disagree with the first. See docs/adr/0010.
 		return item, nil, nil
 
-	case KindClose:
+	case model.KindClose:
 		p, err := model.ParseCloseOrder(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
@@ -265,7 +278,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		// had.
 		return item, nil, nil
 
-	case KindCreate:
+	case model.KindCreate:
 		p, err := model.ParseCreateAccount(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
@@ -273,7 +286,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		item.Account, item.UserID, item.Balance = p.AccountID, p.UserID, p.Balance
 		return item, nil, nil
 
-	case KindUpdate:
+	case model.KindUpdate:
 		p, err := model.ParseUpdateBalance(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
@@ -281,7 +294,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 		item.Account, item.UserID, item.Delta = p.AccountID, p.UserID, p.Delta
 		return item, nil, nil
 
-	case KindDelete:
+	case model.KindDelete:
 		p, err := model.ParseDeleteAccount(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
@@ -291,7 +304,7 @@ func (e *Engine) prepare(m broker.Message) (Item, *model.Event, *model.Reject) {
 	}
 
 	r := model.Rejectf(model.CodeUnknownCommand, "unhandled command_type %q", cmd.CommandType)
-	return Item{}, nil, &r
+	return model.Item{}, nil, &r
 }
 
 // quoteAt is the freshness rule: the newest quote we hold must not be older than
@@ -313,15 +326,15 @@ func (e *Engine) quoteAt(symbol string, now time.Time) (model.Quote, error) {
 // QuoteAt returns the freshness-checked lookup for one flush. The timestamp is
 // fixed at the start of the flush so every item in a batch is priced against the
 // same notion of "now".
-func (e *Engine) QuoteAt(now time.Time) QuoteAt {
+func (e *Engine) QuoteAt(now time.Time) model.QuoteAt {
 	return func(symbol string, _ time.Time) (model.Quote, error) {
 		return e.quoteAt(symbol, now)
 	}
 }
 
-func (e *Engine) reject(item Item, r model.Reject) (Item, *model.Event, *model.Reject) {
+func (e *Engine) reject(item model.Item, r model.Reject) (model.Item, *model.Event, *model.Reject) {
 	metrics.ObserveReject(r.Code)
-	ev := outcomeEvent(Outcome{Item: item, Status: model.StatusRejected, Code: r.Code, Err: r})
+	ev := outcomeEvent(model.Outcome{Item: item, Status: model.StatusRejected, Code: r.Code, Err: r})
 	return item, &ev, nil
 }
 
@@ -329,12 +342,12 @@ func (e *Engine) reject(item Item, r model.Reject) (Item, *model.Event, *model.R
 // in its own transaction. Ordering places before closes matters — a close whose
 // order was created in the same batch has to be able to see it.
 func (e *Engine) flush(ctx context.Context, batch []unit) {
-	var places, closes, accounts []Item
+	var places, closes, accounts []model.Item
 	for _, u := range batch {
 		switch u.item.Kind {
-		case KindPlace:
+		case model.KindPlace:
 			places = append(places, u.item)
-		case KindClose:
+		case model.KindClose:
 			closes = append(closes, u.item)
 		default:
 			accounts = append(accounts, u.item)
@@ -342,19 +355,19 @@ func (e *Engine) flush(ctx context.Context, batch []unit) {
 	}
 
 	at := e.QuoteAt(time.Now())
-	var outcomes []Outcome
+	var outcomes []model.Outcome
 	if len(places) > 0 {
-		outcomes = append(outcomes, e.runGroup(ctx, places, func(ctx context.Context, items []Item) ([]Outcome, error) {
+		outcomes = append(outcomes, e.runGroup(ctx, places, func(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 			return e.Applier.ApplyPlace(ctx, items)
 		})...)
 	}
 	if len(closes) > 0 {
-		outcomes = append(outcomes, e.runGroup(ctx, closes, func(ctx context.Context, items []Item) ([]Outcome, error) {
+		outcomes = append(outcomes, e.runGroup(ctx, closes, func(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 			return e.Applier.ApplyClose(ctx, items, at)
 		})...)
 	}
 	if len(accounts) > 0 {
-		outcomes = append(outcomes, e.runGroup(ctx, accounts, func(ctx context.Context, items []Item) ([]Outcome, error) {
+		outcomes = append(outcomes, e.runGroup(ctx, accounts, func(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 			return e.Applier.ApplyAccount(ctx, items)
 		})...)
 	}
@@ -388,7 +401,7 @@ const answerGrace = 2 * time.Second
 
 // runGroup applies a group in one transaction, retrying infrastructure errors and
 // falling back to the one-by-one drain when the batch is rolled back.
-func (e *Engine) runGroup(ctx context.Context, items []Item, apply func(context.Context, []Item) ([]Outcome, error)) []Outcome {
+func (e *Engine) runGroup(ctx context.Context, items []model.Item, apply func(context.Context, []model.Item) ([]model.Outcome, error)) []model.Outcome {
 	start := time.Now()
 	var lastErr error
 	for attempt := 0; attempt < e.Retries; attempt++ {
@@ -400,7 +413,7 @@ func (e *Engine) runGroup(ctx context.Context, items []Item, apply func(context.
 			return outcomes
 		}
 		lastErr = err
-		if errors.Is(err, ErrRollback) {
+		if errors.Is(err, model.ErrRollback) {
 			// The batch could not resolve itself: a guard disagreed with what the
 			// read said, or a write collided with another worker. Re-running the
 			// same transaction cannot settle either — the drain answers each item
@@ -426,17 +439,17 @@ func (e *Engine) runGroup(ctx context.Context, items []Item, apply func(context.
 
 // drain replays a rolled-back batch one item at a time, in arrival order, so a
 // per-account command sequence keeps its order in fx.trades even after a rollback.
-func (e *Engine) drain(ctx context.Context, items []Item) []Outcome {
+func (e *Engine) drain(ctx context.Context, items []model.Item) []model.Outcome {
 	metrics.DrainItems.Add(float64(len(items)))
 	at := e.QuoteAt(time.Now())
-	out := make([]Outcome, 0, len(items))
+	out := make([]model.Outcome, 0, len(items))
 	for _, item := range items {
 		out = append(out, e.drainOne(ctx, item, at))
 	}
 	return out
 }
 
-func (e *Engine) drainOne(ctx context.Context, item Item, at QuoteAt) Outcome {
+func (e *Engine) drainOne(ctx context.Context, item model.Item, at model.QuoteAt) model.Outcome {
 	var lastErr error
 	for attempt := 0; attempt < e.Retries; attempt++ {
 		tctx, cancel := context.WithTimeout(ctx, e.TxTimeout)
@@ -447,29 +460,29 @@ func (e *Engine) drainOne(ctx context.Context, item Item, at QuoteAt) Outcome {
 		}
 		lastErr = err
 		if !IsInfra(err) {
-			return Failed(item, err)
+			return model.Failed(item, err)
 		}
 		if attempt == e.Retries-1 {
 			break
 		}
 		metrics.InfraRetries.Inc()
 		if !sleepCtx(ctx, backoff(attempt)) {
-			return Failed(item, err)
+			return model.Failed(item, err)
 		}
 	}
 	metrics.InfraFailures.Inc()
-	return Failed(item, lastErr)
+	return model.Failed(item, lastErr)
 }
 
-func failedAll(items []Item, err error) []Outcome {
-	out := make([]Outcome, 0, len(items))
+func failedAll(items []model.Item, err error) []model.Outcome {
+	out := make([]model.Outcome, 0, len(items))
 	for _, item := range items {
-		out = append(out, Failed(item, err))
+		out = append(out, model.Failed(item, err))
 	}
 	return out
 }
 
-func (e *Engine) publishOutcomes(ctx context.Context, outcomes []Outcome) {
+func (e *Engine) publishOutcomes(ctx context.Context, outcomes []model.Outcome) {
 	events := make([]model.Event, 0, len(outcomes))
 	for _, o := range outcomes {
 		switch o.Status {
@@ -563,7 +576,7 @@ func asReject(err error) model.Reject {
 
 // outcomeEvent renders an outcome as an fx.trades event. Rejections and failures
 // carry no data block: the error_code is the answer.
-func outcomeEvent(o Outcome) model.Event {
+func outcomeEvent(o model.Outcome) model.Event {
 	at := time.Now()
 	switch o.Status {
 	case model.StatusOK:

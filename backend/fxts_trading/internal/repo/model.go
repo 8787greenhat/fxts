@@ -3,7 +3,6 @@ package repo
 import (
 	"uuid"
 
-	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
 )
@@ -20,11 +19,29 @@ type orderRow struct {
 	Status    string
 }
 
+// verdict is one item's answer inside a batch, decided before the batch writes.
+type verdict int
+
+const (
+	// vWrite is accepted: the item is written and its account is touched.
+	vWrite verdict = iota
+	// vEcho answers OK from a row that already exists, or from the first copy of the
+	// same command in this flush. It writes nothing and moves no money.
+	vEcho
+	// vRefuse answers REJECTED with the guard that refused it.
+	vRefuse
+	// vWaiting is a place whose account's total demand is not yet known.
+	vWaiting
+	// vFollow is a second copy of one command inside this flush. It reports whatever
+	// the copy that writes the row reported, which is settled by the time it is read.
+	vFollow
+)
+
 // placeVerdict is a place's answer plus the data its OK carries.
 type placeVerdict struct {
 	state  verdict
 	writer int
-	item   exec.Item
+	item   model.Item
 	data   model.PlaceOrderData
 	reject model.Reject
 }
@@ -34,7 +51,7 @@ type placeVerdict struct {
 type closeVerdict struct {
 	state  verdict
 	writer int
-	item   exec.Item
+	item   model.Item
 	data   model.CloseData
 	reject model.Reject
 }

@@ -29,7 +29,7 @@ import (
 
 type applyCall struct {
 	kind  string
-	items []Item
+	items []model.Item
 }
 
 type fakeApplier struct {
@@ -56,33 +56,33 @@ type fakeApplier struct {
 	drained  []uuid.UUID
 }
 
-func (f *fakeApplier) ApplyPlace(ctx context.Context, items []Item) ([]Outcome, error) {
+func (f *fakeApplier) ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 	return f.batch(ctx, items)
 }
 
-func (f *fakeApplier) ApplyClose(ctx context.Context, items []Item, at QuoteAt) ([]Outcome, error) {
+func (f *fakeApplier) ApplyClose(ctx context.Context, items []model.Item, at model.QuoteAt) ([]model.Outcome, error) {
 	return f.batch(ctx, items)
 }
 
-func (f *fakeApplier) ApplyAccount(ctx context.Context, items []Item) ([]Outcome, error) {
+func (f *fakeApplier) ApplyAccount(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 	return f.batch(ctx, items)
 }
 
-func (f *fakeApplier) ApplyOne(ctx context.Context, it Item, at QuoteAt) (Outcome, error) {
+func (f *fakeApplier) ApplyOne(ctx context.Context, it model.Item, at model.QuoteAt) (model.Outcome, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.oneCalls++
 	f.drained = append(f.drained, it.OrderID)
 	if f.oneErr != nil {
-		return Outcome{}, f.oneErr
+		return model.Outcome{}, f.oneErr
 	}
 	if code, ok := f.oneCodes[it.OrderID]; ok {
-		return Rejected(it, model.Rejectf(code, "refused by the drain")), nil
+		return model.Rejected(it, model.Rejectf(code, "refused by the drain")), nil
 	}
-	return OK(it, nil), nil
+	return model.OK(it, nil), nil
 }
 
-func (f *fakeApplier) batch(ctx context.Context, items []Item) ([]Outcome, error) {
+func (f *fakeApplier) batch(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, applyCall{kind: f.kindFor(items), items: items})
 	if f.delay > 0 {
@@ -105,23 +105,23 @@ func (f *fakeApplier) batch(ctx context.Context, items []Item) ([]Outcome, error
 	if f.batchErr != nil {
 		return nil, f.batchErr
 	}
-	out := make([]Outcome, 0, len(items))
+	out := make([]model.Outcome, 0, len(items))
 	for _, it := range items {
-		out = append(out, OK(it, nil))
+		out = append(out, model.OK(it, nil))
 	}
 	return out, nil
 }
 
 // kindFor names a call by what the batch was supposed to be, so an assertion can
 // read the sequence of transactions as ["place", "close", "account"].
-func (f *fakeApplier) kindFor(items []Item) string {
+func (f *fakeApplier) kindFor(items []model.Item) string {
 	if len(items) == 0 {
 		return "empty"
 	}
 	switch items[0].Kind {
-	case KindPlace:
+	case model.KindPlace:
 		return "place"
-	case KindClose:
+	case model.KindClose:
 		return "close"
 	default:
 		return "account"
@@ -443,7 +443,7 @@ func TestCommitHappensAfterTheApply(t *testing.T) {
 
 func TestRollbackDrainsEveryItemInArrivalOrder(t *testing.T) {
 	h := newHarness(t, nil)
-	h.applier.batchErr = ErrRollback
+	h.applier.batchErr = model.ErrRollback
 
 	accountID := uuid.NewV7()
 	first, second := uuid.NewV7(), uuid.NewV7()

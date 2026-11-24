@@ -46,7 +46,7 @@ transaction, by SQL, before anything is written.
 A refusal commits. It costs no rollback and no drain, and it is the same answer the
 one-at-a-time path gives, because both paths read the same rows under the same locks.
 
-`exec.ErrRollback` now means something narrower than a guard refusing:
+`model.ErrRollback` now means something narrower than a guard refusing:
 
 - The guarded deduction affected no rows after the locked read promised it would — the
   read and the write disagree inside one transaction, which is an assertion, not a business

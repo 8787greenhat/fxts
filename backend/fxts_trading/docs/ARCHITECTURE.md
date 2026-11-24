@@ -33,7 +33,9 @@ fx.quotes ─┘        ▲                                             │
   `Job` and `Job.Commit`.
 - **`exec` never imports `repo`.** It talks to an `Applier` interface, so the whole
   engine is unit-testable without a database, and the integration tests are where the
-  decisions Postgres actually makes get proved.
+  decisions Postgres actually makes get proved. The `Item` the engine hands down and
+  the `Outcome` it answers with belong to `internal/model`, so the seam needs no
+  import in either direction.
 - **Quotes are broadcast** (every instance sees every price) and **commands are
   partitioned** (6 partitions keyed by `account_id`). Both are contracts, so the
   compose stack creates topics with `rpk` rather than letting auto-creation decide:
@@ -125,7 +127,7 @@ reports what the copy that wrote reported.
   conditional statement cannot say whether an account was missing, deleted, or holding
   positions. It rolls back and the drain names each command. Provisioning is not the hot
   path, so diagnosis is worth the rollback there.
-- `exec.ErrRollback` is what the batch cannot diagnose: the guarded write affecting no rows
+- `model.ErrRollback` is what the batch cannot diagnose: the guarded write affecting no rows
   after the locked read promised it would, a unique index the read did not see, a
   transaction timeout. Those roll back and drain, in arrival order, each item diagnosed.
 - Infra errors — `40001`, `40P01`, connection loss (`exec.IsInfra`) — are retried up

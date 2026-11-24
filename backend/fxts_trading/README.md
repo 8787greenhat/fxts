@@ -70,10 +70,6 @@ internal/debug/     /healthz, /metrics, /debug/pprof
 docs/adr/           the decisions, and why
 ```
 
-The dependency arrow points one way: `cmd` → `exec` → `repo`. `exec` never imports
-`repo`; it talks to an `Applier` interface, which is what lets the whole engine be
-tested without a database.
-
 ## Run it
 
 The stack runs on podman, and `config` reads the process environment and nothing else —

@@ -56,39 +56,39 @@ func command(ct model.CommandType, source string) model.Command {
 	}
 }
 
-func createItem(account, user uuid.UUID, balance string) exec.Item {
-	return exec.Item{
+func createItem(account, user uuid.UUID, balance string) model.Item {
+	return model.Item{
 		Command: command(model.CreateAccount, model.SourceUser),
-		Kind:    exec.KindCreate,
+		Kind:    model.KindCreate,
 		Account: account,
 		UserID:  user,
 		Balance: decimal.RequireFromString(balance),
 	}
 }
 
-func updateItem(account uuid.UUID, delta string) exec.Item {
-	return exec.Item{
+func updateItem(account uuid.UUID, delta string) model.Item {
+	return model.Item{
 		Command: command(model.UpdateBalance, model.SourceUser),
-		Kind:    exec.KindUpdate,
+		Kind:    model.KindUpdate,
 		Account: account,
 		Delta:   decimal.RequireFromString(delta),
 	}
 }
 
-func deleteItem(account uuid.UUID) exec.Item {
-	return exec.Item{
+func deleteItem(account uuid.UUID) model.Item {
+	return model.Item{
 		Command: command(model.DeleteAccount, model.SourceUser),
-		Kind:    exec.KindDelete,
+		Kind:    model.KindDelete,
 		Account: account,
 	}
 }
 
-func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount int64, price string) exec.Item {
+func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount int64, price string) model.Item {
 	payload := model.PlaceOrderPayload{Symbol: symbol, Side: side, Amount: amount}
 	p := decimal.RequireFromString(price)
-	return exec.Item{
+	return model.Item{
 		Command: command(model.PlaceOrder, model.SourceUser),
-		Kind:    exec.KindPlace,
+		Kind:    model.KindPlace,
 		Account: account,
 		OrderID: order,
 		Symbol:  symbol,
@@ -99,10 +99,10 @@ func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount i
 	}
 }
 
-func closeItem(account, order, closeID uuid.UUID, source string) exec.Item {
-	return exec.Item{
+func closeItem(account, order, closeID uuid.UUID, source string) model.Item {
+	return model.Item{
 		Command: command(model.CloseOrder, source),
-		Kind:    exec.KindClose,
+		Kind:    model.KindClose,
 		Account: account,
 		OrderID: order,
 		CloseID: closeID,
@@ -111,7 +111,7 @@ func closeItem(account, order, closeID uuid.UUID, source string) exec.Item {
 
 // fixedQuote prices every symbol at the same pair, stamped now: these tests are
 // about the database, and a moving price would make the arithmetic unknowable.
-func fixedQuote(ask, bid string) exec.QuoteAt {
+func fixedQuote(ask, bid string) model.QuoteAt {
 	return func(symbol string, now time.Time) (model.Quote, error) {
 		return model.Quote{
 			Symbol:    symbol,
@@ -190,7 +190,7 @@ func TestCreateAccountSeedsQuotaFromBalance(t *testing.T) {
 	db := testDB(t)
 	account, user := uuid.NewV7(), uuid.NewV7()
 
-	outcomes, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000.25")})
+	outcomes, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000.25")})
 	require.NoError(t, err)
 	require.Equal(t, model.StatusOK, outcomes[0].Status)
 
@@ -200,7 +200,7 @@ func TestCreateAccountSeedsQuotaFromBalance(t *testing.T) {
 	require.Equal(t, "ACTIVE", s.Status)
 
 	// The same command arriving twice is a replay: OK, and the balance is untouched.
-	outcomes, err = db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "9999")})
+	outcomes, err = db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "9999")})
 	require.NoError(t, err)
 	require.Equal(t, model.StatusOK, outcomes[0].Status)
 
@@ -217,13 +217,13 @@ func TestCreateAccountUnderAnotherUserIsRefused(t *testing.T) {
 	db := testDB(t)
 	account := uuid.NewV7()
 
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, uuid.NewV7(), "100")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, uuid.NewV7(), "100")})
 	require.NoError(t, err)
 
 	// The batch cannot answer per item, so it rolls back and says so.
-	outcomes, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, uuid.NewV7(), "100")})
+	outcomes, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, uuid.NewV7(), "100")})
 	require.Nil(t, outcomes)
-	require.ErrorIs(t, err, exec.ErrRollback)
+	require.ErrorIs(t, err, model.ErrRollback)
 
 	// The drain names it.
 	outcome, err := db.ApplyOne(context.Background(), createItem(account, uuid.NewV7(), "100"), nil)
@@ -235,12 +235,12 @@ func TestCreateAccountUnderAnotherUserIsRefused(t *testing.T) {
 func TestUpdateBalanceMovesBothFields(t *testing.T) {
 	db := testDB(t)
 	account, user := uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
 	require.NoError(t, err)
 
 	// A withdrawal is allowed to go below zero: the balance is the operator's
 	// number, not ours to clamp.
-	_, err = db.ApplyAccount(context.Background(), []exec.Item{updateItem(account, "-1500")})
+	_, err = db.ApplyAccount(context.Background(), []model.Item{updateItem(account, "-1500")})
 	require.NoError(t, err)
 
 	s := db.snapshot(t, account)
@@ -253,11 +253,11 @@ func TestUpdateBalanceMovesBothFields(t *testing.T) {
 func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 	db := testDB(t)
 	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
 	require.NoError(t, err)
 
 	item := placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")
-	outcomes, err := db.ApplyPlace(context.Background(), []exec.Item{item})
+	outcomes, err := db.ApplyPlace(context.Background(), []model.Item{item})
 	require.NoError(t, err)
 	require.Equal(t, model.StatusOK, outcomes[0].Status)
 
@@ -272,7 +272,7 @@ func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 	// balance, so it must not be added back to it.
 	closeID := uuid.NewV7()
 	outcomes, err = db.ApplyClose(context.Background(),
-		[]exec.Item{closeItem(account, order, closeID, model.SourceUser)}, fixedQuote("1.10000", "1.09990"))
+		[]model.Item{closeItem(account, order, closeID, model.SourceUser)}, fixedQuote("1.10000", "1.09990"))
 	require.NoError(t, err)
 	require.Equal(t, model.StatusOK, outcomes[0].Status)
 
@@ -292,16 +292,16 @@ func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 func TestAShortProfitsWhenThePriceFalls(t *testing.T) {
 	db := testDB(t)
 	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
 	require.NoError(t, err)
 
 	// A SELL opens at the bid and closes at the bid: margin 10.85, and the move is
 	// inverted, so a fall is a gain.
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{placeItem(account, order, "EURUSD", "SELL", 100, "1.08500")})
+	_, err = db.ApplyPlace(context.Background(), []model.Item{placeItem(account, order, "EURUSD", "SELL", 100, "1.08500")})
 	require.NoError(t, err)
 
 	outcomes, err := db.ApplyClose(context.Background(),
-		[]exec.Item{closeItem(account, order, uuid.NewV7(), model.SourceUser)}, fixedQuote("1.08510", "1.07990"))
+		[]model.Item{closeItem(account, order, uuid.NewV7(), model.SourceUser)}, fixedQuote("1.08510", "1.07990"))
 	require.NoError(t, err)
 
 	data := outcomes[0].Data.(model.CloseData)
@@ -315,13 +315,13 @@ func TestAShortProfitsWhenThePriceFalls(t *testing.T) {
 func TestQuotaRefusesAnOrderTheAccountCannotFund(t *testing.T) {
 	db := testDB(t)
 	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "5")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "5")})
 	require.NoError(t, err)
 
 	// margin is 10.8512 against a quota of 5.
 	item := placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")
 
-	outcomes, err := db.ApplyPlace(context.Background(), []exec.Item{item})
+	outcomes, err := db.ApplyPlace(context.Background(), []model.Item{item})
 	require.NoError(t, err, "a refused order is an answer, not a failed transaction")
 	require.Equal(t, model.StatusRejected, outcomes[0].Status)
 	require.Equal(t, model.CodeInsufficientQuota, outcomes[0].Code)
@@ -345,14 +345,14 @@ func TestQuotaRefusesAnOrderTheAccountCannotFund(t *testing.T) {
 func TestAPlaceBatchWritesWhatItCanAndAnswersTheRest(t *testing.T) {
 	db := testDB(t)
 	funded, poor, ghost, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+	_, err := db.ApplyAccount(context.Background(), []model.Item{
 		createItem(funded, user, "1000"),
 		createItem(poor, user, "5"),
 	})
 	require.NoError(t, err)
 
 	one, two := uuid.NewV7(), uuid.NewV7()
-	items := []exec.Item{
+	items := []model.Item{
 		placeItem(funded, one, "EURUSD", "BUY", 100, "1.08512"),
 		placeItem(poor, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
 		placeItem(ghost, uuid.NewV7(), "EURUSD", "BUY", 1, "1.08512"),
@@ -381,14 +381,14 @@ func TestAPlaceBatchWritesWhatItCanAndAnswersTheRest(t *testing.T) {
 func TestQuotaIsJudgedAgainstTheWholeDemandForOneAccount(t *testing.T) {
 	db := testDB(t)
 	account, user := uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "15")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "15")})
 	require.NoError(t, err)
 
 	// Each margin is 10.8512: each would fit alone against a quota of 15, and none
 	// of them can be accepted once the account is asked for three. Accepting the
 	// ones that happen to come first would make the answer depend on the order the
 	// commands were written in.
-	items := []exec.Item{
+	items := []model.Item{
 		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
 		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
 		placeItem(account, uuid.NewV7(), "EURUSD", "BUY", 100, "1.08512"),
@@ -413,7 +413,7 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 	db := testDB(t)
 	account, fresh, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	other := uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+	_, err := db.ApplyAccount(context.Background(), []model.Item{
 		createItem(account, user, "1000"),
 		createItem(fresh, other, "1000"),
 	})
@@ -422,14 +422,14 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 	order := uuid.NewV7()
 	duplicated := uuid.NewV7()
 	first, err := db.ApplyPlace(context.Background(),
-		[]exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
+		[]model.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
 	require.NoError(t, err)
 
 	// The same order_id twice more, at a price that no longer exists in the feed:
 	// the stored row answers, so the replay cannot report numbers the database never
 	// used. The third copy differs only in side, which is an id collision. The last
 	// two are one command that has not been written yet, arriving twice in one flush.
-	items := []exec.Item{
+	items := []model.Item{
 		placeItem(account, order, "EURUSD", "BUY", 100, "9.99999"),
 		placeItem(account, order, "EURUSD", "BUY", 100, "9.99999"),
 		placeItem(account, order, "EURUSD", "SELL", 100, "9.99999"),
@@ -461,14 +461,14 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
 	db := testDB(t)
 	a, b, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+	_, err := db.ApplyAccount(context.Background(), []model.Item{
 		createItem(a, user, "1000"),
 		createItem(b, uuid.NewV7(), "1000"),
 	})
 	require.NoError(t, err)
 
 	orderA, orderB, unquoted := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{
+	_, err = db.ApplyPlace(context.Background(), []model.Item{
 		placeItem(a, orderA, "EURUSD", "BUY", 100, "1.08512"),
 		placeItem(a, unquoted, "GBPUSD", "BUY", 10, "1.20000"),
 		placeItem(b, orderB, "EURUSD", "SELL", 100, "1.08500"),
@@ -478,10 +478,10 @@ func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
 	// b's position is already closed, by a close_id this batch carries again.
 	committed := uuid.NewV7()
 	_, err = db.ApplyClose(context.Background(),
-		[]exec.Item{closeItem(b, orderB, committed, model.SourceUser)}, quotesExcept("GBPUSD"))
+		[]model.Item{closeItem(b, orderB, committed, model.SourceUser)}, quotesExcept("GBPUSD"))
 	require.NoError(t, err)
 
-	items := []exec.Item{
+	items := []model.Item{
 		closeItem(a, orderA, uuid.NewV7(), model.SourceUser),
 		closeItem(a, unquoted, uuid.NewV7(), model.SourceUser),
 		closeItem(b, orderB, committed, model.SourceUser),
@@ -525,13 +525,13 @@ func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
 func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 	db := testDB(t)
 	account, user, order, closeID := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "1000")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
 	require.NoError(t, err)
 	_, err = db.ApplyPlace(context.Background(),
-		[]exec.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
+		[]model.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
 	require.NoError(t, err)
 
-	items := []exec.Item{
+	items := []model.Item{
 		closeItem(account, order, closeID, model.SourceUser),
 		closeItem(account, order, closeID, model.SourceUser),
 	}
@@ -559,7 +559,7 @@ func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 	db := testDB(t)
 	funded, poor, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+	_, err := db.ApplyAccount(context.Background(), []model.Item{
 		createItem(funded, user, "1000"),
 		createItem(poor, user, "1"),
 	})
@@ -568,13 +568,13 @@ func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 	// A create that replays, an update of an account that does not exist, and a
 	// delete that would have succeeded: the guard cannot say which reason it refused
 	// for, so the transaction rolls back and nothing this batch held is written.
-	items := []exec.Item{
+	items := []model.Item{
 		createItem(funded, user, "1000"),
 		updateItem(uuid.NewV7(), "10"),
 		deleteItem(poor),
 	}
 	_, err = db.ApplyAccount(context.Background(), items)
-	require.ErrorIs(t, err, exec.ErrRollback)
+	require.ErrorIs(t, err, model.ErrRollback)
 	require.True(t, db.snapshot(t, poor).Balance.Equal(decimal.RequireFromString("1")),
 		"the batch committed nothing, including the commands that were valid")
 
@@ -596,7 +596,7 @@ func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 	assertQuotaInvariant(t, db, poor)
 }
 
-func statuses(outcomes []exec.Outcome) []model.Status {
+func statuses(outcomes []model.Outcome) []model.Status {
 	out := make([]model.Status, 0, len(outcomes))
 	for _, o := range outcomes {
 		out = append(out, o.Status)
@@ -604,7 +604,7 @@ func statuses(outcomes []exec.Outcome) []model.Status {
 	return out
 }
 
-func codes(outcomes []exec.Outcome) []model.Code {
+func codes(outcomes []model.Outcome) []model.Code {
 	out := make([]model.Code, 0, len(outcomes))
 	for _, o := range outcomes {
 		out = append(out, o.Code)
@@ -615,7 +615,7 @@ func codes(outcomes []exec.Outcome) []model.Code {
 // quotesExcept prices every symbol but the named one, which is how a batch with one
 // unpriced position is built: a symbol nobody quotes is that order's answer, not the
 // batch's.
-func quotesExcept(unpriced string) exec.QuoteAt {
+func quotesExcept(unpriced string) model.QuoteAt {
 	fixed := fixedQuote("1.10000", "1.09990")
 	return func(symbol string, now time.Time) (model.Quote, error) {
 		if symbol == unpriced {
@@ -631,7 +631,7 @@ func quotesExcept(unpriced string) exec.QuoteAt {
 func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 	db := testDB(t)
 	account, user := uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, "10000")})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "10000")})
 	require.NoError(t, err)
 
 	const workers = 8
@@ -651,7 +651,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 				// Half the workers use the batch path and half the drain path, so the
 				// two lock orders meet each other on the same rows.
 				if w%2 == 0 {
-					outcomes, err := db.ApplyPlace(ctx, []exec.Item{item})
+					outcomes, err := db.ApplyPlace(ctx, []model.Item{item})
 					if err != nil {
 						errs <- err
 						continue
@@ -688,7 +688,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 	for err := range errs {
 		require.False(t, exec.IsInfra(err),
 			"a serialization or deadlock failure should have been retried by the engine, not left here: %v", err)
-		require.NotErrorIs(t, err, exec.ErrRollback,
+		require.NotErrorIs(t, err, model.ErrRollback,
 			"every worker was opening orders this account could fund, so nothing should have been refused: %v", err)
 		require.NoError(t, err)
 	}
@@ -709,7 +709,7 @@ func TestDeadlockBetweenTwoAccountsIsPossibleAndRetryable(t *testing.T) {
 	db := testDB(t)
 	user := uuid.NewV7()
 	a, b := uuid.NewV7(), uuid.NewV7()
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{
+	_, err := db.ApplyAccount(context.Background(), []model.Item{
 		createItem(a, user, "1000"),
 		createItem(b, user, "1000"),
 	})
@@ -724,7 +724,7 @@ func TestDeadlockBetweenTwoAccountsIsPossibleAndRetryable(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := db.ApplyPlace(context.Background(), []exec.Item{
+			_, err := db.ApplyPlace(context.Background(), []model.Item{
 				placeItem(a, uuid.NewV7(), "EURUSD", "BUY", 10, "1.08512"),
 				placeItem(b, uuid.NewV7(), "EURUSD", "BUY", 10, "1.08512"),
 			})
@@ -758,13 +758,13 @@ func TestNumericKeepsEveryDecimalItCanStore(t *testing.T) {
 	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	// The widest value the column shape accepts, at full precision.
 	wide := decimal.RequireFromString("9999999999999999999999999999.9999999999")
-	_, err := db.ApplyAccount(context.Background(), []exec.Item{createItem(account, user, wide.String())})
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, wide.String())})
 	require.NoError(t, err)
 
 	// The smallest thing the wire can express: one unit of a five-decimal quote.
 	// The margin it locks is a hundredth of that, and the column still holds it —
 	// rounding it to zero would turn a real order into a free one.
-	_, err = db.ApplyPlace(context.Background(), []exec.Item{
+	_, err = db.ApplyPlace(context.Background(), []model.Item{
 		placeItem(account, order, "EURUSD", "BUY", 1, "0.00001"),
 	})
 	require.NoError(t, err)

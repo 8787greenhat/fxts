@@ -25,7 +25,7 @@ replay every item individually, in arrival order.
 - A flush runs in three transactions, in this order: places, then closes, then
   account commands. Places first so a close whose order was created in the same
   flush can see it — `TestEnginePlacesBeforeItCloses` pins that.
-- Guard failure and `pgx.ErrNoRows` are `exec.ErrRollback`: no retry, straight to the
+- Guard failure and `pgx.ErrNoRows` are `model.ErrRollback`: no retry, straight to the
   drain, which names each item's own reason. *(This is the bullet ADR-0010 amended: a
   guard now refuses the item it read, inside the batch, and only what the batch cannot
   diagnose reaches the drain.)*
@@ -69,7 +69,7 @@ take them under, can answer per item and still commit what it can. So:
 - Place and close batches now validate first, commit the accepted subset, and answer the
   refused items themselves. A refusal is a `REJECTED` event inside a transaction that
   committed; it is no longer a rolled-back batch.
-- `exec.ErrRollback` means what the drain cannot diagnose: the guarded write disagreeing
+- `model.ErrRollback` means what the drain cannot diagnose: the guarded write disagreeing
   with the locked read in the same transaction, a unique index the read did not see, a
   transaction timeout, or an account command — whose guard cannot say *why* it refused.
 - The drain is unchanged in shape and in purpose, and narrower in reach. It is still the

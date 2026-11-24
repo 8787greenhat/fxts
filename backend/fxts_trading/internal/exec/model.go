@@ -1,9 +1,12 @@
 package exec
 
-import "fxts_trading/internal/broker"
+import (
+	"fxts_trading/internal/broker"
+	"fxts_trading/internal/model"
+)
 
 type unit struct {
-	item Item
+	item model.Item
 	job  *job
 }
 

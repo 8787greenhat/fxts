@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
+
+	"fxts_trading/internal/model"
 )
 
 // netError is a stand-in for the connection errors a driver surfaces: it is a
@@ -62,7 +64,7 @@ func TestIsInfraSeparatesOurFaultFromTheirs(t *testing.T) {
 		// answers it instead of us answering it with a bogus INTERNAL.
 		{"we are shutting down", context.Canceled, true},
 
-		{"a batch a guard refused", fmt.Errorf("%w: quota", ErrRollback), false},
+		{"a batch a guard refused", fmt.Errorf("%w: quota", model.ErrRollback), false},
 	} {
 		got := IsInfra(tc.err)
 		require.Equal(t, tc.want, got, tc.name)
@@ -72,7 +74,7 @@ func TestIsInfraSeparatesOurFaultFromTheirs(t *testing.T) {
 func TestErrRollbackIsNotAnErrorToRetry(t *testing.T) {
 	// A guard refuses the same way every time, so replaying the batch would only
 	// repeat the refusal. The drain is what turns it into a per-item reason.
-	err := fmt.Errorf("%w: account 7 has quota 1, margin 2", ErrRollback)
+	err := fmt.Errorf("%w: account 7 has quota 1, margin 2", model.ErrRollback)
 	require.False(t, IsInfra(err))
-	require.ErrorIs(t, err, ErrRollback)
+	require.ErrorIs(t, err, model.ErrRollback)
 }

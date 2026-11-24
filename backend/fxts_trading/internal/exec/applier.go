@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -13,37 +12,22 @@ import (
 	"fxts_trading/internal/model"
 )
 
-// ErrRollback says a batch transaction was rolled back because a guard refused
-// something in it. It is not an infrastructure error: the batch is replayed one
-// item at a time so each command gets its own precise reason, and no retry is
-// attempted.
-var ErrRollback = errors.New("exec: batch rolled back")
-
-// QuoteAt looks up a price at a given instant. It returns a model.Reject when
-// there is no quote (NO_QUOTE) or the newest one is too old (QUOTE_STALE), so the
-// caller can answer with the right error code rather than a generic failure.
-//
-// The instant is passed in because a close must be priced at the moment its
-// transaction runs, not at the moment the message arrived: pricing from a
-// snapshot held across a queue would credit a price that had already moved.
-type QuoteAt func(symbol string, now time.Time) (model.Quote, error)
-
 // Applier is the database side of the engine. internal/repo implements it; tests
 // implement it with fakes.
 //
-// Batch methods are all-or-nothing. They return ErrRollback when any item's guard
-// fails (account missing or deleted, quota insufficient, order not open), because
-// a rolled-back batch has told us nothing about which item was at fault.
+// Batch methods are all-or-nothing. They return model.ErrRollback when any item's
+// guard fails (account missing or deleted, quota insufficient, order not open),
+// because a rolled-back batch has told us nothing about which item was at fault.
 type Applier interface {
-	ApplyPlace(ctx context.Context, items []Item) ([]Outcome, error)
-	ApplyClose(ctx context.Context, items []Item, at QuoteAt) ([]Outcome, error)
-	ApplyAccount(ctx context.Context, items []Item) ([]Outcome, error)
+	ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcome, error)
+	ApplyClose(ctx context.Context, items []model.Item, at model.QuoteAt) ([]model.Outcome, error)
+	ApplyAccount(ctx context.Context, items []model.Item) ([]model.Outcome, error)
 
 	// ApplyOne runs a single command in its own transaction and diagnoses the
 	// exact reason it failed, including the idempotent-replay cases: a duplicate
 	// order_id or close_id that matches the stored row is reported as OK, because
 	// the original command already succeeded.
-	ApplyOne(ctx context.Context, item Item, at QuoteAt) (Outcome, error)
+	ApplyOne(ctx context.Context, item model.Item, at model.QuoteAt) (model.Outcome, error)
 }
 
 // InfraCodes are PostgreSQL SQLSTATEs that mean our infrastructure rather than

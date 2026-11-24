@@ -1,5 +1,7 @@
-// Package repo is the only place that talks to Postgres, and it implements
-// exec.Applier: batch applies plus a one-at-a-time apply with precise diagnosis.
+// Package repo is the only place that talks to Postgres, and it satisfies the
+// Applier interface internal/exec declares: batch applies plus a one-at-a-time
+// apply with precise diagnosis. It takes and returns model's Item and Outcome, so
+// it never has to import exec.
 //
 // Every write path is a conditional statement whose guard is re-checked by
 // PostgreSQL after the row lock is acquired. That is what makes the close-once
@@ -21,7 +23,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"fxts_trading/internal/exec"
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
@@ -119,13 +120,13 @@ func (d *DB) withTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx)
 // oneTx is the single-command form: the outcome is the answer whether or not the
 // transaction commits, and only a durable OK is worth committing. A refusal or a
 // failure rolls back, which releases the row locks the diagnosis needed.
-func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) (exec.Outcome, error)) (exec.Outcome, error) {
+func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) (model.Outcome, error)) (model.Outcome, error) {
 	tctx, cancel := context.WithTimeout(ctx, ApplyTimeout)
 	defer cancel()
 
 	tx, err := d.pool.BeginTx(tctx, pgx.TxOptions{})
 	if err != nil {
-		return exec.Outcome{}, err
+		return model.Outcome{}, err
 	}
 	outcome, err := fn(tctx, tx)
 	if err != nil || outcome.Status != model.StatusOK {
@@ -139,16 +140,16 @@ func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) 
 // the deadlock rule: every transaction locks the rows it needs in the same order, so
 // a batch and a one-at-a-time drain cannot take the same rows in opposite orders.
 // See docs/adr/0002.
-func accountIDs(items []exec.Item) []uuid.UUID {
-	return distinctIDs(items, func(it exec.Item) uuid.UUID { return it.Account })
+func accountIDs(items []model.Item) []uuid.UUID {
+	return distinctIDs(items, func(it model.Item) uuid.UUID { return it.Account })
 }
 
 // orderIDs returns the distinct orders a batch touches, sorted, for the same reason.
-func orderIDs(items []exec.Item) []uuid.UUID {
-	return distinctIDs(items, func(it exec.Item) uuid.UUID { return it.OrderID })
+func orderIDs(items []model.Item) []uuid.UUID {
+	return distinctIDs(items, func(it model.Item) uuid.UUID { return it.OrderID })
 }
 
-func distinctIDs(items []exec.Item, id func(exec.Item) uuid.UUID) []uuid.UUID {
+func distinctIDs(items []model.Item, id func(model.Item) uuid.UUID) []uuid.UUID {
 	seen := make(map[uuid.UUID]bool, len(items))
 	out := make([]uuid.UUID, 0, len(items))
 	for _, it := range items {

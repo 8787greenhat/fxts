@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 	"fxts_trading/internal/money"
 )
@@ -23,8 +22,8 @@ import (
 // the order rows are locked in sorted order after them — the same order the
 // one-at-a-time path takes them in, which is what keeps two concurrent transactions
 // from deadlocking on the same rows (docs/adr/0002).
-func (d *DB) ApplyPlace(ctx context.Context, items []exec.Item) ([]exec.Outcome, error) {
-	var outcomes []exec.Outcome
+func (d *DB) ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
+	var outcomes []model.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
 		var err error
 		outcomes, err = d.placeTx(tctx, tx, items)
@@ -41,7 +40,7 @@ func (d *DB) ApplyPlace(ctx context.Context, items []exec.Item) ([]exec.Outcome,
 // batch is a transport artifact, so what else happened to be loaded into the same
 // flush must not change an answer beyond the one rule below — one account is judged
 // against the whole demand this flush makes of it.
-func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.Outcome, error) {
+func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]model.Outcome, error) {
 	now := time.Now().UnixNano()
 
 	accIDs := accountIDs(items)
@@ -209,7 +208,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.
 		}
 	}
 
-	writes := make([]exec.Item, 0, len(winner))
+	writes := make([]model.Item, 0, len(winner))
 	for _, id := range ordIDs {
 		i, ok := winner[id]
 		if ok && verdicts[i].state == vWrite {
@@ -237,21 +236,21 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.
 			return nil, err
 		}
 		if n != int64(len(writes)) {
-			return nil, fmt.Errorf("%w: copied %d of %d orders", exec.ErrRollback, n, len(writes))
+			return nil, fmt.Errorf("%w: copied %d of %d orders", model.ErrRollback, n, len(writes))
 		}
 	}
 
-	outcomes := make([]exec.Outcome, 0, len(items))
+	outcomes := make([]model.Outcome, 0, len(items))
 	for i, it := range items {
 		v := verdicts[i]
 		switch v.state {
 		case vWrite:
-			outcomes = append(outcomes, exec.OK(v.item, model.NewPlaceOrderData(
+			outcomes = append(outcomes, model.OK(v.item, model.NewPlaceOrderData(
 				it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
 		case vEcho:
-			outcomes = append(outcomes, exec.OK(v.item, v.data))
+			outcomes = append(outcomes, model.OK(v.item, v.data))
 		default:
-			outcomes = append(outcomes, exec.Rejected(v.item, v.reject))
+			outcomes = append(outcomes, model.Rejected(v.item, v.reject))
 		}
 	}
 	return outcomes, nil
@@ -269,7 +268,7 @@ func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]
 		}
 		if tag.RowsAffected() == 0 {
 			return fmt.Errorf("%w: quota guard refused %s on account %s after the lock",
-				exec.ErrRollback, need[id], id)
+				model.ErrRollback, need[id], id)
 		}
 	}
 	return nil
@@ -282,8 +281,8 @@ func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]
 // side, amount and the price the order opened at. Quotes are fetched after that
 // read so a close cannot be priced from a snapshot the engine held when the
 // message arrived.
-func (d *DB) ApplyClose(ctx context.Context, items []exec.Item, at exec.QuoteAt) ([]exec.Outcome, error) {
-	var outcomes []exec.Outcome
+func (d *DB) ApplyClose(ctx context.Context, items []model.Item, at model.QuoteAt) ([]model.Outcome, error) {
+	var outcomes []model.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
 		var err error
 		outcomes, err = d.closeTx(tctx, tx, items, at)
@@ -295,7 +294,7 @@ func (d *DB) ApplyClose(ctx context.Context, items []exec.Item, at exec.QuoteAt)
 	return outcomes, nil
 }
 
-func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.QuoteAt) ([]exec.Outcome, error) {
+func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at model.QuoteAt) ([]model.Outcome, error) {
 	now := time.Now()
 
 	// Account locks first, in sorted order, then order rows in sorted order, then
@@ -446,7 +445,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 			return nil, err
 		}
 		if count != len(flipped) {
-			return nil, fmt.Errorf("%w: flipped %d of %d orders", exec.ErrRollback, count, len(flipped))
+			return nil, fmt.Errorf("%w: flipped %d of %d orders", model.ErrRollback, count, len(flipped))
 		}
 	}
 
@@ -473,7 +472,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 			return nil, err
 		}
 		if n != int64(len(flipped)) {
-			return nil, fmt.Errorf("%w: copied %d of %d closes", exec.ErrRollback, n, len(flipped))
+			return nil, fmt.Errorf("%w: copied %d of %d closes", model.ErrRollback, n, len(flipped))
 		}
 	}
 
@@ -515,7 +514,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 			var balance, quota pgtype.Numeric
 			if err := br.QueryRow().Scan(&balance, &quota); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("%w: account %s vanished mid-close", exec.ErrRollback, id)
+					return nil, fmt.Errorf("%w: account %s vanished mid-close", model.ErrRollback, id)
 				}
 				return nil, err
 			}
@@ -527,13 +526,13 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 		}
 	}
 
-	outcomes := make([]exec.Outcome, 0, len(items))
+	outcomes := make([]model.Outcome, 0, len(items))
 	for i := range items {
 		v := verdicts[i]
 		switch v.state {
 		case vWrite:
 			post := after[v.item.Account]
-			outcomes = append(outcomes, exec.OK(v.item, model.CloseData{
+			outcomes = append(outcomes, model.OK(v.item, model.CloseData{
 				CloseID:        v.item.CloseID.String(),
 				OrderID:        v.item.OrderID.String(),
 				Symbol:         v.item.Symbol,
@@ -544,9 +543,9 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []exec.Item, at exec.
 				QuotaAfter:     money.Text(post.Quota),
 			}))
 		case vEcho:
-			outcomes = append(outcomes, exec.OK(v.item, v.data))
+			outcomes = append(outcomes, model.OK(v.item, v.data))
 		default:
-			outcomes = append(outcomes, exec.Rejected(v.item, v.reject))
+			outcomes = append(outcomes, model.Rejected(v.item, v.reject))
 		}
 	}
 	return outcomes, nil
@@ -582,8 +581,8 @@ func realizedPnl(r orderRow, closeQuote money.Money) money.Money {
 // ACTIVE says nothing about whether the account is missing or deleted — so a
 // refused statement rolls the transaction back and the drain diagnoses each item
 // exactly. Account commands are provisioning, not the hot path.
-func (d *DB) ApplyAccount(ctx context.Context, items []exec.Item) ([]exec.Outcome, error) {
-	var outcomes []exec.Outcome
+func (d *DB) ApplyAccount(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
+	var outcomes []model.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
 		var err error
 		outcomes, err = d.accountTx(tctx, tx, items)
@@ -595,12 +594,12 @@ func (d *DB) ApplyAccount(ctx context.Context, items []exec.Item) ([]exec.Outcom
 	return outcomes, nil
 }
 
-func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exec.Outcome, error) {
+func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]model.Outcome, error) {
 	now := time.Now().UnixNano()
 	var batch pgx.Batch
 	for _, it := range items {
 		switch it.Kind {
-		case exec.KindCreate:
+		case model.KindCreate:
 			// ON CONFLICT DO UPDATE with a no-op assignment still returns the
 			// existing row, which is how a replay is recognized without a second
 			// round trip: the created_at we get back tells us whether we wrote it.
@@ -611,14 +610,14 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 				RETURNING user_id, balance, quota, created_at`,
 				uuidArg(it.Account), uuidArg(it.UserID),
 				money.ToNumeric(it.Balance), int64(it.Command.Timestamp))
-		case exec.KindUpdate:
+		case model.KindUpdate:
 			batch.Queue(`
 				UPDATE accounts
 				   SET balance = balance + $1, quota = quota + $1, updated_at = $2
 				 WHERE account_id = $3 AND status = 'ACTIVE'
 				 RETURNING balance, quota`,
 				money.ToNumeric(it.Delta), now, uuidArg(it.Account))
-		case exec.KindDelete:
+		case model.KindDelete:
 			// Only open orders block a deletion. Closes are history, and refusing
 			// them would mean an account that ever traded could never be removed.
 			batch.Queue(`
@@ -637,23 +636,23 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 	br := tx.SendBatch(ctx, &batch)
 	defer br.Close()
 
-	outcomes := make([]exec.Outcome, 0, len(items))
+	outcomes := make([]model.Outcome, 0, len(items))
 	for _, it := range items {
 		var balance, quota pgtype.Numeric
 		var duplicate bool
 
-		if it.Kind == exec.KindCreate {
+		if it.Kind == model.KindCreate {
 			var rawUser pgtype.UUID
 			var createdAt int64
 			if err := br.QueryRow().Scan(&rawUser, &balance, &quota, &createdAt); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("%w: create %s returned nothing", exec.ErrRollback, it.Account)
+					return nil, fmt.Errorf("%w: create %s returned nothing", model.ErrRollback, it.Account)
 				}
 				return nil, err
 			}
 			if uuidOf(rawUser) != it.UserID {
 				return nil, fmt.Errorf("%w: account %s already belongs to another user",
-					exec.ErrRollback, it.Account)
+					model.ErrRollback, it.Account)
 			}
 			duplicate = createdAt != int64(it.Command.Timestamp)
 		} else {
@@ -662,7 +661,7 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 					// Which guard failed is invisible from here, so the batch rolls
 					// back and the drain diagnoses it exactly.
 					return nil, fmt.Errorf("%w: guard refused %s on account %s",
-						exec.ErrRollback, it.Command.CommandType, it.Account)
+						model.ErrRollback, it.Command.CommandType, it.Account)
 				}
 				return nil, err
 			}
@@ -672,7 +671,7 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 		if err != nil {
 			return nil, err
 		}
-		outcomes = append(outcomes, exec.OK(it, model.AccountData{
+		outcomes = append(outcomes, model.OK(it, model.AccountData{
 			AccountID:    it.Account.String(),
 			BalanceAfter: money.Text(m.Balance),
 			QuotaAfter:   money.Text(m.Quota),
@@ -683,36 +682,18 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []exec.Item) ([]exe
 	return outcomes, nil
 }
 
-func deltaText(it exec.Item) string {
-	if it.Kind != exec.KindUpdate {
+func deltaText(it model.Item) string {
+	if it.Kind != model.KindUpdate {
 		return ""
 	}
 	return money.Text(it.Delta)
 }
 
-// verdict is one item's answer inside a batch, decided before the batch writes.
-type verdict int
-
-const (
-	// vWrite is accepted: the item is written and its account is touched.
-	vWrite verdict = iota
-	// vEcho answers OK from a row that already exists, or from the first copy of the
-	// same command in this flush. It writes nothing and moves no money.
-	vEcho
-	// vRefuse answers REJECTED with the guard that refused it.
-	vRefuse
-	// vWaiting is a place whose account's total demand is not yet known.
-	vWaiting
-	// vFollow is a second copy of one command inside this flush. It reports whatever
-	// the copy that writes the row reported, which is settled by the time it is read.
-	vFollow
-)
-
-func refusePlace(it exec.Item, r model.Reject) placeVerdict {
+func refusePlace(it model.Item, r model.Reject) placeVerdict {
 	return placeVerdict{state: vRefuse, item: it, reject: r}
 }
 
-func refuseClose(it exec.Item, r model.Reject) closeVerdict {
+func refuseClose(it model.Item, r model.Reject) closeVerdict {
 	return closeVerdict{state: vRefuse, item: it, reject: r}
 }
 
