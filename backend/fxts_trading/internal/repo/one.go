@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/money"
 )
 
 // ApplyOne runs a single command in its own transaction and names the exact reason
@@ -58,7 +57,7 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 		return rejected(it, model.Rejectf(model.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
 	}
 
-	q, err := money.FromNumeric(quota)
+	q, err := model.FromNumeric(quota)
 	if err != nil {
 		return model.Outcome{}, err
 	}
@@ -74,7 +73,7 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 		VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, $8)
 		ON CONFLICT (order_id) DO NOTHING`,
 		uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
-		money.ToNumeric(it.Price), money.ToNumeric(it.Margin), at)
+		model.ToNumeric(it.Price), model.ToNumeric(it.Margin), at)
 	if err != nil {
 		return model.Outcome{}, err
 	}
@@ -86,7 +85,7 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET quota = quota - $1, updated_at = $2
 		 WHERE account_id = $3 RETURNING balance, quota`,
-		money.ToNumeric(it.Margin), time.Now().UnixNano(), uuidArg(it.Account)).
+		model.ToNumeric(it.Margin), time.Now().UnixNano(), uuidArg(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return model.Outcome{}, err
 	}
@@ -121,11 +120,11 @@ func echoOrder(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 		return rejected(it, model.Rejectf(model.CodeOrderConflict,
 			"order %s already exists with different fields", it.OrderID)), nil
 	}
-	price, err := money.FromNumeric(quote)
+	price, err := model.FromNumeric(quote)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	m, err := money.FromNumeric(margin)
+	m, err := model.FromNumeric(margin)
 	if err != nil {
 		return model.Outcome{}, err
 	}
@@ -175,10 +174,10 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	}
 
 	r := orderRow{AccountID: accountID, Symbol: symbol, Side: side, Amount: amount}
-	if r.Margin, err = money.FromNumeric(margin); err != nil {
+	if r.Margin, err = model.FromNumeric(margin); err != nil {
 		return model.Outcome{}, err
 	}
-	if r.Quote, err = money.FromNumeric(openQuote); err != nil {
+	if r.Quote, err = model.FromNumeric(openQuote); err != nil {
 		return model.Outcome{}, err
 	}
 	// The row, not the payload, decides the arithmetic from here on.
@@ -202,7 +201,7 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (close_id) DO NOTHING`,
 		uuidArg(it.CloseID), uuidArg(it.OrderID), uuidArg(it.Account), symbol, amount,
-		money.ToNumeric(it.CloseQuote), money.ToNumeric(it.BalanceChange),
+		model.ToNumeric(it.CloseQuote), model.ToNumeric(it.BalanceChange),
 		it.Command.Source, int64(it.Command.Timestamp))
 	if err != nil {
 		// The other unique index, on order_id, can fire here: a different close_id
@@ -232,8 +231,8 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET balance = balance + $1, quota = quota + $2, updated_at = $3
 		 WHERE account_id = $4 RETURNING balance, quota`,
-		money.ToNumeric(it.BalanceChange),
-		money.ToNumeric(it.BalanceChange.Add(it.Margin)),
+		model.ToNumeric(it.BalanceChange),
+		model.ToNumeric(it.BalanceChange.Add(it.Margin)),
 		now.UnixNano(), uuidArg(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return model.Outcome{}, err
@@ -246,11 +245,11 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		CloseID:        it.CloseID.String(),
 		OrderID:        it.OrderID.String(),
 		Symbol:         it.Symbol,
-		CloseQuote:     money.Text(it.CloseQuote),
-		BalanceChange:  money.Text(it.BalanceChange),
-		MarginReturned: money.Text(it.Margin),
-		BalanceAfter:   money.Text(post.Balance),
-		QuotaAfter:     money.Text(post.Quota),
+		CloseQuote:     model.Text(it.CloseQuote),
+		BalanceChange:  model.Text(it.BalanceChange),
+		MarginReturned: model.Text(it.Margin),
+		BalanceAfter:   model.Text(post.Balance),
+		QuotaAfter:     model.Text(post.Quota),
 	}), nil
 }
 
@@ -277,11 +276,11 @@ func echoClose(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 		return rejected(it, model.Rejectf(model.CodeOrderNotOpen,
 			"order %s was closed by %s, not %s", it.OrderID, closeID, it.CloseID)), nil
 	}
-	q, err := money.FromNumeric(quote)
+	q, err := model.FromNumeric(quote)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	c, err := money.FromNumeric(change)
+	c, err := model.FromNumeric(change)
 	if err != nil {
 		return model.Outcome{}, err
 	}
@@ -291,9 +290,9 @@ func echoClose(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 		CloseID:        closeID.String(),
 		OrderID:        it.OrderID.String(),
 		Symbol:         symbol,
-		CloseQuote:     money.Text(q),
-		BalanceChange:  money.Text(c),
-		MarginReturned: money.Text(it.Margin),
+		CloseQuote:     model.Text(q),
+		BalanceChange:  model.Text(c),
+		MarginReturned: model.Text(it.Margin),
 	}), nil
 }
 
@@ -318,7 +317,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
 			RETURNING user_id, balance, quota, created_at`,
 			uuidArg(it.Account), uuidArg(it.UserID),
-			money.ToNumeric(it.Balance), int64(it.Command.Timestamp)).
+			model.ToNumeric(it.Balance), int64(it.Command.Timestamp)).
 			Scan(&rawUser, &balance, &quota, &createdAt)
 		if err != nil {
 			return model.Outcome{}, err
@@ -334,7 +333,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 		err := tx.QueryRow(ctx, `
 			UPDATE accounts SET balance = balance + $1, quota = quota + $1, updated_at = $2
 			 WHERE account_id = $3 AND status = 'ACTIVE' RETURNING balance, quota`,
-			money.ToNumeric(it.Delta), now, uuidArg(it.Account)).Scan(&balance, &quota)
+			model.ToNumeric(it.Delta), now, uuidArg(it.Account)).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return d.diagnoseMissing(ctx, tx, it)
 		}
@@ -368,8 +367,8 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 	}
 	return model.OK(it, model.AccountData{
 		AccountID:    it.Account.String(),
-		BalanceAfter: money.Text(post.Balance),
-		QuotaAfter:   money.Text(post.Quota),
+		BalanceAfter: model.Text(post.Balance),
+		QuotaAfter:   model.Text(post.Quota),
 		Delta:        deltaText(it),
 		Duplicate:    duplicate,
 	}), nil

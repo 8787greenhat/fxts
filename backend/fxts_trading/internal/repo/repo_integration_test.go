@@ -17,7 +17,6 @@ import (
 
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/money"
 )
 
 // These tests need a real PostgreSQL, because everything they assert is decided
@@ -151,9 +150,9 @@ func (d *DB) snapshot(t *testing.T, account uuid.UUID) snapshot {
 
 // marginHeld is the margin still locked by open orders, which is the only thing
 // quota is supposed to mean.
-func (d *DB) marginHeld(t *testing.T, account uuid.UUID) money.Money {
+func (d *DB) marginHeld(t *testing.T, account uuid.UUID) model.Money {
 	t.Helper()
-	var total money.Money
+	var total model.Money
 	require.NoError(t, d.pool.QueryRow(context.Background(), `
 		SELECT COALESCE(sum(margin), 0) FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
 		uuidArg(account)).Scan(&total))
@@ -775,7 +774,7 @@ func TestNumericKeepsEveryDecimalItCanStore(t *testing.T) {
 	require.True(t, s.Quota.Equal(decimal.RequireFromString("9999999999999999999999999999.9999989999")),
 		"the smallest margin the wire can express must not round to zero")
 
-	var stored money.Money
+	var stored model.Money
 	require.NoError(t, db.pool.QueryRow(context.Background(),
 		`SELECT order_quote FROM orders WHERE order_id = $1`, uuidArg(order)).Scan(&stored))
 	require.True(t, stored.Equal(decimal.RequireFromString("0.00001")),

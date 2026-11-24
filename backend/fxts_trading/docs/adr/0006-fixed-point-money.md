@@ -19,17 +19,17 @@ Only `numeric` matches a decimal in Go exactly.
 Exact decimal arithmetic everywhere, with a fixed scale of 10 decimal places at every
 boundary.
 
-- Go: `shopspring/decimal`, wrapped as `money.Money`, an alias of `decimal.Decimal`.
+- Go: `shopspring/decimal`, wrapped as `model.Money`, an alias of `decimal.Decimal`.
   There is no float64 anywhere in the money path, and none in the parse path either:
   money is read from `json.RawMessage` as text, never through a float.
 - Postgres: `numeric(38, 10)` for every money column. 10 fixed decimals, exact
   decimal storage.
-- `internal/money` owns the conversion: `FromInt`, `FromNumeric`, `ToNumeric`,
-  `Text`. `Text` renders exactly 10 decimals, which is what the wire carries.
-  Deliberately absent: `FromText`. Parsing money is the package's job, and a test
-  helper that parses a decimal string is not the same thing — tests use
+- `internal/model` owns the conversion, in `money.go`: `FromInt`, `FromNumeric`,
+  `ToNumeric`, `Text`. `Text` renders exactly 10 decimals, which is what the wire
+  carries. Deliberately absent: `FromText`. Parsing money is the package's job, and
+  a test helper that parses a decimal string is not the same thing — tests use
   `decimal.RequireFromString`.
-- `amount` is integer units, not money: greater than zero and at most `money.MaxAmount`
+- `amount` is integer units, not money: greater than zero and at most `model.MaxAmount`
   (1e9). Leverage is fixed at 10, so `margin = price × amount / 10`, exactly.
 - All money is USD. Prices are quoted at up to 5 decimal places on the wire; the
   parser accepts any positive decimal and does not enforce that, because a producer

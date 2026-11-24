@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/money"
 )
 
 // ApplyPlace resolves a batch of PLACE_ORDER in one transaction: it reads the rows
@@ -123,7 +122,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 
 	// What each account is asked for, counted over the orders this batch will
 	// actually write for it.
-	need := make(map[uuid.UUID]money.Money, len(accIDs))
+	need := make(map[uuid.UUID]model.Money, len(accIDs))
 	for _, id := range ordIDs {
 		i, ok := winner[id]
 		if !ok {
@@ -191,7 +190,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		batch.Queue(`
 			UPDATE accounts SET quota = quota - $1, updated_at = $2
 			 WHERE account_id = $3 AND quota >= $1`,
-			money.ToNumeric(need[id]), now, uuidArg(id))
+			model.ToNumeric(need[id]), now, uuidArg(id))
 		deduct = append(deduct, id)
 	}
 	if len(deduct) > 0 {
@@ -220,7 +219,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		for _, it := range writes {
 			values = append(values, []any{
 				uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
-				money.ToNumeric(it.Price), money.ToNumeric(it.Margin),
+				model.ToNumeric(it.Price), model.ToNumeric(it.Margin),
 				"OPEN", int64(it.Command.Timestamp), now,
 			})
 		}
@@ -260,7 +259,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 // row is the guard refusing what the locked read had already promised: that
 // disagreement is an assertion about this transaction, not a business answer, so it
 // rolls the batch back and the drain names each item on its own.
-func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]money.Money) error {
+func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]model.Money) error {
 	for _, id := range deduct {
 		tag, err := br.Exec()
 		if err != nil {
@@ -347,9 +346,9 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 					CloseID:        c.CloseID.String(),
 					OrderID:        it.OrderID.String(),
 					Symbol:         c.Symbol,
-					CloseQuote:     money.Text(c.Quote),
-					BalanceChange:  money.Text(c.Change),
-					MarginReturned: money.Text(it.Margin),
+					CloseQuote:     model.Text(c.Quote),
+					BalanceChange:  model.Text(c.Change),
+					MarginReturned: model.Text(it.Margin),
 				}}
 				continue
 			}
@@ -413,9 +412,9 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			CloseID:        it.CloseID.String(),
 			OrderID:        it.OrderID.String(),
 			Symbol:         it.Symbol,
-			CloseQuote:     money.Text(w.item.CloseQuote),
-			BalanceChange:  money.Text(w.item.BalanceChange),
-			MarginReturned: money.Text(it.Margin),
+			CloseQuote:     model.Text(w.item.CloseQuote),
+			BalanceChange:  model.Text(w.item.BalanceChange),
+			MarginReturned: model.Text(it.Margin),
 		}
 	}
 
@@ -460,7 +459,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			values = append(values, []any{
 				uuidArg(v.item.CloseID), uuidArg(v.item.OrderID), uuidArg(v.item.Account),
 				v.item.Symbol, v.item.Amount,
-				money.ToNumeric(v.item.CloseQuote), money.ToNumeric(v.item.BalanceChange),
+				model.ToNumeric(v.item.CloseQuote), model.ToNumeric(v.item.BalanceChange),
 				v.item.Command.Source, int64(v.item.Command.Timestamp),
 			})
 		}
@@ -482,8 +481,8 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 	// Balance moves by the PnL alone. Quota moves by the PnL plus the margin the
 	// order had locked: a place took that margin from quota and left balance
 	// untouched, so crediting it to balance too would pay the same money twice.
-	credited := make(map[uuid.UUID]money.Money, len(accIDs))
-	released := make(map[uuid.UUID]money.Money, len(accIDs))
+	credited := make(map[uuid.UUID]model.Money, len(accIDs))
+	released := make(map[uuid.UUID]model.Money, len(accIDs))
 	for _, id := range flipped {
 		it := verdicts[winner[id]].item
 		credited[it.Account] = credited[it.Account].Add(it.BalanceChange)
@@ -501,7 +500,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			   SET balance = balance + $1, quota = quota + $2, updated_at = $3
 			 WHERE account_id = $4
 			 RETURNING balance, quota`,
-			money.ToNumeric(credited[id]), money.ToNumeric(released[id]),
+			model.ToNumeric(credited[id]), model.ToNumeric(released[id]),
 			now.UnixNano(), uuidArg(id))
 		paid = append(paid, id)
 	}
@@ -536,11 +535,11 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 				CloseID:        v.item.CloseID.String(),
 				OrderID:        v.item.OrderID.String(),
 				Symbol:         v.item.Symbol,
-				CloseQuote:     money.Text(v.item.CloseQuote),
-				BalanceChange:  money.Text(v.item.BalanceChange),
-				MarginReturned: money.Text(v.item.Margin),
-				BalanceAfter:   money.Text(post.Balance),
-				QuotaAfter:     money.Text(post.Quota),
+				CloseQuote:     model.Text(v.item.CloseQuote),
+				BalanceChange:  model.Text(v.item.BalanceChange),
+				MarginReturned: model.Text(v.item.Margin),
+				BalanceAfter:   model.Text(post.Balance),
+				QuotaAfter:     model.Text(post.Quota),
 			}))
 		case vEcho:
 			outcomes = append(outcomes, model.OK(v.item, v.data))
@@ -554,7 +553,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 // closePrice is the price a position closes at: a long buys back at the ask, a
 // short sells into the bid. Using the wrong side of the book would credit a price
 // that never existed.
-func closePrice(side string, q model.Quote) money.Money {
+func closePrice(side string, q model.Quote) model.Money {
 	if side == "SELL" {
 		return q.Bid
 	}
@@ -565,12 +564,12 @@ func closePrice(side string, q model.Quote) money.Money {
 // between the price the order opened at and the price it closes at, times the
 // amount, inverted for a short. The margin is deliberately not in here — it left
 // quota, not balance, so it returns to quota.
-func realizedPnl(r orderRow, closeQuote money.Money) money.Money {
+func realizedPnl(r orderRow, closeQuote model.Money) model.Money {
 	move := closeQuote.Sub(r.Quote)
 	if r.Side == "SELL" {
 		move = move.Neg()
 	}
-	return move.Mul(money.FromInt(r.Amount))
+	return move.Mul(model.FromInt(r.Amount))
 }
 
 // ApplyAccount runs CREATE_ACCOUNT, UPDATE_BALANCE and DELETE_ACCOUNT as one
@@ -609,14 +608,14 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 				ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
 				RETURNING user_id, balance, quota, created_at`,
 				uuidArg(it.Account), uuidArg(it.UserID),
-				money.ToNumeric(it.Balance), int64(it.Command.Timestamp))
+				model.ToNumeric(it.Balance), int64(it.Command.Timestamp))
 		case model.KindUpdate:
 			batch.Queue(`
 				UPDATE accounts
 				   SET balance = balance + $1, quota = quota + $1, updated_at = $2
 				 WHERE account_id = $3 AND status = 'ACTIVE'
 				 RETURNING balance, quota`,
-				money.ToNumeric(it.Delta), now, uuidArg(it.Account))
+				model.ToNumeric(it.Delta), now, uuidArg(it.Account))
 		case model.KindDelete:
 			// Only open orders block a deletion. Closes are history, and refusing
 			// them would mean an account that ever traded could never be removed.
@@ -673,8 +672,8 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 		}
 		outcomes = append(outcomes, model.OK(it, model.AccountData{
 			AccountID:    it.Account.String(),
-			BalanceAfter: money.Text(m.Balance),
-			QuotaAfter:   money.Text(m.Quota),
+			BalanceAfter: model.Text(m.Balance),
+			QuotaAfter:   model.Text(m.Quota),
 			Delta:        deltaText(it),
 			Duplicate:    duplicate,
 		}))
@@ -686,7 +685,7 @@ func deltaText(it model.Item) string {
 	if it.Kind != model.KindUpdate {
 		return ""
 	}
-	return money.Text(it.Delta)
+	return model.Text(it.Delta)
 }
 
 func refusePlace(it model.Item, r model.Reject) placeVerdict {
@@ -720,7 +719,7 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUI
 		if err := rows.Scan(&raw, &status, &quota); err != nil {
 			return nil, err
 		}
-		q, err := money.FromNumeric(quota)
+		q, err := model.FromNumeric(quota)
 		if err != nil {
 			return nil, err
 		}
@@ -753,10 +752,10 @@ func lockOrders(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]
 			return nil, err
 		}
 		r.AccountID = uuidOf(rawAccount)
-		if r.Margin, err = money.FromNumeric(margin); err != nil {
+		if r.Margin, err = model.FromNumeric(margin); err != nil {
 			return nil, err
 		}
-		if r.Quote, err = money.FromNumeric(quote); err != nil {
+		if r.Quote, err = model.FromNumeric(quote); err != nil {
 			return nil, err
 		}
 		out[uuidOf(rawID)] = r
@@ -787,10 +786,10 @@ func closeHistories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.U
 			return nil, err
 		}
 		c.CloseID = uuidOf(rawClose)
-		if c.Quote, err = money.FromNumeric(quote); err != nil {
+		if c.Quote, err = model.FromNumeric(quote); err != nil {
 			return nil, err
 		}
-		if c.Change, err = money.FromNumeric(change); err != nil {
+		if c.Change, err = model.FromNumeric(change); err != nil {
 			return nil, err
 		}
 		out[uuidOf(rawOrder)] = c

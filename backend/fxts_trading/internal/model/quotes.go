@@ -1,17 +1,13 @@
 package model
 
-import (
-	"encoding/json"
-
-	"fxts_trading/internal/money"
-)
+import "encoding/json"
 
 // Quote is one symbol's price snapshot. It is the freshest pair the service has
 // seen for that symbol, and it is only ever replaced by a newer timestamp.
 type Quote struct {
 	Symbol    string
-	Ask       money.Money
-	Bid       money.Money
+	Ask       Money
+	Bid       Money
 	Timestamp int64 // Unix nanoseconds, from the message envelope
 }
 
@@ -59,11 +55,11 @@ func ParseQuoteBatch(data []byte) (QuoteBatch, error) {
 		if !symbolPattern.MatchString(q.Symbol) {
 			continue
 		}
-		ask, err := money.ParseJSON(q.Ask)
+		ask, err := ParseJSON(q.Ask)
 		if err != nil || !ask.IsPositive() {
 			continue
 		}
-		bid, err := money.ParseJSON(q.Bid)
+		bid, err := ParseJSON(q.Bid)
 		if err != nil || !bid.IsPositive() {
 			continue
 		}

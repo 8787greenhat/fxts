@@ -4,7 +4,6 @@ import (
 	"uuid"
 
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/money"
 )
 
 // orderRow is what a close needs from an order: the row is the only trustworthy
@@ -14,8 +13,8 @@ type orderRow struct {
 	Symbol    string
 	Side      string
 	Amount    int64
-	Margin    money.Money
-	Quote     money.Money
+	Margin    model.Money
+	Quote     model.Money
 	Status    string
 }
 
@@ -59,7 +58,7 @@ type closeVerdict struct {
 // accountState is the part of an account row a batch needs to decide an answer.
 type accountState struct {
 	status string
-	quota  money.Money
+	quota  model.Money
 }
 
 // closeRow is the history of a position that has already been closed. Its close_id
@@ -68,13 +67,13 @@ type closeRow struct {
 	CloseID uuid.UUID
 	Symbol  string
 	Amount  int64
-	Quote   money.Money
-	Change  money.Money
+	Quote   model.Money
+	Change  model.Money
 }
 
 // moneyPair is the post-state a guarded UPDATE returned: what a row holds after this
 // transaction wrote it, which is what an OK event reports.
 type moneyPair struct {
-	Balance money.Money
-	Quota   money.Money
+	Balance model.Money
+	Quota   model.Money
 }

@@ -33,7 +33,7 @@ releases exactly what was taken rather than recomputing it from a price that has
 moved.
 
 **Amount** — the size of an order in integer units, greater than zero and at most
-`money.MaxAmount` (1e9). Not money, so never a decimal.
+`model.MaxAmount` (1e9). Not money, so never a decimal.
 
 **Order** — an open position, created by `PLACE_ORDER`. `status` is `OPEN` or
 `CLOSED`, and that status is the close-once guard: a `CLOSED` order can never be

@@ -25,7 +25,6 @@ import (
 
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/money"
 )
 
 //go:embed schema.sql
@@ -169,11 +168,11 @@ func moneyPairFrom(balance, quota pgtype.Numeric) (moneyPair, error) {
 	if !balance.Valid || !quota.Valid {
 		return moneyPair{}, errors.New("repo: expected two numerics, got a NULL")
 	}
-	b, err := money.FromNumeric(balance)
+	b, err := model.FromNumeric(balance)
 	if err != nil {
 		return moneyPair{}, err
 	}
-	q, err := money.FromNumeric(quota)
+	q, err := model.FromNumeric(quota)
 	if err != nil {
 		return moneyPair{}, err
 	}

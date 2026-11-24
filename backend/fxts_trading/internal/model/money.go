@@ -1,10 +1,4 @@
-// Package money holds the fixed-point money type used everywhere in the
-// service, plus the conversions to and from Postgres `numeric`.
-//
-// float64 is deliberately absent: batched `quota -= margin` over thousands of
-// orders drifts on a binary float, and an exact value is what makes idempotent
-// replay checkable. See docs/adr/0006-fixed-point-money.md.
-package money
+package model
 
 import (
 	"encoding/json"
@@ -24,7 +18,7 @@ type Money = decimal.Decimal
 const MaxAmount = 1_000_000_000
 
 // ErrInvalid reports a value that is not a finite decimal.
-var ErrInvalid = errors.New("money: not a finite decimal")
+var ErrInvalid = errors.New("model: not a finite decimal")
 
 // Zero is the additive identity, used for totals that start empty.
 var Zero = decimal.Zero

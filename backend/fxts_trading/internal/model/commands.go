@@ -5,8 +5,6 @@ import (
 	"regexp"
 	"strconv"
 	"uuid"
-
-	"fxts_trading/internal/money"
 )
 
 // Sides are the two order sides. The database CHECK mirrors this list.
@@ -84,13 +82,13 @@ func ParsePlaceOrder(raw json.RawMessage) (PlaceOrderPayload, error) {
 
 // Margin returns the locked margin for an order, priced from the given quote:
 // BUY pays the ask, SELL pays the bid.
-func (p PlaceOrderPayload) Margin(price money.Money) money.Money {
-	return price.Mul(money.FromInt(p.Amount)).Div(money.FromInt(Leverage))
+func (p PlaceOrderPayload) Margin(price Money) Money {
+	return price.Mul(FromInt(p.Amount)).Div(FromInt(Leverage))
 }
 
 // OpenPrice is the price an order is recorded at: the ask for BUY, the bid for
 // SELL. That is the price the sender actually transacted against.
-func (p PlaceOrderPayload) OpenPrice(q Quote) money.Money {
+func (p PlaceOrderPayload) OpenPrice(q Quote) Money {
 	if p.Side == SideBuy {
 		return q.Ask
 	}
@@ -142,7 +140,7 @@ func ParseCloseOrder(raw json.RawMessage) (CloseOrderPayload, error) {
 type CreateAccountPayload struct {
 	UserID    uuid.UUID
 	AccountID uuid.UUID
-	Balance   money.Money
+	Balance   Money
 }
 
 type wireCreateAccount struct {
@@ -179,7 +177,7 @@ func ParseCreateAccount(raw json.RawMessage) (CreateAccountPayload, error) {
 type UpdateBalancePayload struct {
 	UserID    uuid.UUID
 	AccountID uuid.UUID
-	Delta     money.Money
+	Delta     Money
 }
 
 type wireUpdateBalance struct {
@@ -244,10 +242,10 @@ func parseUUID(s, field string) (uuid.UUID, error) {
 	return v, nil
 }
 
-func parseMoney(raw json.RawMessage, field string) (money.Money, error) {
-	v, err := money.ParseJSON(raw)
+func parseMoney(raw json.RawMessage, field string) (Money, error) {
+	v, err := ParseJSON(raw)
 	if err != nil {
-		return money.Zero, Rejectf(CodeValidation, "%s is not a decimal number", field)
+		return Zero, Rejectf(CodeValidation, "%s is not a decimal number", field)
 	}
 	return v, nil
 }
@@ -269,8 +267,8 @@ func parseInt(raw json.RawMessage, field string) (int64, error) {
 	if n <= 0 {
 		return 0, Rejectf(CodeValidation, "%s must be greater than zero", field)
 	}
-	if n > money.MaxAmount {
-		return 0, Rejectf(CodeValidation, "%s must be at most %d", field, money.MaxAmount)
+	if n > MaxAmount {
+		return 0, Rejectf(CodeValidation, "%s must be at most %d", field, MaxAmount)
 	}
 	return n, nil
 }

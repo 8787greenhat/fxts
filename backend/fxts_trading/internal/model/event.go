@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"time"
 	"uuid"
-
-	"fxts_trading/internal/money"
 )
 
 // Status is the outcome of a command, as published to fx.trades.
@@ -151,14 +149,14 @@ type PlaceOrderData struct {
 }
 
 // NewPlaceOrderData renders the event data for an accepted order.
-func NewPlaceOrderData(orderID uuid.UUID, symbol, side string, amount int64, price, margin money.Money) PlaceOrderData {
+func NewPlaceOrderData(orderID uuid.UUID, symbol, side string, amount int64, price, margin Money) PlaceOrderData {
 	return PlaceOrderData{
 		OrderID:    orderID.String(),
 		Symbol:     symbol,
 		Side:       side,
 		Amount:     amount,
-		OrderQuote: money.Text(price),
-		Margin:     money.Text(margin),
+		OrderQuote: Text(price),
+		Margin:     Text(margin),
 	}
 }
 

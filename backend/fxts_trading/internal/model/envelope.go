@@ -2,7 +2,8 @@
 // payloads, quote messages, and the status events published to fx.trades. It also
 // owns the Item a command becomes when it is handed to the database and the
 // Outcome that answers it, which the engine and the repository share so that
-// neither has to import the other.
+// neither has to import the other. It also holds the Money type every value is
+// measured in; see docs/adr/0006-fixed-point-money.md.
 //
 // docs/MESSAGES.md is the human-readable version of this file; keep the two in
 // step, because fxts_gateway codes against that document.

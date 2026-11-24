@@ -4,8 +4,6 @@ import (
 	"errors"
 	"time"
 	"uuid"
-
-	"fxts_trading/internal/money"
 )
 
 // What follows is the vocabulary a command becomes once it is ready for the
@@ -64,8 +62,8 @@ type Item struct {
 	Symbol  string
 	Side    string
 	Amount  int64
-	Price   money.Money // recorded order_quote
-	Margin  money.Money
+	Price   Money // recorded order_quote
+	Margin  Money
 
 	// CLOSE_ORDER / FORCE_CLOSE
 	CloseID uuid.UUID
@@ -76,15 +74,15 @@ type Item struct {
 	// BalanceChange is the realized PnL only. Opening a position locks margin out
 	// of quota and never touches balance, so closing must not credit the margin
 	// back to balance either: it releases quota. See docs/MESSAGES.md.
-	CloseQuote    money.Money
-	BalanceChange money.Money
+	CloseQuote    Money
+	BalanceChange Money
 
 	// CREATE_ACCOUNT
 	UserID  uuid.UUID
-	Balance money.Money
+	Balance Money
 
 	// UPDATE_BALANCE
-	Delta money.Money
+	Delta Money
 }
 
 // Outcome is the resolved result of one item: durable, refused, or failed.
