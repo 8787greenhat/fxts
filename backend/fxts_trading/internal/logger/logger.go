@@ -43,10 +43,19 @@ func levelFromEnv() slog.Level {
 
 // textHandler is a minimal slog.Handler rendering
 // "<timestamp> <LEVEL> <message> key=value key=value".
+//
+// attrs are the values bound with WithAttrs, printed before the record's own.
+// The Pulsar client binds context onto sub-loggers (topic, subscription,
+// producer id), so dropping them would strip the only thing that identifies
+// which of its connections a line came from.
 type textHandler struct {
 	w     io.Writer
 	level slog.Leveler
 	mu    *sync.Mutex
+	attrs []slog.Attr
+	// prefix is the dotted chain of WithGroup names, so keys print as
+	// "job.topic=fx.orders" the way slog's group semantics expect.
+	prefix string
 }
 
 func (h *textHandler) Enabled(_ context.Context, level slog.Level) bool {
@@ -60,11 +69,11 @@ func (h *textHandler) Handle(_ context.Context, r slog.Record) error {
 	b.WriteString(r.Level.String())
 	b.WriteByte(' ')
 	b.WriteString(r.Message)
+	for _, a := range h.attrs {
+		writeAttr(&b, h.prefix, a)
+	}
 	r.Attrs(func(a slog.Attr) bool {
-		b.WriteByte(' ')
-		b.WriteString(a.Key)
-		b.WriteByte('=')
-		b.WriteString(a.Value.String())
+		writeAttr(&b, h.prefix, a)
 		return true
 	})
 	b.WriteByte('\n')
@@ -75,5 +84,43 @@ func (h *textHandler) Handle(_ context.Context, r slog.Record) error {
 	return err
 }
 
-func (h *textHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *textHandler) WithGroup(string) slog.Handler      { return h }
+// WithAttrs returns a handler that prints attrs on every line it handles. A
+// copy, so an existing logger keeps its own bindings; the mutex is shared,
+// because the writers underneath are the same one.
+func (h *textHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := *h
+	next.attrs = append(append([]slog.Attr{}, h.attrs...), attrs...)
+	return &next
+}
+
+// WithGroup prefixes every attribute of a child logger with group, which is
+// what slog's With and WithGroup expect. Returning the handler unchanged would
+// silently turn `slog.Group("job", ...)` into nothing at all.
+func (h *textHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	next := *h
+	next.prefix = h.prefix + name + "."
+	return &next
+}
+
+// writeAttr renders one attribute under the handler's group chain. A group is
+// rendered by prefixing its own name to everything inside it.
+func writeAttr(b *strings.Builder, prefix string, a slog.Attr) {
+	if a.Value.Kind() == slog.KindGroup {
+		inner := prefix
+		if a.Key != "" {
+			inner = prefix + a.Key + "."
+		}
+		for _, ga := range a.Value.Group() {
+			writeAttr(b, inner, ga)
+		}
+		return
+	}
+	b.WriteByte(' ')
+	b.WriteString(prefix)
+	b.WriteString(a.Key)
+	b.WriteByte('=')
+	b.WriteString(a.Value.String())
+}
