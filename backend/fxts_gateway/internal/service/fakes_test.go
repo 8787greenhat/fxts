@@ -130,6 +130,14 @@ func (f *fakeUsers) setStatus(id uuid.UUID, status string) {
 	f.byID[id].Status = status
 }
 
+// setRole is the same for role: demotion is a database change today, and the
+// scope tests need to make one.
+func (f *fakeUsers) setRole(id uuid.UUID, role string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.byID[id].Role = role
+}
+
 func (f *fakeUsers) CountAdmins(_ context.Context) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

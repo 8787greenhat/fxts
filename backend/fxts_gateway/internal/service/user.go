@@ -128,7 +128,7 @@ func (s *Users) activeUser(ctx context.Context, id uuid.UUID) (model.User, error
 		return model.User{}, storeErr(err)
 	}
 	if user.Status != model.StatusActive {
-		return model.User{}, ErrAccountSuspended
+		return model.User{}, ErrUserSuspended
 	}
 	return user, nil
 }

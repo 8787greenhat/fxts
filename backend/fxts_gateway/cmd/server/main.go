@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"fxts_gateway/internal/broker"
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"
 	"fxts_gateway/internal/logger"
@@ -33,6 +35,16 @@ func run() error {
 	if err := config.Load(); err != nil {
 		return err
 	}
+	// This process publishes, so the broker settings are checked before it can
+	// answer anything. Starting without them would mean serving a GET /orders that
+	// works and a POST /orders that fails on every request.
+	if err := config.RequireMQ(); err != nil {
+		return err
+	}
+	orderTopic, err := config.OrderTopic()
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -47,18 +59,53 @@ func run() error {
 		return err
 	}
 
+	// The second pool is fxts_trading's database, read through its published
+	// views. Checking the views here is what turns "nobody ran trading's schema"
+	// into a startup message instead of a user's 500.
+	trading, err := repo.OpenTrading(ctx, config.TradingDatabaseURL, config.TradingDBMaxConns)
+	if err != nil {
+		return err
+	}
+	defer trading.Close()
+
+	if err := trading.RequireViews(ctx); err != nil {
+		return err
+	}
+
+	producer, err := broker.New(broker.Kind(config.MQKind), config.KafkaBrokers, config.PulsarURL)
+	if err != nil {
+		return err
+	}
+	defer producer.Close()
+
+	if err := requireTopic(ctx, producer, orderTopic); err != nil {
+		return err
+	}
+
 	users := repo.NewUsers(db)
 	tokens := repo.NewTokens(db)
+	bindings := repo.NewBindings(db)
+	reader := repo.NewGatewayReader(trading)
+
 	if err := service.SeedAdmin(ctx, users, config.AdminUsername, config.AdminPassword); err != nil {
 		return err
 	}
 
 	authService := service.NewAuth(users, tokens)
 	userService := service.NewUsers(users, tokens)
+	accountService := service.NewAccounts(bindings, reader)
+	orderService, err := service.NewOrders(bindings, reader, producer, orderTopic, config.OrderRatePerUserPerSec)
+	if err != nil {
+		return err
+	}
+
 	mux := handler.Routes(
 		handler.NewAuthHandler(authService),
 		handler.NewUserHandler(userService, authService),
+		handler.NewAccountHandler(accountService, authService),
+		handler.NewOrderHandler(orderService, authService),
 	)
+	logger.L.Info("server: publishing order commands", "kind", config.MQKind, "topic", orderTopic)
 
 	// The sweep runs on the request pool but not on the request path. Joining it
 	// below is what stops it from reaching a pool that has already been closed.
@@ -100,4 +147,21 @@ func run() error {
 		return nil
 	}
 	return serveResult
+}
+
+// requireTopic fails startup when a configured topic is not on the cluster.
+// Neither driver creates one on demand: fxts_trading was deployed with a partition
+// count, and a broker that auto-created the topic on our first publish would give
+// it the cluster default instead, silently changing how commands spread. A missing
+// topic is therefore a deployment mistake to report, not a topic to invent.
+func requireTopic(ctx context.Context, prod broker.Producer, topic string) error {
+	exists, err := prod.TopicExists(ctx, topic)
+	if err != nil {
+		return fmt.Errorf("server: cannot check whether topic %q exists: %w", topic, err)
+	}
+	if !exists {
+		return fmt.Errorf("%w: %q; create it with the partition count fxts_trading was deployed with",
+			broker.ErrTopicMissing, topic)
+	}
+	return nil
 }

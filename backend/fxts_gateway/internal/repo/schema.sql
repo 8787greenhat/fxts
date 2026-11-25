@@ -24,3 +24,32 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     expires_at timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Which trading accounts belong to whom. This table is the reason fxts_trading's
+-- gateway_* views have no user_id column: the binding is decided here, and a
+-- second copy of it over there would be a fact two services can disagree about.
+-- See docs/adr/0001.
+--
+-- account_id is minted here, by cmd/accountctl, and is the same uuid
+-- fxts_trading keys its account row by. Alias is the only mutable column: it is a
+-- label for the owner, not a name trading knows about.
+--
+-- ON DELETE RESTRICT is the deletion guard. Deleting a user who still has accounts
+-- answers 409 accounts_exist rather than silently orphaning money state in another
+-- database, which a CASCADE could not undo.
+CREATE TABLE IF NOT EXISTS account_bindings (
+    account_id uuid PRIMARY KEY,
+    user_id    uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    alias      text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Aliases are unique per user, compared case-insensitively the way email is:
+-- "My Account" and "my account" are the same label to a human reading a list.
+-- The index name is what internal/repo maps SQLSTATE 23505 back from.
+CREATE UNIQUE INDEX IF NOT EXISTS account_bindings_alias_lower_unique
+    ON account_bindings (user_id, lower(alias));
+
+-- GET /accounts is the common read: one user's whole list.
+CREATE INDEX IF NOT EXISTS account_bindings_user_id ON account_bindings (user_id);

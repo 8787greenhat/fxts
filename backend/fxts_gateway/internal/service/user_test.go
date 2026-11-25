@@ -177,8 +177,8 @@ func TestPatch(t *testing.T) {
 	}
 
 	users.setStatus(created.ID, model.StatusSuspended)
-	if _, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Email: ptr("whoever@example.com")}); !is(err, ErrAccountSuspended) {
-		t.Errorf("Patch while suspended = %v, want ErrAccountSuspended", err)
+	if _, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Email: ptr("whoever@example.com")}); !is(err, ErrUserSuspended) {
+		t.Errorf("Patch while suspended = %v, want ErrUserSuspended", err)
 	}
 }
 
@@ -226,8 +226,8 @@ func TestChangePassword(t *testing.T) {
 	}
 
 	users.setStatus(created.ID, model.StatusSuspended)
-	if err := accounts.ChangePassword(ctx, created.ID, "brand new password", "another password 1"); !is(err, ErrAccountSuspended) {
-		t.Errorf("ChangePassword while suspended = %v, want ErrAccountSuspended", err)
+	if err := accounts.ChangePassword(ctx, created.ID, "brand new password", "another password 1"); !is(err, ErrUserSuspended) {
+		t.Errorf("ChangePassword while suspended = %v, want ErrUserSuspended", err)
 	}
 }
 

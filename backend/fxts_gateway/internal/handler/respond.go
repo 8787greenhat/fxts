@@ -70,9 +70,27 @@ func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, service.ErrRefreshTokenInvalid):
 		respondError(w, http.StatusUnauthorized, "refresh_token_invalid", "refresh token is not current")
 	case errors.Is(err, service.ErrUserNotFound):
-		respondError(w, http.StatusUnauthorized, "user_not_found", "the token points at an account that no longer exists")
-	case errors.Is(err, service.ErrAccountSuspended):
-		respondError(w, http.StatusForbidden, "account_suspended", "this account is suspended")
+		respondError(w, http.StatusUnauthorized, "user_not_found", "the token points at a user that no longer exists")
+	case errors.Is(err, service.ErrUserSuspended):
+		respondError(w, http.StatusForbidden, "user_suspended", "this user is suspended")
+	case errors.Is(err, service.ErrScopeMissing):
+		respondError(w, http.StatusForbidden, "scope_missing", "this token does not carry the scope the endpoint needs")
+	case errors.Is(err, service.ErrAccountNotFound):
+		respondError(w, http.StatusNotFound, "account_not_found", "no account of yours matches that id")
+	case errors.Is(err, service.ErrOrderNotFound):
+		respondError(w, http.StatusNotFound, "order_not_found", "no order of yours matches that id")
+	case errors.Is(err, service.ErrAliasTaken):
+		respondError(w, http.StatusConflict, "alias_taken", "you already have an account with that alias")
+	case errors.Is(err, service.ErrAccountsExist):
+		respondError(w, http.StatusConflict, "accounts_exist", "delete this user's accounts first")
+	case errors.Is(err, service.ErrAccountBound):
+		respondError(w, http.StatusConflict, "account_bound", "that account id is already bound to a user")
+	case errors.Is(err, service.ErrTradingDown):
+		respondError(w, http.StatusServiceUnavailable, "trading_unavailable", "the trading database is not reachable")
+	case errors.Is(err, service.ErrPublishFailed):
+		respondError(w, http.StatusServiceUnavailable, "order_publish_failed", "the order command could not be published")
+	case errors.Is(err, service.ErrTooManyRequests):
+		respondError(w, http.StatusTooManyRequests, "too_many_requests", "too many order commands for this user")
 	default:
 		logger.L.Error("handler: request failed", "path", r.URL.Path, "error", err.Error())
 		respondError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -160,55 +178,107 @@ func jsonFields(dst any) map[string]bool {
 	return fields
 }
 
-// JSONErrors replaces the plain-text 404 and 405 bodies that net/http's
-// ServeMux writes with the same envelope as every other failure.
+// stdlibFailureBody is the exact text net/http writes for a path it cannot match,
+// and for a path that does not take the method. Only the routing tree knows the
+// Allow list, so those two answers have to come from the mux — and this Go
+// version's ServeMux cannot have its handlers replaced. Recognising the bodies is
+// how the envelope still covers them: a wrapper that rewrote every 404 would also
+// rewrite a 404 a handler wrote itself, and that body is the one a caller needs.
+// GET /orders?account_id=… for an account you do not own is exactly that.
+var stdlibFailureBody = map[int]string{
+	http.StatusNotFound:         "404 page not found\n",
+	http.StatusMethodNotAllowed: "Method Not Allowed\n",
+}
+
+// JSONErrors replaces the plain-text body net/http writes for an unmatched path
+// and for a method the path does not take. The mux's Allow header survives: only
+// the body changes. Anything else, including a handler's own 404, is written out
+// exactly as the handler wrote it.
 func JSONErrors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec := &envelopeWriter{w: w}
+		rec := &envelopeWriter{w: w, method: r.Method}
+		defer rec.release() // a held response that never wrote a body still gets one
 		next.ServeHTTP(rec, r)
-		if rec.intercepted && !rec.wroteBody {
-			code := "route_not_found"
-			message := "no route matches this request"
-			if rec.status == http.StatusMethodNotAllowed {
-				code = "method_not_allowed"
-				message = "this path does not accept " + r.Method
-			}
-			_ = json.NewEncoder(rec.w).Encode(errorEnvelope{Error: errorFields{Code: code, Message: message}})
-		}
 	})
 }
 
-// envelopeWriter intercepts a stdlib 404 or 405 before its text body is
-// written, keeping the status and the Allow header but swapping in JSON.
+// envelopeWriter holds a routing-tree 404 or 405 until its body arrives, so the
+// stdlib's text can be recognised and replaced. Every other status passes
+// straight through, which is why a handler's own failure body is never touched.
 type envelopeWriter struct {
-	w           http.ResponseWriter
-	status      int
-	intercepted bool
-	wroteBody   bool
+	w       http.ResponseWriter
+	method  string
+	status  int
+	held    bool
+	pending bytes.Buffer
 }
 
 func (e *envelopeWriter) Header() http.Header { return e.w.Header() }
 
 func (e *envelopeWriter) WriteHeader(status int) {
 	if e.status != 0 {
-		return
+		return // a second WriteHeader is the stdlib complaining, not a new response
 	}
 	e.status = status
-	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-		e.intercepted = true
-		e.w.Header().Set("Content-Type", "application/json")
+	_, isStdlib := stdlibFailureBody[status]
+	if !isStdlib {
 		e.w.WriteHeader(status)
 		return
 	}
-	e.w.WriteHeader(status)
+	e.held = true
 }
 
 func (e *envelopeWriter) Write(p []byte) (int, error) {
-	if e.intercepted {
-		return len(p), nil // swallow the stdlib plain-text body
+	if !e.held {
+		return e.w.Write(p)
 	}
-	e.wroteBody = true
-	return e.w.Write(p)
+
+	n, err := e.pending.Write(p)
+	if err != nil {
+		e.release()
+		return n, err
+	}
+	if e.pending.String() == stdlibFailureBody[e.status] {
+		e.replaceWithEnvelope()
+	}
+	return n, nil
+}
+
+// replaceWithEnvelope answers the held response with the standard failure body,
+// keeping the status the mux chose.
+func (e *envelopeWriter) replaceWithEnvelope() {
+	code := "route_not_found"
+	message := "no route matches this request"
+	if e.status == http.StatusMethodNotAllowed {
+		code = "method_not_allowed"
+		message = "this path does not accept " + e.method
+	}
+
+	e.held = false
+	e.pending.Reset()
+	e.w.Header().Set("Content-Type", "application/json")
+	e.w.WriteHeader(e.status)
+	if err := json.NewEncoder(e.w).Encode(errorEnvelope{
+		Error: errorFields{Code: code, Message: message},
+	}); err != nil {
+		logger.L.Error("handler: cannot write response", "error", err.Error())
+	}
+}
+
+// release writes whatever a held response had, unchanged. It runs after the
+// handler returned, which is how a held response that never wrote a body still
+// gets its status.
+func (e *envelopeWriter) release() {
+	if !e.held {
+		return
+	}
+	e.held = false
+	e.w.WriteHeader(e.status)
+	if e.pending.Len() > 0 {
+		if _, err := e.w.Write(e.pending.Bytes()); err != nil {
+			logger.L.Error("handler: cannot write response", "error", err.Error())
+		}
+	}
 }
 
 // Unwrap keeps http.ResponseController working through this wrapper, the same

@@ -29,5 +29,13 @@ type RefreshRequest struct {
 type Claims struct {
 	UserID    uuid.UUID `json:"user_id"`    // immutable user id; survives username changes
 	TokenType string    `json:"token_type"` // "access" or "refresh"
+
+	// Scope is what this access token may do, derived from the user's role when
+	// it was signed. It is not a promise about the present: a demotion or a
+	// suspension is caught by the row the endpoint loads, not by this claim.
+	// Refresh re-derives it, so a session picks up a role change within one
+	// access-token lifetime. See docs/adr/0004.
+	Scope []string `json:"scope,omitempty"`
+
 	jwt.RegisteredClaims
 }

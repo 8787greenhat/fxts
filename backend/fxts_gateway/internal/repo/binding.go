@@ -1,0 +1,183 @@
+package repo
+
+import (
+	"context"
+	"errors"
+	"uuid"
+
+	"fxts_gateway/internal/model"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// accountColumns renders ids as text for the same reason userColumns does: pgx has
+// no codec for the standard library's uuid.UUID.
+const accountColumns = `account_id::text, user_id::text, alias, created_at, updated_at`
+
+// Bindings is the account_bindings table: who owns which trading account, and
+// what they call it. fxts_trading's rows are not here — this table only decides
+// ownership, which is why it can be written without coordinating with the other
+// database. See docs/adr/0002.
+type Bindings struct {
+	pool *pgxpool.Pool
+}
+
+func NewBindings(db *DB) *Bindings {
+	return &Bindings{pool: db.Pool}
+}
+
+// Bind records that a user owns an account id. The account id is minted by
+// cmd/accountctl, never here: the same uuid has to reach fxts_trading on the
+// topic, so there is exactly one place allowed to choose it.
+//
+// A missing user is refused by the foreign key rather than by a lookup first: one
+// statement, one round trip, and no window where the user disappears in between.
+func (b *Bindings) Bind(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
+	row := b.pool.QueryRow(ctx,
+		`INSERT INTO account_bindings (account_id, user_id, alias)
+		 VALUES ($1, $2, $3)
+		 RETURNING `+accountColumns,
+		accountID.String(), userID.String(), alias)
+	return b.scan(row)
+}
+
+// Rename sets the alias, but only on a row the given user owns. A row that is not
+// theirs answers the same way a missing one does, so this cannot be used to probe
+// which account ids exist. Renaming a deleted account is allowed: the alias is a
+// label in this database and trading's status does not constrain it.
+func (b *Bindings) Rename(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
+	row := b.pool.QueryRow(ctx,
+		`UPDATE account_bindings SET alias = $3, updated_at = now()
+		 WHERE account_id = $1 AND user_id = $2
+		 RETURNING `+accountColumns,
+		accountID.String(), userID.String(), alias)
+	return b.scan(row)
+}
+
+// Get reports one binding, and whether it belongs to the given user.
+func (b *Bindings) Get(ctx context.Context, accountID, userID uuid.UUID) (model.AccountBinding, error) {
+	row := b.pool.QueryRow(ctx,
+		`SELECT `+accountColumns+` FROM account_bindings WHERE account_id = $1 AND user_id = $2`,
+		accountID.String(), userID.String())
+	return b.scan(row)
+}
+
+// ListByUser returns the user's accounts, newest first — the same order GET /orders
+// uses, so a client sees the newest thing at the top of both lists.
+func (b *Bindings) ListByUser(ctx context.Context, userID uuid.UUID) ([]model.AccountBinding, error) {
+	rows, err := b.pool.Query(ctx,
+		`SELECT `+accountColumns+` FROM account_bindings WHERE user_id = $1
+		 ORDER BY created_at DESC, account_id DESC`,
+		userID.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.AccountBinding
+	for rows.Next() {
+		binding, err := b.scanRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, binding)
+	}
+	return out, rows.Err()
+}
+
+// Owner answers who owns an account id, with the user's role and status joined in.
+// Both come from this database's live row, not from the caller's token: a demotion
+// or a suspension changes what a command says about itself immediately. That is
+// what makes the source claim worth recording. See docs/adr/0004.
+type AccountOwner struct {
+	UserID uuid.UUID
+	Alias  string
+	Role   string
+	Status string
+}
+
+func (b *Bindings) Owner(ctx context.Context, accountID uuid.UUID) (AccountOwner, error) {
+	var (
+		out      AccountOwner
+		userID   string
+		accountS string
+	)
+	err := b.pool.QueryRow(ctx,
+		`SELECT b.account_id::text, b.user_id::text, b.alias, u.role, u.status
+		 FROM account_bindings b JOIN users u ON u.id = b.user_id
+		 WHERE b.account_id = $1`,
+		accountID.String()).Scan(&accountS, &userID, &out.Alias, &out.Role, &out.Status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AccountOwner{}, ErrNoBinding
+		}
+		return AccountOwner{}, err
+	}
+
+	if out.UserID, err = parseID("account_bindings.user_id", userID); err != nil {
+		return AccountOwner{}, err
+	}
+	return out, nil
+}
+
+// scan maps a lookup failure onto the named error and a unique violation onto the
+// alias rule, so callers never see a Postgres constraint name.
+func (b *Bindings) scan(row pgx.Row) (model.AccountBinding, error) {
+	binding, err := b.scanRow(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.AccountBinding{}, ErrNoBinding
+		}
+		return model.AccountBinding{}, bindingErr(err)
+	}
+	return binding, nil
+}
+
+// rowScanner is the part of pgx.Row and pgx.Rows this file needs: both scan one
+// row into destinations, which lets one scanner serve a lookup and a list.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (b *Bindings) scanRow(row rowScanner) (model.AccountBinding, error) {
+	var (
+		binding   model.AccountBinding
+		accountID string
+		userID    string
+		err       error
+	)
+	err = row.Scan(&accountID, &userID, &binding.Alias, &binding.CreatedAt, &binding.UpdatedAt)
+	if err != nil {
+		return model.AccountBinding{}, err
+	}
+	if binding.AccountID, err = parseID("account_bindings.account_id", accountID); err != nil {
+		return model.AccountBinding{}, err
+	}
+	if binding.UserID, err = parseID("account_bindings.user_id", userID); err != nil {
+		return model.AccountBinding{}, err
+	}
+	return binding, nil
+}
+
+// bindingErr names the three constraints this table can violate. 23505 arrives
+// either from the alias expression index or from the primary key; 23503 from the
+// foreign key onto users. Everything else is a database error, unchanged.
+func bindingErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			switch pgErr.ConstraintName {
+			case "account_bindings_alias_lower_unique":
+				return ErrAliasTaken
+			case "account_bindings_pkey":
+				return ErrAccountBound
+			}
+		case "23503":
+			return ErrNoUser
+		}
+	}
+	return err
+}

@@ -48,14 +48,27 @@ func newJTI() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func newAccessToken(userID uuid.UUID) (string, error) {
+func newAccessToken(userID uuid.UUID, scopes []string) (string, error) {
 	t := time.Now()
 	return signToken(&model.Claims{
 		UserID:    userID,
 		TokenType: "access",
+		Scope:     scopes,
 		ExpiresAt: jwt.NewNumericDate(t.Add(config.AccessTokenTTL)),
 		IssuedAt:  jwt.NewNumericDate(t),
 	}, config.JwtKey)
+}
+
+// accessScopes is the scope claim's whole derivation: the role stored in the
+// users row, mapped through the scope table. An unknown role is an error rather
+// than an empty claim, because signing a token that answers every scoped
+// endpoint with 403 would look like a client bug.
+func accessScopes(role string) ([]string, error) {
+	scopes := model.ScopesForRole(role)
+	if scopes == nil {
+		return nil, fmt.Errorf("%w: %q", ErrRoleUnknown, role)
+	}
+	return scopes, nil
 }
 
 // newRefreshToken signs a refresh token for an already-chosen jti. Rotation
@@ -115,22 +128,24 @@ func NewAuth(users userStore, tokens tokenStore) *Auth {
 	return &Auth{users: users, tokens: tokens}
 }
 
-// VerifyAccessToken resolves an Authorization header to a user id. Verification
-// is stateless: no database read. Handlers load the row afterwards, which is
-// what actually catches a deleted or suspended account.
-func (a *Auth) VerifyAccessToken(header string) (uuid.UUID, error) {
+// VerifyAccessToken resolves an Authorization header to a user id and the scopes
+// its token was signed with. Verification is stateless: no database read. The
+// endpoints that need a user's role or live status load the row themselves, which
+// is what actually catches a deleted or suspended account — a scope claim is only
+// what the token promised at issue time. See docs/adr/0004.
+func (a *Auth) VerifyAccessToken(header string) (uuid.UUID, []string, error) {
 	raw, err := bearerToken(header)
 	if err != nil {
-		return uuid.UUID{}, err
+		return uuid.UUID{}, nil, err
 	}
 	claims, err := parseSignedToken(raw, config.JwtKey)
 	if err != nil {
-		return uuid.UUID{}, err
+		return uuid.UUID{}, nil, err
 	}
 	if claims.TokenType != "access" {
-		return uuid.UUID{}, ErrTokenInvalid
+		return uuid.UUID{}, nil, ErrTokenInvalid
 	}
-	return claims.UserID, nil
+	return claims.UserID, claims.Scope, nil
 }
 
 // Login checks the credentials and issues a fresh pair, evicting whatever
@@ -156,14 +171,19 @@ func (a *Auth) Login(ctx context.Context, cred model.Credential) (model.TokenPai
 		return model.TokenPair{}, ErrInvalidCredentials
 	}
 	if user.Status != model.StatusActive {
-		return model.TokenPair{}, ErrAccountSuspended
+		return model.TokenPair{}, ErrUserSuspended
 	}
-	return a.issue(ctx, user.ID)
+	return a.issue(ctx, user)
 }
 
 // Refresh rotates the pair. A presented jti that is not the user's current
 // token fails without revoking anything: replay detection is deliberately out
 // of scope (see docs/TODO.md), but the attempt is logged.
+//
+// The user's row is read before anything rotates, for two reasons: a suspended
+// user must not keep obtaining access tokens, and the scope claim has to come
+// from the role as it is now rather than the one that was signed 15 minutes
+// ago. A deleted user is answered the same way a stale token is.
 func (a *Auth) Refresh(ctx context.Context, refreshToken string) (model.TokenPair, error) {
 	claims, err := parseSignedToken(refreshToken, config.RefreshKey)
 	if err != nil {
@@ -174,6 +194,22 @@ func (a *Auth) Refresh(ctx context.Context, refreshToken string) (model.TokenPai
 	}
 	if claims.TokenType != "refresh" || claims.ID == "" {
 		return model.TokenPair{}, ErrRefreshTokenInvalid
+	}
+
+	user, err := a.users.GetByID(ctx, claims.UserID)
+	if err != nil {
+		err = storeErr(err)
+		if errors.Is(err, ErrUserNotFound) {
+			return model.TokenPair{}, ErrRefreshTokenInvalid
+		}
+		return model.TokenPair{}, err
+	}
+	if user.Status != model.StatusActive {
+		return model.TokenPair{}, ErrUserSuspended
+	}
+	scopes, err := accessScopes(user.Role)
+	if err != nil {
+		return model.TokenPair{}, err
 	}
 
 	nextJTI, err := newJTI()
@@ -194,7 +230,7 @@ func (a *Auth) Refresh(ctx context.Context, refreshToken string) (model.TokenPai
 		return model.TokenPair{}, ErrRefreshTokenInvalid
 	}
 
-	access, err := newAccessToken(claims.UserID)
+	access, err := newAccessToken(claims.UserID, scopes)
 	if err != nil {
 		return model.TokenPair{}, err
 	}
@@ -218,8 +254,14 @@ func (a *Auth) Logout(ctx context.Context, refreshToken string) error {
 }
 
 // issue mints a pair and stores the refresh token's jti as the user's only one.
-func (a *Auth) issue(ctx context.Context, userID uuid.UUID) (model.TokenPair, error) {
-	access, err := newAccessToken(userID)
+// The access token's scope claim comes from the role on the row it was issued
+// for, so nothing else has to know the scope table.
+func (a *Auth) issue(ctx context.Context, user model.User) (model.TokenPair, error) {
+	scopes, err := accessScopes(user.Role)
+	if err != nil {
+		return model.TokenPair{}, err
+	}
+	access, err := newAccessToken(user.ID, scopes)
 	if err != nil {
 		return model.TokenPair{}, err
 	}
@@ -227,11 +269,11 @@ func (a *Auth) issue(ctx context.Context, userID uuid.UUID) (model.TokenPair, er
 	if err != nil {
 		return model.TokenPair{}, err
 	}
-	refresh, expiresAt, err := newRefreshToken(userID, jti)
+	refresh, expiresAt, err := newRefreshToken(user.ID, jti)
 	if err != nil {
 		return model.TokenPair{}, err
 	}
-	if err := a.tokens.Store(ctx, jti, userID, expiresAt); err != nil {
+	if err := a.tokens.Store(ctx, jti, user.ID, expiresAt); err != nil {
 		return model.TokenPair{}, err
 	}
 	return tokenPair(access, refresh), nil

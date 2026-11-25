@@ -15,9 +15,12 @@ import (
 )
 
 // stubAuth answers token checks without signing anything, so the tests cover the
-// HTTP layer only.
+// HTTP layer only. It grants every scope unless a test names fewer: what these
+// tests are about is which scope an endpoint asks for, so the stub is permissive
+// by default and restrictive only when told.
 type stubAuth struct {
 	userID      uuid.UUID
+	scopes      []string
 	verifyErr   error
 	pair        model.TokenPair
 	loginErr    error
@@ -36,7 +39,15 @@ func (s *stubAuth) Refresh(context.Context, string) (model.TokenPair, error) {
 
 func (s *stubAuth) Logout(context.Context, string) error { return s.logoutErr }
 
-func (s *stubAuth) VerifyAccessToken(string) (uuid.UUID, error) { return s.userID, s.verifyErr }
+func (s *stubAuth) VerifyAccessToken(string) (uuid.UUID, []string, error) {
+	if s.verifyErr != nil {
+		return uuid.UUID{}, nil, s.verifyErr
+	}
+	if s.scopes == nil {
+		return s.userID, model.ScopesForRole(model.RoleUser), nil
+	}
+	return s.userID, s.scopes, nil
+}
 
 // stubUsers answers the account operations with canned values and errors.
 type stubUsers struct {
@@ -68,6 +79,49 @@ func (s *stubUsers) ChangePassword(context.Context, uuid.UUID, string, string) e
 
 func (s *stubUsers) Delete(context.Context, uuid.UUID) error { return s.delErr }
 
+// stubAccounts and stubOrders answer the trading endpoints with canned values and
+// errors, and record what the handler passed down: what the query parameters
+// became, and what the body decoded to.
+type stubAccounts struct {
+	list    model.AccountList
+	listErr error
+	account model.AccountResponse
+	rename  error
+
+	includeDeleted bool
+	renameReq      model.RenameAccountRequest
+}
+
+func (s *stubAccounts) List(_ context.Context, _ uuid.UUID, includeDeleted bool) (model.AccountList, error) {
+	s.includeDeleted = includeDeleted
+	return s.list, s.listErr
+}
+
+func (s *stubAccounts) Rename(_ context.Context, _ uuid.UUID, req model.RenameAccountRequest) (model.AccountResponse, error) {
+	s.renameReq = req
+	return s.account, s.rename
+}
+
+type stubOrders struct {
+	page   model.OrderPage
+	list   error
+	result model.OrderResult
+	submit error
+
+	filter service.OrderFilter
+	body   model.OrderCommandRequest
+}
+
+func (s *stubOrders) List(_ context.Context, _ uuid.UUID, filter service.OrderFilter) (model.OrderPage, error) {
+	s.filter = filter
+	return s.page, s.list
+}
+
+func (s *stubOrders) Submit(_ context.Context, _ uuid.UUID, req model.OrderCommandRequest) (model.OrderResult, error) {
+	s.body = req
+	return s.result, s.submit
+}
+
 // envelope is the parsed failure body.
 type envelope struct {
 	Error struct {
@@ -76,10 +130,32 @@ type envelope struct {
 	} `json:"error"`
 }
 
-func call(t *testing.T, auth *stubAuth, users *stubUsers, method, path, token, contentType, body string) (int, string, string) {
+// api is the whole HTTP surface with its stubs attached, so a test can set one
+// endpoint's answer without rebuilding the router.
+type api struct {
+	auth     *stubAuth
+	users    *stubUsers
+	accounts *stubAccounts
+	orders   *stubOrders
+}
+
+func newAPI(auth *stubAuth, users *stubUsers) *api {
+	return &api{auth: auth, users: users, accounts: &stubAccounts{}, orders: &stubOrders{}}
+}
+
+func (a *api) router() http.Handler {
+	return JSONErrors(Routes(
+		NewAuthHandler(a.auth),
+		NewUserHandler(a.users, a.auth),
+		NewAccountHandler(a.accounts, a.auth),
+		NewOrderHandler(a.orders, a.auth),
+	))
+}
+
+// do sends one request and hands back the raw response.
+func (a *api) do(t *testing.T, method, path, token, contentType, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -88,13 +164,25 @@ func call(t *testing.T, auth *stubAuth, users *stubUsers, method, path, token, c
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
+	a.router().ServeHTTP(rec, req)
+	return rec
+}
 
+// call sends one request and reports the status, the error code and the message.
+func (a *api) call(t *testing.T, method, path, token, contentType, body string) (int, string, string) {
+	t.Helper()
+
+	rec := a.do(t, method, path, token, contentType, body)
 	var got envelope
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil && rec.Body.Len() > 0 && rec.Code >= 400 {
 		t.Fatalf("%s %s: body is not the error envelope: %q", method, path, rec.Body.String())
 	}
 	return rec.Code, got.Error.Code, got.Error.Message
+}
+
+func call(t *testing.T, auth *stubAuth, users *stubUsers, method, path, token, contentType, body string) (int, string, string) {
+	t.Helper()
+	return newAPI(auth, users).call(t, method, path, token, contentType, body)
 }
 
 const jsonType = "application/json"
@@ -257,7 +345,7 @@ func TestErrorMapping(t *testing.T) {
 		{service.ErrTokenInvalid, http.StatusUnauthorized, "token_invalid"},
 		{service.ErrRefreshTokenInvalid, http.StatusUnauthorized, "refresh_token_invalid"},
 		{service.ErrUserNotFound, http.StatusUnauthorized, "user_not_found"},
-		{service.ErrAccountSuspended, http.StatusForbidden, "account_suspended"},
+		{service.ErrUserSuspended, http.StatusForbidden, "user_suspended"},
 		{errors.New("driver: connection refused"), http.StatusInternalServerError, "internal_error"},
 	}
 
@@ -306,11 +394,8 @@ func TestUnknownRouteAndMethod(t *testing.T) {
 // TestMethodNotAllowedKeepsAllow pins that wrapping the stdlib 405 keeps the
 // Allow header it advertises.
 func TestMethodNotAllowedKeepsAllow(t *testing.T) {
-	auth, users := &stubAuth{}, &stubUsers{}
-
 	rec := httptest.NewRecorder()
-	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	newAPI(&stubAuth{}, &stubUsers{}).router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
 
 	if got := rec.Header().Get("Allow"); got != "POST" {
 		t.Errorf("Allow = %q, want POST", got)
@@ -325,8 +410,7 @@ func TestSuccessResponsesHaveNoEnvelope(t *testing.T) {
 	users := &stubUsers{me: model.UserResponse{Username: "alice", Role: model.RoleUser, Status: model.StatusActive}}
 
 	rec := httptest.NewRecorder()
-	mux := JSONErrors(Routes(NewAuthHandler(auth), NewUserHandler(users, auth)))
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users/me", nil))
+	newAPI(auth, users).router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users/me", nil))
 
 	if strings.Contains(rec.Body.String(), `"error"`) {
 		t.Errorf("success body carries an envelope: %s", rec.Body.String())

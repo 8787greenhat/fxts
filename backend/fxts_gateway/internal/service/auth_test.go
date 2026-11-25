@@ -28,12 +28,27 @@ func signedAccessToken(t *testing.T, userID uuid.UUID, issued time.Time, ttl tim
 	token, err := signToken(&model.Claims{
 		UserID:           userID,
 		TokenType:        "access",
+		Scope:            []string{model.ScopeOrdersRead},
 		RegisteredClaims: jwtClaims(issued, issued.Add(ttl), ""),
 	}, config.JwtKey)
 	if err != nil {
 		t.Fatalf("cannot sign access token: %v", err)
 	}
 	return token
+}
+
+// decodeAccessToken reads an issued token back into its claims, which is how the
+// tests check what a caller was actually promised.
+func decodeAccessToken(t *testing.T, token string) *model.Claims {
+	t.Helper()
+	claims := &model.Claims{}
+	parsed, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) {
+		return config.JwtKey, nil
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+	if err != nil || !parsed.Valid {
+		t.Fatalf("issued access token does not parse: %v", err)
+	}
+	return claims
 }
 
 func signedRefreshToken(t *testing.T, userID uuid.UUID, jti string, issued time.Time, ttl time.Duration) string {
@@ -74,7 +89,7 @@ func TestVerifyAccessToken(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken(tc.header)
+		got, scopes, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken(tc.header)
 		if tc.want == nil {
 			if err != nil {
 				t.Errorf("%s: unexpected error %v", tc.name, err)
@@ -82,10 +97,16 @@ func TestVerifyAccessToken(t *testing.T) {
 			if got != tc.wantID {
 				t.Errorf("%s: id = %v, want %v", tc.name, got, tc.wantID)
 			}
+			if len(scopes) != 1 || scopes[0] != model.ScopeOrdersRead {
+				t.Errorf("%s: scopes = %v, want the claim the token carries", tc.name, scopes)
+			}
 			continue
 		}
 		if !is(err, tc.want) {
 			t.Errorf("%s: error = %v, want %v", tc.name, err, tc.want)
+		}
+		if scopes != nil {
+			t.Errorf("%s: scopes = %v on a rejected token, want none", tc.name, scopes)
 		}
 	}
 }
@@ -98,7 +119,7 @@ func TestVerifyAccessTokenIsStateless(t *testing.T) {
 	id := uuid.New()
 	token := signedAccessToken(t, id, time.Now(), config.AccessTokenTTL)
 
-	got, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token)
+	got, _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token)
 	if err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
@@ -130,7 +151,7 @@ func TestLogin(t *testing.T) {
 	if tokens.current(created.ID) == "" {
 		t.Error("no refresh token stored")
 	}
-	if _, err := auth.VerifyAccessToken("Bearer " + pair.AccessToken); err != nil {
+	if _, _, err := auth.VerifyAccessToken("Bearer " + pair.AccessToken); err != nil {
 		t.Errorf("issued access token does not verify: %v", err)
 	}
 
@@ -188,8 +209,8 @@ func TestLoginSuspended(t *testing.T) {
 	}
 	users.setStatus(created.ID, model.StatusSuspended)
 
-	if _, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"}); !is(err, ErrAccountSuspended) {
-		t.Errorf("Login while suspended = %v, want ErrAccountSuspended", err)
+	if _, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"}); !is(err, ErrUserSuspended) {
+		t.Errorf("Login while suspended = %v, want ErrUserSuspended", err)
 	}
 }
 
@@ -220,7 +241,7 @@ func TestRefreshRotates(t *testing.T) {
 	if tokens.current(created.ID) == "" {
 		t.Error("rotation lost the stored token")
 	}
-	if _, err := auth.VerifyAccessToken("Bearer " + rotated.AccessToken); err != nil {
+	if _, _, err := auth.VerifyAccessToken("Bearer " + rotated.AccessToken); err != nil {
 		t.Errorf("rotated access token does not verify: %v", err)
 	}
 
@@ -320,7 +341,7 @@ func TestRefreshTokenCannotVerifyAsAccess(t *testing.T) {
 	id := uuid.New()
 	refresh := signedRefreshToken(t, id, "jti-1", time.Now(), time.Hour)
 
-	if _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + refresh); !is(err, ErrTokenInvalid) {
+	if _, _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + refresh); !is(err, ErrTokenInvalid) {
 		t.Errorf("VerifyAccessToken(refresh) = %v, want ErrTokenInvalid", err)
 	}
 }
@@ -341,7 +362,7 @@ func TestTokenMissingTimingClaimsIsRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: sign: %v", name, err)
 		}
-		if _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token); !is(err, ErrTokenInvalid) {
+		if _, _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token); !is(err, ErrTokenInvalid) {
 			t.Errorf("VerifyAccessToken(%s) = %v, want ErrTokenInvalid", name, err)
 		}
 	}
@@ -361,7 +382,178 @@ func TestTokenAlgNoneIsRejected(t *testing.T) {
 		t.Fatalf("sign: %v", err)
 	}
 
-	if _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token); !is(err, ErrTokenInvalid) {
+	if _, _, err := NewAuth(newFakeUsers(), newFakeTokens()).VerifyAccessToken("Bearer " + token); !is(err, ErrTokenInvalid) {
 		t.Errorf("VerifyAccessToken(alg=none) = %v, want ErrTokenInvalid", err)
+	}
+}
+
+// TestLoginClaimsCarryScopes pins the scope claim's origin: the role on the row,
+// mapped through the scope table at issue time. Nothing in a request can choose
+// what a token promises.
+func TestLoginClaimsCarryScopes(t *testing.T) {
+	setKeys(t)
+	users, tokens := newFakeUsers(), newFakeTokens()
+	auth := NewAuth(users, tokens)
+	ctx := context.Background()
+
+	for _, role := range []string{model.RoleUser, model.RoleAdmin} {
+		created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+			Username: "alice-" + role, Password: "correct horse battery", Email: "alice-" + role + "@example.com",
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		users.setRole(created.ID, role)
+
+		pair, err := auth.Login(ctx, model.Credential{Username: "alice-" + role, Password: "correct horse battery"})
+		if err != nil {
+			t.Fatalf("Login as %s: %v", role, err)
+		}
+		claims := decodeAccessToken(t, pair.AccessToken)
+		want := model.ScopesForRole(role)
+		if strings.Join(claims.Scope, ",") != strings.Join(want, ",") {
+			t.Errorf("%s token scopes = %v, want %v", role, claims.Scope, want)
+		}
+		if _, scopes, err := auth.VerifyAccessToken("Bearer " + pair.AccessToken); err != nil || !model.HasScope(scopes, model.ScopeOrdersWrite) {
+			t.Errorf("%s: VerifyAccessToken = %v %v, want the issued scopes", role, scopes, err)
+		}
+	}
+}
+
+// TestLoginRefusesUnknownRole pins that a role with no scope set is refused rather
+// than signed as a token that answers every scoped endpoint with 403. The users
+// table's CHECK makes this unreachable; the rule stays so a new role cannot
+// inherit access by being spelled newly.
+func TestLoginRefusesUnknownRole(t *testing.T) {
+	setKeys(t)
+	users, tokens := newFakeUsers(), newFakeTokens()
+	ctx := context.Background()
+
+	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	users.setRole(created.ID, "AUDITOR")
+
+	if _, err := NewAuth(users, tokens).Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"}); !is(err, ErrRoleUnknown) {
+		t.Errorf("Login with an unmapped role = %v, want ErrRoleUnknown", err)
+	}
+	if tokens.current(created.ID) != "" {
+		t.Error("Login stored a refresh token for a role it refused")
+	}
+}
+
+// TestRefreshReDerivesScopesFromTheRow is the reason Refresh reads the users row
+// at all: a token issued before a demotion must not keep promising the old
+// scope set, and the new claim has to come from the role as it is now.
+func TestRefreshReDerivesScopesFromTheRow(t *testing.T) {
+	setKeys(t)
+	users, tokens := newFakeUsers(), newFakeTokens()
+	auth := NewAuth(users, tokens)
+	ctx := context.Background()
+
+	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	pair, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+
+	// A role no scope set knows answers an error, and the stored token survives
+	// untouched: refusing to rotate is the only safe answer for a row this service
+	// cannot interpret.
+	users.setRole(created.ID, "AUDITOR")
+	if _, err := auth.Refresh(ctx, pair.RefreshToken); !is(err, ErrRoleUnknown) {
+		t.Errorf("Refresh with an unmapped role = %v, want ErrRoleUnknown", err)
+	}
+	if tokens.current(created.ID) == "" {
+		t.Error("a refused rotation revoked the user's refresh token")
+	}
+	if tokens.rotates != 0 {
+		t.Errorf("rotations = %d, want the refused attempt never to reach the store", tokens.rotates)
+	}
+
+	users.setRole(created.ID, model.RoleUser)
+	rotated, err := auth.Refresh(ctx, pair.RefreshToken)
+	if err != nil {
+		t.Fatalf("Refresh after the role was put back: %v", err)
+	}
+	claims := decodeAccessToken(t, rotated.AccessToken)
+	if !model.HasScope(claims.Scope, model.ScopeOrdersWrite) || !model.HasScope(claims.Scope, model.ScopeAccountsRead) {
+		t.Errorf("rotated scopes = %v, want the role's scopes", claims.Scope)
+	}
+}
+
+// TestRefreshRefusesSuspendedBeforeRotating pins the order of operations: the row
+// is read first, so a suspended user neither obtains an access token nor loses the
+// refresh token they will need once they are active again.
+func TestRefreshRefusesSuspendedBeforeRotating(t *testing.T) {
+	setKeys(t)
+	users, tokens := newFakeUsers(), newFakeTokens()
+	auth := NewAuth(users, tokens)
+	ctx := context.Background()
+
+	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	pair, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	held := tokens.current(created.ID)
+
+	users.setStatus(created.ID, model.StatusSuspended)
+	if _, err := auth.Refresh(ctx, pair.RefreshToken); !is(err, ErrUserSuspended) {
+		t.Errorf("Refresh while suspended = %v, want ErrUserSuspended", err)
+	}
+	if tokens.current(created.ID) != held {
+		t.Error("a refused rotation rotated the user's refresh token")
+	}
+	if tokens.rotates != 0 {
+		t.Errorf("rotations = %d, want the refused attempt never to reach the store", tokens.rotates)
+	}
+
+	// Back to active, the same token still works: the suspension was a refusal,
+	// not a revocation.
+	users.setStatus(created.ID, model.StatusActive)
+	if _, err := auth.Refresh(ctx, pair.RefreshToken); err != nil {
+		t.Errorf("Refresh after reactivation = %v, want success", err)
+	}
+}
+
+// TestRefreshForDeletedUserAnswersLikeAStaleToken: a user row that is gone cannot
+// be distinguished from a token that was never stored, so neither leaks which one
+// it was.
+func TestRefreshForDeletedUserAnswersLikeAStaleToken(t *testing.T) {
+	setKeys(t)
+	users, tokens := newFakeUsers(), newFakeTokens()
+	auth := NewAuth(users, tokens)
+	ctx := context.Background()
+
+	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	pair, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := NewUsers(users, tokens).Delete(ctx, created.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, err := auth.Refresh(ctx, pair.RefreshToken); !is(err, ErrRefreshTokenInvalid) {
+		t.Errorf("Refresh for a deleted user = %v, want ErrRefreshTokenInvalid", err)
 	}
 }

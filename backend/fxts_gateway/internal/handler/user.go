@@ -29,8 +29,11 @@ func NewUserHandler(users UserService, auth AuthService) *UserHandler {
 // currentUser turns an Authorization header into a user id, answering the
 // request itself when the token is missing, expired or not an access token.
 // There is no middleware: the bearer check lives in internal/service.
+//
+// The /users endpoints ignore the scope claim on purpose: they answer the caller
+// about themselves, which is what any logged-in user is entitled to do.
 func (h *UserHandler) currentUser(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
-	id, err := h.auth.VerifyAccessToken(r.Header.Get("Authorization"))
+	id, _, err := h.auth.VerifyAccessToken(r.Header.Get("Authorization"))
 	if err != nil {
 		respondServiceErr(w, r, err)
 		return uuid.UUID{}, false

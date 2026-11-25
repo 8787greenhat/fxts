@@ -71,10 +71,17 @@ func (u *Users) UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash s
 	return nil
 }
 
-// Delete removes the row; refresh_tokens cascades with it.
+// Delete removes the row; refresh_tokens cascades with it. account_bindings does
+// not: its foreign key is RESTRICT, so a user who still owns accounts is refused
+// rather than unbound. Money state lives in fxts_trading's database, and a cascade
+// here would leave that row owned by nobody with no way to find it again.
 func (u *Users) Delete(ctx context.Context, id uuid.UUID) error {
 	tag, err := u.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id.String())
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return ErrUserHasAccounts
+		}
 		return err
 	}
 	if tag.RowsAffected() == 0 {

@@ -6,6 +6,7 @@ import (
 	"uuid"
 
 	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/service"
 )
 
 // AuthService is what the auth handlers need from internal/service. The token
@@ -14,7 +15,32 @@ type AuthService interface {
 	Login(ctx context.Context, cred model.Credential) (model.TokenPair, error)
 	Refresh(ctx context.Context, refreshToken string) (model.TokenPair, error)
 	Logout(ctx context.Context, refreshToken string) error
-	VerifyAccessToken(header string) (uuid.UUID, error)
+
+	// VerifyAccessToken reports the caller's user id and the scopes its token was
+	// signed with. The auth endpoints themselves do not need the scopes: they
+	// verify a token they issued, which is a claim about the token, not about a
+	// permission. See docs/adr/0004.
+	VerifyAccessToken(header string) (uuid.UUID, []string, error)
+}
+
+// requireScope resolves the Authorization header and checks one scope. Every
+// scoped endpoint begins with it, so the check that decides access is one line and
+// cannot be left out by accident. A valid token without the scope is 403, not 401:
+// the token is fine, the caller just is not allowed to do this.
+//
+// What the scope promised is as of issue time; the user's live status and role are
+// read from the row by the service that answers the request.
+func requireScope(w http.ResponseWriter, r *http.Request, auth AuthService, want string) (uuid.UUID, bool) {
+	userID, scopes, err := auth.VerifyAccessToken(r.Header.Get("Authorization"))
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return uuid.UUID{}, false
+	}
+	if !model.HasScope(scopes, want) {
+		respondServiceErr(w, r, service.ErrScopeMissing)
+		return uuid.UUID{}, false
+	}
+	return userID, true
 }
 
 type AuthHandler struct {
