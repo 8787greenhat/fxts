@@ -48,7 +48,8 @@ func TestTradingRoutesAskForTheirScope(t *testing.T) {
 func TestTradingRoutesRequireBearer(t *testing.T) {
 	auth := &stubAuth{verifyErr: service.ErrMissingAuthorization}
 	orders := &stubOrders{result: model.OrderResult{OrderID: "o", Status: "pending"}}
-	api := &api{auth: auth, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+	api := newAPI(auth, &stubUsers{})
+	api.orders = orders
 
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/accounts", ""},
@@ -152,7 +153,8 @@ func TestOrderSubmitDecodesBothActions(t *testing.T) {
 		{"close", `{"action":"close","account_id":"` + accountID.String() + `","order_id":"` + orderID.String() + `"}`, model.ActionClose, true},
 	} {
 		orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}
-		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+		api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+		api.orders = orders
 
 		if code, _, _ := api.call(t, http.MethodPost, "/orders", "tok", jsonType, tc.body); code != http.StatusAccepted {
 			t.Fatalf("%s: status = %d, want 202", tc.name, code)
@@ -195,7 +197,8 @@ func TestOrderSubmitRejectsUnknownFields(t *testing.T) {
 func TestRenameOnlyTakesAliasAndID(t *testing.T) {
 	accountID := uuid.New()
 	accounts := &stubAccounts{account: model.AccountResponse{AccountID: accountID.String(), Alias: "Main", Status: model.AccountActive, Provisioned: true}}
-	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+	api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+	api.accounts = accounts
 
 	code, errCode, _ := api.call(t, http.MethodPut, "/accounts", "tok", jsonType, `{"account_id":"`+accountID.String()+`","alias":"Main"}`)
 	if code != http.StatusOK {
@@ -218,7 +221,8 @@ func TestRenameOnlyTakesAliasAndID(t *testing.T) {
 
 func TestAccountsListQuery(t *testing.T) {
 	accounts := &stubAccounts{}
-	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+	api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+	api.accounts = accounts
 
 	for _, tc := range []struct {
 		query   string
@@ -277,7 +281,8 @@ func TestOrdersQueryBecomesAFilter(t *testing.T) {
 		{"cursor that is not a cursor", "?cursor=not-a-cursor", service.OrderFilter{}, "cursor"},
 	} {
 		orders := &stubOrders{page: model.OrderPage{Items: []model.OrderResponse{}}}
-		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+		api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+		api.orders = orders
 
 		code, errCode, message := api.call(t, http.MethodGet, "/orders"+tc.query, "tok", "", "")
 		if tc.wantErr != "" {
@@ -321,7 +326,8 @@ func TestOrderSubmitRefusesWithoutPublishing(t *testing.T) {
 		{"a symbol on a close", `{"action":"close","account_id":"` + idText + `","order_id":"` + orderText + `","symbol":"EURUSD"}`, "symbol"},
 	} {
 		orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}
-		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+		api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+		api.orders = orders
 
 		code, errCode, message := api.call(t, http.MethodPost, "/orders", "tok", jsonType, tc.body)
 		if code != http.StatusUnprocessableEntity || errCode != "validation_failed" {
@@ -342,7 +348,8 @@ func TestOrderSubmitRefusesWithoutPublishing(t *testing.T) {
 func TestOrderSubmitHandsDownTheNormalizedBody(t *testing.T) {
 	accountID := uuid.New()
 	orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}
-	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+	api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+	api.orders = orders
 
 	body := `{"action":"PLACE","account_id":"` + accountID.String() + `","symbol":"EURUSD","side":"SELL","amount":25}`
 	if code, errCode, _ := api.call(t, http.MethodPost, "/orders", "tok", jsonType, body); code != http.StatusAccepted {
@@ -367,7 +374,8 @@ func TestRenameRefusesWithoutWriting(t *testing.T) {
 		{"no account", `{"alias":"Nameless"}`, "account_id"},
 	} {
 		accounts := &stubAccounts{account: model.AccountResponse{AccountID: accountID.String()}}
-		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+		api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+		api.accounts = accounts
 
 		code, errCode, message := api.call(t, http.MethodPut, "/accounts", "tok", jsonType, tc.body)
 		if code != http.StatusUnprocessableEntity || errCode != "validation_failed" {
@@ -384,7 +392,8 @@ func TestRenameRefusesWithoutWriting(t *testing.T) {
 	// Surrounding whitespace is not part of the name, and the case the user typed is
 	// kept: the service is handed the label to store, already trimmed.
 	accounts := &stubAccounts{account: model.AccountResponse{AccountID: accountID.String()}}
-	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+	api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+	api.accounts = accounts
 	if code, errCode, _ := api.call(t, http.MethodPut, "/accounts", "tok", jsonType,
 		`{"account_id":"`+accountID.String()+`","alias":"  My Desk  "}`); code != http.StatusOK {
 		t.Fatalf("a legal alias = %d %s, want 200", code, errCode)
@@ -418,7 +427,9 @@ func TestOrdersPageBody(t *testing.T) {
 
 // TestTradingErrorMapping covers the codes the trading endpoints can answer. Each
 // is produced through the endpoint that reports it, so the table also pins which
-// service error is reachable from which route.
+// service error is reachable from which route. `429` is absent on purpose: no
+// service error produces it, because the rate limit answers in the handler before
+// the service is reached — see ratelimit_test.go.
 func TestTradingErrorMapping(t *testing.T) {
 	// ids that are actually ids: a request naming none is refused at the edge, so
 	// these bodies carry a real one and the service's answer is what the response is
@@ -438,7 +449,6 @@ func TestTradingErrorMapping(t *testing.T) {
 		{service.ErrAliasTaken, http.MethodPut, "/accounts", `{"account_id":"11111111-1111-1111-1111-111111111111","alias":"main"}`, http.StatusConflict, "alias_taken"},
 		{service.ErrAccountBound, http.MethodPut, "/accounts", `{"account_id":"11111111-1111-1111-1111-111111111111","alias":"main"}`, http.StatusConflict, "account_bound"},
 		{service.ErrUserSuspended, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusForbidden, "user_suspended"},
-		{service.ErrTooManyRequests, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusTooManyRequests, "too_many_requests"},
 		{service.ErrTradingDown, http.MethodGet, "/accounts", "", http.StatusServiceUnavailable, "trading_unavailable"},
 		{service.ErrTradingDown, http.MethodGet, "/orders", "", http.StatusServiceUnavailable, "trading_unavailable"},
 		{service.ErrPublishFailed, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusServiceUnavailable, "order_publish_failed"},
@@ -448,7 +458,8 @@ func TestTradingErrorMapping(t *testing.T) {
 	for _, tc := range tests {
 		accounts := &stubAccounts{listErr: tc.err, rename: tc.err}
 		orders := &stubOrders{list: tc.err, submit: tc.err}
-		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: orders}
+		api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
+		api.accounts, api.orders = accounts, orders
 
 		code, errCode, message := api.call(t, tc.method, tc.path, "tok", jsonType, tc.body)
 		if code != tc.wantCode || errCode != tc.wantText {

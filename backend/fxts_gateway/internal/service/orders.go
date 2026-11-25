@@ -18,18 +18,21 @@ import (
 // fxts_trading has recorded. Ownership is decided here — trading's rows carry no
 // identity — and every write is a command on a topic rather than a database
 // write. See docs/adr/0002 and docs/adr/0003.
+//
+// Rate limiting is not one of its concerns: the handler refuses an over-limit
+// request before it calls Submit, so a command that arrives here is one that has
+// already been given permission to publish.
 type Orders struct {
 	bindings bindingStore
 	trading  tradingReader
 	commands *commandPublisher
 	topic    string
-	limiter  *rateLimiter
 }
 
 // NewOrders wires the order service. orderTopic is required: an endpoint that
 // cannot publish is worse than no endpoint, so this refuses rather than deferring
 // the mistake to a request.
-func NewOrders(bindings bindingStore, trading tradingReader, pub publisher, orderTopic string, perUserPerSec int) (*Orders, error) {
+func NewOrders(bindings bindingStore, trading tradingReader, pub publisher, orderTopic string) (*Orders, error) {
 	if orderTopic == "" {
 		return nil, fmt.Errorf("service: an order topic is required")
 	}
@@ -41,7 +44,6 @@ func NewOrders(bindings bindingStore, trading tradingReader, pub publisher, orde
 		trading:  trading,
 		commands: newCommandPublisher(pub, nil),
 		topic:    orderTopic,
-		limiter:  newRateLimiter(perUserPerSec, nil),
 	}, nil
 }
 
@@ -138,13 +140,10 @@ func (s *Orders) List(ctx context.Context, userID uuid.UUID, filter OrderFilter)
 // trading's to record. The status is "pending" for that reason — see docs/adr/0003.
 //
 // Which fields the body had to carry, and what action it named, is decided at the
-// edge before this is called (see internal/handler/validate.go). What only this
-// service can decide is who owns the account.
+// edge before this is called (see internal/handler/validate.go). The caller's rate
+// limit is spent there as well, so what reaches this method is a command that had
+// permission to publish. What only this service can decide is who owns the account.
 func (s *Orders) Submit(ctx context.Context, userID uuid.UUID, req model.OrderCommandRequest) (model.OrderResult, error) {
-	if !s.limiter.allow(userID) {
-		return model.OrderResult{}, ErrTooManyRequests
-	}
-
 	// Ownership and provenance both come from the binding join, read now: a user
 	// suspended or demoted since their token was signed changes what this command
 	// says about itself.

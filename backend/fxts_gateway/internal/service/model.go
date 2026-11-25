@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"sync"
 	"time"
 	"uuid"
 
@@ -78,27 +77,4 @@ type command struct {
 type commandPublisher struct {
 	pub   publisher
 	clock func() time.Time
-}
-
-// rateLimiter is a token bucket per user on order commands. It lives in memory on
-// purpose: this is a guard against one runaway client, not a quota the service has
-// to enforce across instances. A second gateway instance doubles what one user can
-// publish, and that is the honest trade — the alternative is a database write on
-// every request, which turns a rate limiter into the thing that limits throughput.
-// See docs/TODO.md for the shared-limiter option.
-type rateLimiter struct {
-	perSecond float64
-	burst     int
-
-	mu      sync.Mutex
-	buckets map[uuid.UUID]*bucket
-	now     func() time.Time
-}
-
-// bucket is one user's tokens and when they were last counted. Refills happen on
-// touch rather than on a timer: there is no worker, and nothing to sweep when a
-// user stops sending.
-type bucket struct {
-	tokens float64
-	seen   time.Time
 }

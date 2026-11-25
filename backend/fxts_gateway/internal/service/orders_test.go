@@ -13,11 +13,12 @@ import (
 	"fxts_gateway/internal/repo"
 )
 
-// newOrderService wires Orders against the in-memory seams, with the rate limit
-// wide enough that a test has to ask for the limit to hit it.
+// newOrderService wires Orders against the in-memory seams. Rate limiting is not
+// here: the handler refuses an over-limit request before it calls Submit, so what
+// this service sees is always a command that was allowed to publish.
 func newOrderService() (*Orders, *fakeBindings, *fakeTrading, *fakePublisher) {
 	bindings, trading, pub := newFakeBindings(), newFakeTrading(), &fakePublisher{}
-	orders, err := NewOrders(bindings, trading, pub, "fx.orders", 100)
+	orders, err := NewOrders(bindings, trading, pub, "fx.orders")
 	if err != nil {
 		panic("NewOrders: " + err.Error())
 	}
@@ -216,34 +217,6 @@ func TestSubmitPublishFailureIsTheOneErrorAClientCanActOn(t *testing.T) {
 	}
 }
 
-// TestSubmitIsRateLimitedPerUser: one runaway client cannot fill the topic, and
-// another user is unaffected by their ceiling.
-func TestSubmitIsRateLimitedPerUser(t *testing.T) {
-	userA, userB, accountA, accountB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	bindings, trading, pub := newFakeBindings(), newFakeTrading(), &fakePublisher{}
-	orders, err := NewOrders(bindings, trading, pub, "fx.orders", 2)
-	if err != nil {
-		t.Fatalf("NewOrders: %v", err)
-	}
-	bindings.add(accountA, userA, "A", time.Now())
-	bindings.add(accountB, userB, "B", time.Now())
-
-	for i := 0; i < 2; i++ {
-		if _, err := orders.Submit(context.Background(), userA, place(accountA)); err != nil {
-			t.Fatalf("Submit %d: %v", i, err)
-		}
-	}
-	if _, err := orders.Submit(context.Background(), userA, place(accountA)); !is(err, ErrTooManyRequests) {
-		t.Errorf("third Submit for the same user = %v, want ErrTooManyRequests", err)
-	}
-	if _, err := orders.Submit(context.Background(), userB, place(accountB)); err != nil {
-		t.Errorf("another user's Submit = %v, want success while the first is limited", err)
-	}
-	if len(pub.sent) != 3 {
-		t.Errorf("%d commands published, want the refused one never to reach the topic", len(pub.sent))
-	}
-}
-
 // TestSubmitSpellsTheAPIsWordsForTheTopic: the handler hands down the API's own
 // vocabulary, and translating it into fxts_trading's is this service's job at the
 // seam (see docs/API.md). What comes back is the order id this service minted and the
@@ -427,10 +400,10 @@ func TestSubmitEveryAttemptGetsAFreshCommandID(t *testing.T) {
 func TestNewOrdersRequiresItsSeam(t *testing.T) {
 	bindings, trading := newFakeBindings(), newFakeTrading()
 
-	if _, err := NewOrders(bindings, trading, &fakePublisher{}, "", 5); err == nil {
+	if _, err := NewOrders(bindings, trading, &fakePublisher{}, ""); err == nil {
 		t.Error("NewOrders with no topic accepted, want an error: an endpoint that cannot publish is worse than no endpoint")
 	}
-	if _, err := NewOrders(bindings, trading, nil, "fx.orders", 5); err == nil {
+	if _, err := NewOrders(bindings, trading, nil, "fx.orders"); err == nil {
 		t.Error("NewOrders with no publisher accepted, want an error")
 	}
 }

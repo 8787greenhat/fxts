@@ -163,10 +163,24 @@ type api struct {
 	users    *stubUsers
 	accounts *stubAccounts
 	orders   *stubOrders
+	limiter  *RateLimiter
 }
 
+// orderRateTest is the ceiling newAPI wires in for tests that are not about rate
+// limiting: high enough that no other test hits it by accident. A test that is about
+// the limit replaces it — see ratelimit_test.go.
+const orderRateTest = 100
+
+// newAPI builds the api with every seam present. The limiter is part of that:
+// POST /orders spends it, so an api without one would not be the router main builds.
 func newAPI(auth *stubAuth, users *stubUsers) *api {
-	return &api{auth: auth, users: users, accounts: &stubAccounts{}, orders: &stubOrders{}}
+	return &api{
+		auth:     auth,
+		users:    users,
+		accounts: &stubAccounts{},
+		orders:   &stubOrders{},
+		limiter:  NewRateLimiter(orderRateTest, nil),
+	}
 }
 
 func (a *api) router() http.Handler {
@@ -174,7 +188,7 @@ func (a *api) router() http.Handler {
 		NewAuthHandler(a.auth),
 		NewUserHandler(a.users, a.auth),
 		NewAccountHandler(a.accounts, a.auth),
-		NewOrderHandler(a.orders, a.auth),
+		NewOrderHandler(a.orders, a.auth, a.limiter),
 	))
 }
 

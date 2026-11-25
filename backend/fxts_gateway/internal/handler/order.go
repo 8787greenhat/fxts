@@ -18,13 +18,18 @@ type OrderService interface {
 // OrderHandler answers GET /orders and POST /orders. POST is one endpoint with an
 // action field rather than two routes, so a client cannot reach a path the gateway
 // has no rule for.
+//
+// limiter is required, and it bounds POST /orders only. A read costs this service a
+// query; a write costs fxts_trading a command with money behind it, which is why
+// only the write has a ceiling here and why nginx covers the reads (docs/TODO.md).
 type OrderHandler struct {
-	orders OrderService
-	auth   AuthService
+	orders  OrderService
+	auth    AuthService
+	limiter *RateLimiter
 }
 
-func NewOrderHandler(orders OrderService, auth AuthService) *OrderHandler {
-	return &OrderHandler{orders: orders, auth: auth}
+func NewOrderHandler(orders OrderService, auth AuthService, limiter *RateLimiter) *OrderHandler {
+	return &OrderHandler{orders: orders, auth: auth, limiter: limiter}
 }
 
 // List reads one page of the caller's orders, newest first, narrowed by the query
@@ -91,13 +96,24 @@ func (h *OrderHandler) List(w http.ResponseWriter, r *http.Request) {
 // read nothing back, and the wire's idempotency key is not something a client
 // retries with. See docs/adr/0003.
 //
+// The rate limit is spent first, right after the token is verified: the caller has
+// to be known to spend their own ceiling rather than an anonymous one, and from
+// there nothing else runs — no body decode, no validation, no trading read, no
+// publish. A command that is over the limit is one fxts_trading never sees, which is
+// the whole point.
+//
 // Which action the body names, and only the fields that action needs, is settled
-// here before the service is asked — an order nobody can place is not worth a
+// next, also before the service is asked — an order nobody can place is not worth a
 // publish, and a body that mixes the two shapes is a client mistake the caller
 // should hear about rather than a command trading half-understands.
 func (h *OrderHandler) Submit(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireScope(w, r, h.auth, model.ScopeOrdersWrite)
 	if !ok {
+		return
+	}
+
+	if !h.limiter.allow(userID) {
+		respondTooManyRequests(w)
 		return
 	}
 

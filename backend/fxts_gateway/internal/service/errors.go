@@ -37,12 +37,11 @@ var (
 	// for those). The handler answers it as a validation failure all the same.
 	ErrCursorInvalid = errors.New("cursor is not a valid cursor")
 
-	ErrAliasTaken      = errors.New("alias already taken for this user")
-	ErrAccountsExist   = errors.New("this user still has accounts")
-	ErrAccountBound    = errors.New("account is already bound")
-	ErrTradingDown     = errors.New("the trading database is not reachable")
-	ErrPublishFailed   = errors.New("the command could not be published")
-	ErrTooManyRequests = errors.New("order commands are rate limited")
+	ErrAliasTaken    = errors.New("alias already taken for this user")
+	ErrAccountsExist = errors.New("this user still has accounts")
+	ErrAccountBound  = errors.New("account is already bound")
+	ErrTradingDown   = errors.New("the trading database is not reachable")
+	ErrPublishFailed = errors.New("the command could not be published")
 
 	// ErrRoleUnknown is a bug, not a client mistake: the users table's CHECK
 	// constraint only stores 'user' and 'admin'.

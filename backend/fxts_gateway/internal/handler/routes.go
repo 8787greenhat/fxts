@@ -4,8 +4,9 @@ import "net/http"
 
 // Routes registers every endpoint, with no path prefix. Rate limiting for
 // POST /auth/login and POST /users is delegated to nginx — see docs/TODO.md;
-// POST /orders is limited in-process, per user, because a runaway client there
-// publishes commands another service executes rather than merely querying.
+// POST /orders is limited in-process, per user, by the handler itself before it
+// calls internal/service, because a runaway client there publishes commands another
+// service executes rather than merely querying.
 func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 

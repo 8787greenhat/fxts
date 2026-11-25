@@ -322,7 +322,9 @@ landing in a dead-letter queue.
 that account. Both answer `404` — `account_not_found` and `order_not_found` — for
 either "not yours" or "does not exist", so ids cannot be enumerated here. A suspended
 user is `403 user_suspended`, and more than `ORDER_RATE_PER_USER_PER_SEC` commands in
-one second is `429 too_many_requests`.
+one second is `429 too_many_requests`. That refusal is the HTTP layer's own: it is
+decided after the token is verified and before the body is read, so an over-limit
+command is never validated, never read against `fxts_trading`, and never published.
 
 What leaves the gateway is one command envelope, published to `TOPIC_ORDERS` keyed by
 `account_id`, with `source` set from the caller's role:
@@ -392,7 +394,7 @@ one envelope:
 | `409`  | `accounts_exist`        | `DELETE /users/me` while accounts are still bound                |
 | `409`  | `account_bound`         | That id is already bound — `cmd/accountctl` only                 |
 | `422`  | `validation_failed`     | A field failed its rule; the message names it, nothing was read  |
-| `429`  | `too_many_requests`     | Over `ORDER_RATE_PER_USER_PER_SEC` commands in one second        |
+| `429`  | `too_many_requests`     | Over `ORDER_RATE_PER_USER_PER_SEC` a second; nothing published   |
 | `500`  | `internal_error`        | Something the client cannot act on; the detail goes to logs      |
 | `503`  | `trading_unavailable`   | `fxts_trading`'s database could not be read                      |
 | `503`  | `order_publish_failed`  | The order command could not be published                         |

@@ -48,7 +48,9 @@ func respondError(w http.ResponseWriter, status int, code, message string) {
 
 // respondServiceErr maps a failure onto a status and a code: a validation error this
 // package raised, or an error internal/service returned. Anything unrecognized is an
-// internal error: the detail goes to the logs, not to the client.
+// internal error: the detail goes to the logs, not to the client. The one failure a
+// request can hit without reaching the service is the rate limit, and that answers
+// through respondTooManyRequests rather than here.
 func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *ValidationError
 
@@ -94,8 +96,6 @@ func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
 		respondError(w, http.StatusServiceUnavailable, "trading_unavailable", "the trading database is not reachable")
 	case errors.Is(err, service.ErrPublishFailed):
 		respondError(w, http.StatusServiceUnavailable, "order_publish_failed", "the order command could not be published")
-	case errors.Is(err, service.ErrTooManyRequests):
-		respondError(w, http.StatusTooManyRequests, "too_many_requests", "too many order commands for this user")
 	default:
 		logger.L.Error("handler: request failed", "path", r.URL.Path, "error", err.Error())
 		respondError(w, http.StatusInternalServerError, "internal_error", "internal error")

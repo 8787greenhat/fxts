@@ -131,11 +131,13 @@ login costs a bcrypt comparison, and signup costs one too. Nginx is the right
 place because it is the only thing that sees a client address, and the gateway
 deliberately does not read `X-Forwarded-For`.
 
-`POST /orders` is limited here instead, per user, by
-`ORDER_RATE_PER_USER_PER_SEC` (default 5). A runaway client on that endpoint is not
-costing this service CPU — it is publishing commands another service executes with
-money behind them, and nginx cannot tell which user a token belongs to. The
-limiter is in-process, so its ceiling is per instance rather than per deployment;
+`POST /orders` is limited here instead, per user, by `internal/handler`: the bucket
+is spent as soon as the token is verified, so an over-limit request is refused before
+its body is decoded and nothing reaches `fxts_trading`.
+`ORDER_RATE_PER_USER_PER_SEC` (default 5) sets the ceiling. A runaway client on that
+endpoint is not costing this service CPU — it is publishing commands another service
+executes with money behind them, and nginx cannot tell which user a token belongs to.
+The limiter is in-process, so its ceiling is per instance rather than per deployment;
 a multi-instance gateway needs a shared counter to make the number mean anything.
 
 Until nginx limits login, it remains a cheap CPU-amplification target: a handful of

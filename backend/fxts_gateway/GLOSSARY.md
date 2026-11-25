@@ -72,6 +72,12 @@ from it rather than invented.
 **Publish** — send one command and wait for the broker's ack. At most once from
 this process: no retry, no outbox, nothing stored (`docs/adr/0003`).
 
+**Rate limit** — one user's ceiling on `POST /orders`, `ORDER_RATE_PER_USER_PER_SEC`
+commands a second with a burst of the same size. A token bucket in memory, held by
+`internal/handler` and spent before the request reaches `internal/service`: what a
+refusal guarantees is that nothing was published. Per gateway instance, not per
+deployment (`docs/TODO.md`).
+
 **Command id** — a fresh UUIDv7 per publish attempt, logged once and never stored
 or returned. Trading's idempotency key is the payload's natural key
 (`order_id`/`close_id`), not this, so a client that never received its `202` has

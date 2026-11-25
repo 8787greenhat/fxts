@@ -59,7 +59,7 @@ code:
 ```
 cmd/server/         entrypoint: config, two databases, broker probe, routes, purge worker
 cmd/accountctl/     provisions a trading account: binding, alias, CREATE_ACCOUNT, verify
-internal/handler/   HTTP surface: decode, the field rules, one error envelope
+internal/handler/   HTTP surface: decode, the field rules, one error envelope, per-user order limit
 internal/service/   what only a read can decide, with no http types in sight
 internal/repo/      Postgres: two pools, schema.sql, users, refresh tokens, bindings, views
 internal/broker/    publishing: Kafka/Redpanda or Pulsar, chosen by MQ_KIND
@@ -180,9 +180,10 @@ no linter config, no Makefile.
 Nginx terminates TLS and forwards plain HTTP; the gateway binds `0.0.0.0:8080`
 by default and never reads `X-Forwarded-*`. Rate limiting for login and signup
 belongs in nginx, which is the only thing that can see a client address;
-`POST /orders` is limited in-process per user, because a runaway client there
-publishes commands another service executes. SIGINT and SIGTERM drain in-flight
-requests for up to ten seconds, which is how podman stops a container.
+`POST /orders` is limited in-process per user by `internal/handler`, which refuses
+an over-limit request before the order service is reached, because a runaway client
+there publishes commands another service executes. SIGINT and SIGTERM drain
+in-flight requests for up to ten seconds, which is how podman stops a container.
 
 Two clocks matter. `fxts_trading` rejects a command older than 30 seconds or stamped
 more than 5 seconds ahead, so the host publishing them needs NTP. The gateway's own

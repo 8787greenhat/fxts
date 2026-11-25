@@ -66,7 +66,8 @@ var (
 	TradingDatabaseURL string
 	TradingDBMaxConns  int
 
-	// OrderRatePerUserPerSec is the per-user ceiling on POST /orders.
+	// OrderRatePerUserPerSec is the per-user ceiling on POST /orders, enforced by
+	// internal/handler before the request reaches the order service.
 	OrderRatePerUserPerSec int
 )
 

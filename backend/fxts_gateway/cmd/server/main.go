@@ -94,7 +94,7 @@ func run() error {
 	authService := service.NewAuth(users, tokens)
 	userService := service.NewUsers(users, tokens)
 	accountService := service.NewAccounts(bindings, reader)
-	orderService, err := service.NewOrders(bindings, reader, producer, orderTopic, config.OrderRatePerUserPerSec)
+	orderService, err := service.NewOrders(bindings, reader, producer, orderTopic)
 	if err != nil {
 		return err
 	}
@@ -103,7 +103,9 @@ func run() error {
 		handler.NewAuthHandler(authService),
 		handler.NewUserHandler(userService, authService),
 		handler.NewAccountHandler(accountService, authService),
-		handler.NewOrderHandler(orderService, authService),
+		// The order ceiling belongs to the HTTP layer: an over-limit POST /orders is
+		// refused here, before the request reaches the service that would publish it.
+		handler.NewOrderHandler(orderService, authService, handler.NewRateLimiter(config.OrderRatePerUserPerSec, nil)),
 	)
 	logger.L.Info("server: publishing order commands", "kind", config.MQKind, "topic", orderTopic)
 
