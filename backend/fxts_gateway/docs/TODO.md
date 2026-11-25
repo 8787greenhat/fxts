@@ -1,8 +1,28 @@
 # Deliberately not built yet
 
-This release is a vertical slice: accounts, a token pair, and the rules that make
-them safe. Everything below was left out on purpose, and each entry says what to
-do instead when it is needed.
+This release is a vertical slice: accounts, a token pair, the rules that make them
+safe, and a read path and a publish path into `fxts_trading`. Everything below was
+left out on purpose, and each entry says what to do instead when it is needed.
+
+## What happened to an order
+
+`POST /orders` publishes and answers `pending`. Nothing comes back: the gateway
+publishes only, so an order that `fxts_trading` rejected — `INSUFFICIENT_QUOTA`,
+`NO_QUOTE`, `QUOTE_STALE`, `ACCOUNT_DELETED` — is indistinguishable from one that was
+never consumed. Both look like "no such order in `GET /orders`".
+
+The answer is a consumer for `fx.trades`, which already carries those rejections,
+and then a decision about where to keep the outcome:
+
+- **a gateway-side store** of submitted commands, so `GET /orders` can report a
+  status for an order trading never opened. That is a second copy of trading's state
+  with a staleness window, and it needs a retention rule.
+- **a rejection endpoint** that reads the status stream and reports it without
+  storing order state — less to keep true, and it cannot answer "what happened to the
+  order I placed an hour ago" once the event ages out.
+
+Until one exists, the only record of a publish is the `info` log line described in
+`docs/AUTH.md`, and `docs/adr/0003` is the reason the response says nothing more.
 
 ## Refresh-token replay detection
 
@@ -58,6 +78,52 @@ users, suspending and unsuspending, and promoting or demoting — plus the
 authorization check that only an `admin` may call them, which this release has no
 mechanism for beyond the role column.
 
+Provisioning an account is the same shape: `cmd/accountctl` is an operator's
+command, and the admin endpoint that would wrap it needs that same missing check.
+What it would call already exists in `service.Provisioner`, which is why the script
+is not a wrapper around HTTP.
+
+## Deleting a trading account
+
+There is no way to close one. `fxts_trading` has no `DELETE_ACCOUNT` command, so an
+account the gateway stopped binding would still hold balance and quota over there,
+with nobody to report it to. That is why `account_bindings.user_id` is
+`ON DELETE RESTRICT` and `DELETE /users/me` answers `409 accounts_exist` instead of
+deleting a user out from under their positions.
+
+The flow needs three things at once: a `DELETE_ACCOUNT` command in `fxts_trading`
+that refuses while positions are open, an unbind path in this service, and a decision
+about what happens to the order history — `GET /orders` covers deleted accounts
+today, and dropping the binding would drop that history with it.
+
+## Correlating a published command
+
+`command_id` is minted per publish attempt, logged once, and never stored, so
+"what did this user publish at 14:03?" is a log search. A small table
+(`command_id`, `user_id`, `account_id`, `order_id`, `command_type`, `created_at`)
+would make it a query, and would be the natural place to hang the `fx.trades`
+consumer above: the correlation is exactly what a status event has to be matched
+against. It is not here because nothing can fill it in with a result yet
+(`docs/adr/0003`).
+
+## Audit trail
+
+Nothing records who changed what. `PUT /accounts` overwrites `alias` and leaves
+`updated_at`; there is no rename history, so "this account was called X until
+Tuesday" is unrecoverable. An append-only audit table — actor, action, target,
+before, after, at — would cover renames, password changes, suspensions and
+provisioning in one mechanism, and is deliberately not approximated with log lines
+nobody can query.
+
+## Metrics
+
+`fxts_trading` exposes `/metrics`; this service exposes nothing, so publish
+failures, rate-limit rejections and trading-read latency are only visible as log
+lines. The counters worth having are publishes by command type and outcome,
+`429`/`403`/`503` counts per endpoint, and the two database pools' in-use
+connections — including the read-only one, whose 20-connection ceiling on the
+`fxts_gateway` role is the limit most likely to be hit first.
+
 ## Rate limiting
 
 `POST /auth/login` and `POST /users` are the two endpoints worth limiting: a
@@ -65,7 +131,14 @@ login costs a bcrypt comparison, and signup costs one too. Nginx is the right
 place because it is the only thing that sees a client address, and the gateway
 deliberately does not read `X-Forwarded-For`.
 
-Until that exists, login is a cheap CPU-amplification target: a handful of
+`POST /orders` is limited here instead, per user, by
+`ORDER_RATE_PER_USER_PER_SEC` (default 5). A runaway client on that endpoint is not
+costing this service CPU — it is publishing commands another service executes with
+money behind them, and nginx cannot tell which user a token belongs to. The
+limiter is in-process, so its ceiling is per instance rather than per deployment;
+a multi-instance gateway needs a shared counter to make the number mean anything.
+
+Until nginx limits login, it remains a cheap CPU-amplification target: a handful of
 requests per second costs the bcrypt budget of the whole pool ceiling.
 `DB_MAX_CONNS` bounds database pressure but not CPU.
 
@@ -107,9 +180,17 @@ warning line. A first-run admin password handed out on startup, or an explicit
 ## Testing
 
 The service and HTTP layers are covered against in-memory fakes, and the
-repository is covered against a real Postgres when `DATABASE_URL` is set. Not
-covered:
+repository is covered against real databases when the DSNs are set: `DATABASE_URL`
+for this service's own tables, and `TRADING_DATABASE_URL` plus
+`TRADING_DATABASE_URL_ADMIN` for `internal/repo/views_test.go`, which seeds
+`fxts_trading` as its owner and reads the result back as `fxts_gateway`. Without
+those, the view tests skip rather than pretend. Not covered:
 
+- publishing through a real broker. `internal/broker` is checked at compile time and
+  by its topic probe; no test connects to Kafka or Pulsar, so a driver regression
+  only shows up when the server's startup probe runs,
+- `cmd/accountctl`, including the alias collision that must abort before the
+  publish, and the wait for `gateway_accounts` to appear,
 - end-to-end tests against the running server (today that is the manual curl
   sequence in `docs/API.md`),
 - the graceful-shutdown path,

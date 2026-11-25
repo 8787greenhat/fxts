@@ -1,13 +1,17 @@
 # Database
 
-One Postgres 17 instance, two tables, one DDL file. `internal/repo/schema.sql`
-is embedded into the binary and applied at every startup, so a fresh database is
-ready the first time the process connects and a restart is a no-op. Every
-statement is idempotent: `CREATE TABLE IF NOT EXISTS` and
+One Postgres 17 instance of this service's own, three tables, one DDL file.
+`internal/repo/schema.sql` is embedded into the binary and applied at every startup, so
+a fresh database is ready the first time the process connects and a restart is a no-op.
+Every statement is idempotent: `CREATE TABLE IF NOT EXISTS` and
 `CREATE UNIQUE INDEX IF NOT EXISTS`.
 
-There is no migration tool yet. `docs/TODO.md` covers what happens the first time
-a column has to change.
+There is no migration tool yet. `docs/TODO.md` covers what happens the first time a
+column has to change.
+
+The gateway also **reads a second database**: `fxts_trading`'s, through three views, as
+a role that can write nothing. That pool is `TRADING_DATABASE_URL` and it has its own
+section below; nothing in this file's DDL touches it.
 
 ## users
 
@@ -95,11 +99,59 @@ the purge off and logs a warning at startup. There is no index on `expires_at`:
 with one row per user the table is bounded by account count, so a sequential
 scan is the cheaper plan.
 
+## account_bindings
+
+```sql
+CREATE TABLE IF NOT EXISTS account_bindings (
+    account_id uuid PRIMARY KEY,
+    user_id    uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    alias      text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS account_bindings_alias_lower_unique
+    ON account_bindings (user_id, lower(alias));
+
+CREATE INDEX IF NOT EXISTS account_bindings_user_id ON account_bindings (user_id);
+```
+
+This is the ownership record for every trading account, and the only one
+(`docs/adr/0002`). `fxts_trading`'s `gateway_*` views deliberately have no
+`user_id` column: the binding is decided here, and a second copy over there would
+be a fact two services can disagree about.
+
+**`account_id`** is minted by `cmd/accountctl`, not by the database and not by a
+user, and is the same UUIDv7 `fxts_trading` keys its own account row by. It is the
+primary key because it is what an order command names and what a read is filtered
+by.
+
+**`user_id`** references `users(id)` with `ON DELETE RESTRICT`. That restriction is
+the deletion guard: `DELETE /users/me` on a user who still has accounts answers
+`409 accounts_exist`, because deleting the row would orphan money state in another
+database — a `CASCADE` could not undo that, and no `DELETE_ACCOUNT` command exists
+yet to tell trading.
+
+**`alias`** is the one mutable column, and the only thing `PUT /accounts` can
+change. It is a label for the owner: trading does not know it exists. Length and
+control characters are checked in `internal/service`, not by a `CHECK`, because the
+rule is a rendering concern (a newline in an alias breaks the log line the moment
+someone prints it) and the error a client needs names the field.
+
+Uniqueness is per user and compared on `lower(alias)`, the same way email is:
+`My Account` and `my account` are one label to a human reading a list. The stored
+value keeps the case the caller typed. The index name is what `internal/repo` maps
+SQLSTATE `23505` back from, so the service answers `409 alias_taken` without ever
+seeing a constraint name.
+
+`account_bindings_user_id` exists because `GET /accounts` is the common read: one
+user's whole list, ordered by `created_at`.
+
 ## Queries
 
-Everything goes through `pgxpool` with `DB_MAX_CONNS` (default 10). Reads and
-writes are single statements; the one multi-statement operation is rotation, and
-it is a single statement on purpose:
+Everything against this service's own database goes through `pgxpool` with
+`DB_MAX_CONNS` (default 10). Reads and writes are single statements; the one
+multi-statement operation is rotation, and it is a single statement on purpose:
 
 ```sql
 WITH swapped AS (
@@ -136,6 +188,96 @@ Unique violations are mapped to named errors by constraint name, so
 `internal/service` never sees a Postgres concept and the HTTP layer can answer
 `409 duplicate_username` or `409 duplicate_email`.
 
+## Reading fxts_trading
+
+`GET /accounts` and `GET /orders` answer from `fxts_trading`'s database, through
+three views it publishes for this service and nothing else:
+
+```
+gateway_accounts  account_id, balance, quota, status, created_at, updated_at
+gateway_orders    order_id, account_id, symbol, side, amount, order_quote,
+                  margin, status, created_at, updated_at
+gateway_closes    close_id, order_id, account_id, symbol, amount, close_quote,
+                  balance_change, source, created_at
+```
+
+No view has a `user_id` column, and that is the point: identity is this service's
+decision (`docs/adr/0002`), and a view that carried it would invite a join on a
+column the other repository does not own.
+
+The role is created by `fxts_trading/scripts/readonly-role.sql` and has SELECT on
+those three views and nothing else — no tables, no other schema, no writes. A write
+from this pool fails in the database with `42501` rather than in review, and
+`internal/repo/views_test.go` asserts that.
+
+```
+TRADING_DATABASE_URL=postgres://fxts_gateway:gateway-read@127.0.0.1:5433/fxts_trading?sslmode=disable
+TRADING_DB_MAX_CONNS=5
+```
+
+The ceiling is 5 because the role itself has a connection limit of 20 in trading's
+grant; a bigger pool here would only lose connections faster.
+
+Startup checks three things in order, and refuses to serve if any fails: the pool
+connects (`Ping`), the three views exist as views or materialized views, and no
+*table* is standing in for them. A base table named `gateway_accounts` would mean
+somebody copied the shape rather than publishing it, and a copy drifts from the real
+thing in silence. `repo.RequireViews` reports what is missing with the fix — start
+`fxts_trading` once, run its `scripts/readonly-role.sql`.
+
+What a request reads:
+
+```sql
+-- the money state for the caller's own bound accounts
+SELECT account_id::text, balance::text, quota::text, status, created_at
+  FROM gateway_accounts
+ WHERE account_id = ANY($1::uuid[]);
+
+-- what those accounts currently have locked
+SELECT account_id::text, count(*)::bigint, coalesce(sum(margin), 0)::text
+  FROM gateway_orders
+ WHERE status = 'OPEN' AND account_id = ANY($1::uuid[])
+ GROUP BY account_id;
+```
+
+`AccountStates` takes the ids of the caller's bindings, so the ownership filter is
+already applied before the query runs: a stranger's account id is not in the set and
+cannot be read. An id the view has no row for is simply absent, which is what the API
+renders as `provisioned: false` with null money — the gateway bound it, trading has
+not created it yet.
+
+Order pages join the close in one statement, inside trading:
+
+```sql
+SELECT o.order_id::text, o.account_id::text, o.symbol, o.side, o.amount,
+       o.order_quote::text, o.margin::text, o.status, o.created_at,
+       c.close_id::text, c.close_quote::text, c.balance_change::text, c.source, c.created_at
+  FROM gateway_orders o
+  LEFT JOIN gateway_closes c ON c.order_id = o.order_id
+ WHERE o.account_id = ANY($1::uuid[])
+   AND ($2::text = '' OR o.symbol = $2)
+   AND ($3::text[] IS NULL OR o.status = ANY($3))
+   AND ($4::bigint = 0 OR (o.created_at, o.order_id) < ($4, $5::uuid))
+ ORDER BY o.created_at DESC, o.order_id DESC
+ LIMIT $6
+```
+
+`$5` is the previous page's last `order_id`, which makes the keyset strict: two orders
+written in the same nanosecond cannot straddle a page boundary, and no offset can
+repeat or skip a row while trading keeps writing. `LEFT JOIN` is why a closed order
+reports its close in the same entry, and why an open one reports `"close": null`.
+Orders on a deleted account still appear: history outlives the account.
+
+Money is read as `col::text`. A `numeric(38,10)` cast to text keeps its declared
+scale, so `1000000` comes back as `1000000.0000000000` and no decimal arithmetic or
+float ever enters this path. Timestamps are `bigint` nanoseconds, turned into
+`time.Time` with `time.Unix(0, nanos)` and rendered as RFC 3339 at the API edge
+(`docs/adr/0005`).
+
+A failed read maps to `503 trading_unavailable`, never to an empty list or a missing
+order: an outage must not look like "you have nothing", and `ErrTradingDown` keeps the
+driver's message wrapped for the log while the response stays a code.
+
 ## Ids across the wire
 
 Pgx has no codec for the standard library's `uuid.UUID`, so ids are sent as text
@@ -163,8 +305,27 @@ The compose file binds to `127.0.0.1` only, so the database is unreachable from
 outside the machine. TLS termination for the gateway is nginx's job; Postgres
 stays behind it.
 
+The second database is not in this compose file, and cannot be: it is
+`fxts_trading`'s own container, on `127.0.0.1:5433`, with its own schema and its
+own owner. The gateway reads it as the role that file's `scripts/readonly-role.sql`
+creates, which exists only after trading has applied its schema once:
+
+```bash
+cd ../fxts_trading
+podman compose up -d postgres
+go run ./cmd/server          # applies the schema, including the gateway_* views
+psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+```
+
+Without that script the gateway's startup check fails and names it, rather than
+answering `503` to a user's first `GET /accounts`.
+
 To start from scratch:
 
 ```bash
 podman compose down -v
 ```
+
+`internal/repo/views_test.go` needs all three DSNs — this service's, the read-only
+one, and trading's owner for seeding — and skips when any of them is unset. See
+`docs/TODO.md` for what that leaves untested.

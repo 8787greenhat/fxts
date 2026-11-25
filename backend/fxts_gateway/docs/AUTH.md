@@ -1,12 +1,12 @@
 # Authentication
 
 Two tokens per session, both HMAC-signed (HS256), both carrying the same
-`user_id`:
+`user_id`, and the access token also carrying the scopes it was issued with:
 
-| Token  | TTL     | Sent as                              | Verified against    |
-| ------ | ------- | ------------------------------------ | ------------------- |
-| access | 15 min  | `Authorization: Bearer <token>`      | `JWT_KEY`           |
-| refresh | 7 days | `{"refresh_token": ...}` in the body | `JWT_REFRESH_KEY`   |
+| Token   | TTL     | Sent as                              | Verified against    |
+| ------- | ------- | ------------------------------------ | ------------------- |
+| access  | 15 min  | `Authorization: Bearer <token>`      | `JWT_KEY`           |
+| refresh | 7 days  | `{"refresh_token": ...}` in the body | `JWT_REFRESH_KEY`   |
 
 Separate signing keys are the point of the design: an access token cannot verify
 as a refresh token, and rewriting the `token_type` claim of one does not help
@@ -19,6 +19,7 @@ Everything below is enforced in `internal/service/auth.go`.
 {
   "user_id": "01a202ba-db7d-7422-9a48-72b9239f4ee4",
   "token_type": "access",
+  "scope": ["orders:read", "orders:write", "accounts:read", "accounts:write"],
   "exp": 1795342502,
   "iat": 1795341602
 }
@@ -32,13 +33,46 @@ clients.
 `user_id` is a UUIDv7 id that never changes. A username rename therefore leaves
 issued tokens valid, and a token cannot be pointed at another account.
 
+## Scopes
+
+An access token carries a `scope` claim listing what it may do. It is derived from
+`users.role`, in `model.ScopesForRole`, at the two moments the gateway reads that
+row: `POST /auth/login` and `POST /auth/refresh`. Both roles get the same four
+scopes, because an admin's extra reach is not a permission here — it is the
+`source` written on a published command, decided from the row at publish time
+(`docs/adr/0004`).
+
+| Scope            | Grants          |
+| ---------------- | --------------- |
+| `orders:read`    | `GET /orders`   |
+| `orders:write`   | `POST /orders`  |
+| `accounts:read`  | `GET /accounts` |
+| `accounts:write` | `PUT /accounts` |
+
+Each endpoint names one scope and checks it before doing anything else; a token
+without it answers `403 scope_missing`, and the service is never called. An
+unrecognized role gets no scopes at all rather than a default set, so a future
+role cannot inherit access by being spelled newly.
+
+The `/users/me` and `/auth` routes need no scope. They act on the caller's own
+account, which is what a valid token already proves, and gating a password change
+behind a scope would only make the token that leaked more interesting.
+
+A scope claim is a record of what the token was promised at issue time, not a
+live permission: an unrecognized scope, a revoked one, or a scope a demotion
+should have removed cannot be checked without reading the database on every
+request. What actually catches a demotion is refresh re-deriving the claim, and
+what catches a suspension is the row the write path loads. Revoking a live
+access token is in `docs/TODO.md`.
+
 ## Verifying an access token
 
 Verification reads nothing from the database. It checks the signature against
 `JWT_KEY`, the algorithm against a one-entry allowlist of `HS256` (so `alg: none`
 and attacker-chosen algorithms fail), `token_type == "access"`, `exp`, `iat`, and
-a non-zero `user_id`. That is the whole check, and it is what makes
-`GET /users/me` cheap.
+a non-zero `user_id`. It returns the user id together with the token's `scope`
+claim, and the endpoints decide what to do with it: `GET /users/me` ignores the
+scopes, `POST /orders` requires `orders:write`.
 
 What follows from not reading the database:
 
@@ -46,13 +80,19 @@ What follows from not reading the database:
   handler loads the row right after verification, so the request fails with
   `401 user_not_found` — the token is accepted, the answer is not.
 - A suspended account still reads its own record, because `GET /users/me` is a
-  read. Writes answer `403 account_suspended`.
+  read. Writes answer `403 user_suspended`, including `POST /orders`, which loads
+  the user row through the binding join before it publishes anything.
 - Changing a password cannot invalidate the access token that was already issued,
   and neither can logout. There is no revocation list to consult on the hot path.
 
-That is the accepted trade-off: the worst case for a stolen access token is
-15 minutes of a session that can only read and mutate its own account, and the
-password change removes the refresh token that would extend it.
+That is the accepted trade-off, and the trading endpoints made it heavier: a
+stolen token with `orders:write` can publish commands that move money on its own
+accounts for up to 15 minutes. What bounds it is everything else in the path —
+the token can only name accounts its user owns, `ORDER_RATE_PER_USER_PER_SEC`
+caps the rate, the command cannot survive a suspension it did not have at issue
+time, and the password change removes the refresh token that would extend the
+session. Scopes are why a token that leaked without them cannot place an order at
+all.
 
 ## Refresh tokens
 
@@ -70,6 +110,15 @@ on `user_id`. Two consequences:
 
 A rotated refresh token gets a fresh 7 days, so a client that keeps refreshing
 stays signed in indefinitely, and a client that stops is locked out after a week.
+
+Refresh is also where a token's scopes change. It loads the user row before it
+rotates anything, which does two things: the new access token gets `scope` derived
+from the role as it is now, so a demotion or a new role reaches the caller within
+one access-token lifetime; and a user suspended since their last login is refused
+with `403 user_suspended` **before** the swap, leaving their refresh token current.
+Rotating a suspended user's token would hand out a fresh access token to an account
+the gateway has just decided may not write, and revoking it as well would make a
+suspension impossible to lift without a login.
 
 Rows whose token has expired are deleted by a background purge every
 `TOKEN_SWEEP_INTERVAL`. That is housekeeping only: verification never consults
@@ -134,20 +183,39 @@ the service passes the role itself. The one admin path is a startup seed:
 admin endpoints yet, so suspending an account is a database write. That is
 tracked in `docs/TODO.md`.
 
+What a role changes is not what its bearer may do. Both roles carry the same four
+scopes, and the only difference is attribution: a command published for an admin
+carries `source: GATEWAY_ADMIN`, one for a user carries `GATEWAY_USER`, and
+`cmd/accountctl` publishes `ACCOUNTCTL`. `fxts_trading` treats that as a record of
+who published, granting nothing — it still refuses a `FORCE_CLOSE` from anything
+but `RISK_ENGINE`. An unrecognized role publishes nothing at all: `POST /orders`
+answers `500 internal_error` rather than putting a source trading would reject onto
+a topic after accepting the order.
+
 ## Configuration
 
-| Variable          | Required | Default  | Notes                                             |
-| ----------------- | -------- | -------- | ------------------------------------------------- |
-| `JWT_KEY`         | yes      | none     | 64 hex chars → 32 bytes; signs access tokens      |
-| `JWT_REFRESH_KEY` | yes      | none     | 64 hex chars → 32 bytes; signs refresh tokens     |
-| `DATABASE_URL`    | yes      | none     | Postgres DSN                                      |
-| `HOST`            | no       | `0.0.0.0`| bind address                                      |
-| `PORT`            | no       | `8080`   | bind port                                         |
-| `DB_MAX_CONNS`    | no       | `10`     | pool ceiling                                      |
-| `TOKEN_SWEEP_INTERVAL` | no  | `5m`     | purge cadence; `0` disables it                    |
-| `ADMIN_USERNAME`  | no       | none     | startup seed only                                 |
-| `ADMIN_PASSWORD`  | no       | none     | startup seed only                                 |
-| `LOG_LEVEL`       | no       | `info`   | `debug`, `info`, `warn`, `error`                  |
+| Variable               | Required | Default   | Notes                                             |
+| ---------------------- | -------- | --------- | ------------------------------------------------- |
+| `JWT_KEY`              | yes      | none      | 64 hex chars → 32 bytes; signs access tokens      |
+| `JWT_REFRESH_KEY`      | yes      | none      | 64 hex chars → 32 bytes; signs refresh tokens     |
+| `DATABASE_URL`         | yes      | none      | Postgres DSN                                      |
+| `HOST`                 | no       | `0.0.0.0` | bind address                                      |
+| `PORT`                 | no       | `8080`    | bind port                                         |
+| `DB_MAX_CONNS`         | no       | `10`      | pool ceiling                                      |
+| `TOKEN_SWEEP_INTERVAL` | no       | `5m`      | purge cadence; `0` disables it                    |
+| `ADMIN_USERNAME`       | no       | none      | startup seed only                                 |
+| `ADMIN_PASSWORD`       | no       | none      | startup seed only                                 |
+| `LOG_LEVEL`            | no       | `info`    | `debug`, `info`, `warn`, `error`                  |
+
+`config.Load` reads these plus the trading and message-queue variables —
+`TRADING_DATABASE_URL` (required, the read-only DSN), `TRADING_DB_MAX_CONNS`
+(default 5), `MQ_KIND`, `KAFKA_BROKERS`, `PULSAR_URL`, `TOPIC_ORDERS`,
+`TOPIC_ACCOUNTS`, and `ORDER_RATE_PER_USER_PER_SEC` (default 5). `.env.example`
+documents each one and `docs/DATABASE.md` explains the read pool. `MQ_KIND` and the
+topics are not checked by `Load`, because the auth and account endpoints work
+without a broker: the two processes that publish call `config.RequireMQ`, and
+`cmd/server` additionally requires `TOPIC_ORDERS` while `cmd/accountctl` requires
+`TOPIC_ACCOUNTS`. Any of those missing stops the process at startup.
 
 The two keys have no fallback on purpose. A default secret committed to a
 repository is a secret in the repository, and anyone who can read the source
@@ -165,3 +233,9 @@ invalidates every issued token, and the old one must stay available until the
 `new_password`, `access_token` and `refresh_token` values are replaced with
 `"***"` before anything is written. Tokens are only ever logged as a user id.
 Multipart bodies are skipped entirely.
+
+A published command logs one `info` line with `command_id`, `user_id`,
+`account_id` and `order_id`. None of those are secrets and none are credentials,
+and they are the whole record of a publish: `command_id` is never stored, so this
+line is what a maintainer has when an order never appeared in trading
+(`docs/adr/0003`, `docs/TODO.md`).
