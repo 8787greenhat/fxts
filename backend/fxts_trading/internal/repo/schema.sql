@@ -70,8 +70,44 @@ CREATE TABLE IF NOT EXISTS closes (
     -- Realized PnL, and the only thing this close moved in balance. The margin is
     -- not included: it went back to quota.
     balance_change numeric(38, 10) NOT NULL,
-    source         text NOT NULL CHECK (source IN ('USER', 'RISK_ENGINE')),
+    source         text NOT NULL
+        CHECK (source IN ('USER', 'GATEWAY_USER', 'GATEWAY_ADMIN', 'ACCOUNTCTL', 'RISK_ENGINE')),
     created_at     bigint NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS closes_account_id ON closes (account_id);
+
+-- Brings a database created before the GATEWAY_* vocabulary up to the CHECK
+-- above. An inline CHECK gets the name <table>_<column>_check, which is what
+-- lets this pair be idempotent: drop if present, then add. Keep the value list
+-- in step with model.KnownSources.
+ALTER TABLE closes DROP CONSTRAINT IF EXISTS closes_source_check;
+ALTER TABLE closes ADD CONSTRAINT closes_source_check
+    CHECK (source IN ('USER', 'GATEWAY_USER', 'GATEWAY_ADMIN', 'ACCOUNTCTL', 'RISK_ENGINE'));
+
+-- The gateway's read contract: three views, granted to one read-only role that
+-- sees nothing else. Money state keyed by account_id, and no identity column —
+-- the gateway owns the user↔account binding, so handing it user_id would be a
+-- second copy of a fact it already decides. See
+-- docs/adr/0012-the-gateway-reads-through-views-as-a-readonly-role.md and
+-- scripts/readonly-role.sql.
+--
+-- security_invoker = false is not optional on PostgreSQL 17, where views default
+-- to invoker semantics: the gateway role has SELECT on these views and none on
+-- accounts, orders or closes, so an invoker view would fail every query.
+CREATE OR REPLACE VIEW gateway_accounts
+WITH (security_invoker = false) AS
+SELECT account_id, balance, quota, status, created_at, updated_at
+FROM accounts;
+
+CREATE OR REPLACE VIEW gateway_orders
+WITH (security_invoker = false) AS
+SELECT order_id, account_id, symbol, side, amount, order_quote, margin, status,
+       created_at, updated_at
+FROM orders;
+
+CREATE OR REPLACE VIEW gateway_closes
+WITH (security_invoker = false) AS
+SELECT close_id, order_id, account_id, symbol, amount, close_quote, balance_change,
+       source, created_at
+FROM closes;

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
@@ -30,17 +32,22 @@ import (
 //	INTEGRATION=1 go test ./internal/repo/ -race
 const defaultTestDatabaseURL = "postgres://fxts:fxts@127.0.0.1:5433/fxts_trading"
 
+func testDatabaseURL(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		return defaultTestDatabaseURL
+	}
+	return url
+}
+
 func testDB(t *testing.T) *DB {
 	t.Helper()
 	if os.Getenv("INTEGRATION") != "1" {
 		t.Skip("set INTEGRATION=1 to run against a real PostgreSQL")
 	}
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		url = defaultTestDatabaseURL
-	}
 
-	db, err := Open(context.Background(), url, 16)
+	db, err := Open(context.Background(), testDatabaseURL(t), 16)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
 	return db
@@ -781,4 +788,235 @@ func TestNumericKeepsEveryDecimalItCanStore(t *testing.T) {
 		"the quote we recorded is the quote that arrived, to the last decimal")
 
 	assertQuotaInvariant(t, db, account)
+}
+
+// gatewayColumns is the read contract fxts_gateway codes against (docs/adr/0012).
+// It is written out here rather than derived from schema.sql so that renaming or
+// dropping a column is a test failure and not a silent break of a service that
+// reads this database through a role with SELECT on nothing else.
+var gatewayColumns = map[string][]string{
+	"gateway_accounts": {"account_id", "balance", "quota", "status", "created_at", "updated_at"},
+	"gateway_orders": {
+		"order_id", "account_id", "symbol", "side", "amount",
+		"order_quote", "margin", "status", "created_at", "updated_at",
+	},
+	"gateway_closes": {
+		"close_id", "order_id", "account_id", "symbol", "amount",
+		"close_quote", "balance_change", "source", "created_at",
+	},
+}
+
+func viewColumns(t *testing.T, db *DB, name string) []string {
+	t.Helper()
+	rows, err := db.pool.Query(context.Background(), `
+		SELECT column_name FROM information_schema.columns
+		 WHERE table_schema = 'public' AND table_name = $1
+		 ORDER BY ordinal_position`, name)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var got []string
+	for rows.Next() {
+		var c string
+		require.NoError(t, rows.Scan(&c))
+		got = append(got, c)
+	}
+	require.NoError(t, rows.Err())
+	return got
+}
+
+func TestGatewayViewsAreThePublishedReadContract(t *testing.T) {
+	db := testDB(t)
+
+	for name, want := range gatewayColumns {
+		// security_invoker = false is what makes the grant possible at all: the
+		// gateway role has SELECT on the view and none on the table, so an invoker
+		// view — the PostgreSQL 17 default — answers permission denied for every
+		// query the gateway makes. It lives in reloptions, unquoted and folded to
+		// lowercase like every other identifier.
+		var opts []string
+		require.NoError(t, db.pool.QueryRow(context.Background(), `
+			SELECT COALESCE(reloptions, '{}') FROM pg_class WHERE relname = $1 AND relkind = 'v'`,
+			name).Scan(&opts), name)
+		require.Contains(t, opts, "security_invoker=false",
+			"%s must run as its owner, or the read-only role cannot read it", name)
+
+		got := viewColumns(t, db, name)
+		require.Equal(t, want, got,
+			"%s is a contract in the same sense an HTTP response body is: column names and "+
+				"order are what the gateway reads, and adding a column is safe but this is not", name)
+		require.NotContains(t, got, "user_id",
+			"%s must not expose the owner: the gateway owns the user↔account binding, and a "+
+				"second copy of that fact here would be a second source of truth", name)
+	}
+
+	// A second start must not drift the views: schema.sql is applied on every boot,
+	// and CREATE OR REPLACE is what keeps them honest against the tables.
+	reopened, err := Open(context.Background(), testDatabaseURL(t), 4)
+	require.NoError(t, err)
+	t.Cleanup(reopened.Close)
+	for name, want := range gatewayColumns {
+		require.Equal(t, want, viewColumns(t, reopened, name), name)
+	}
+}
+
+func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	account, user, order, closeID := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+
+	_, err := db.ApplyAccount(ctx, []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+
+	_, err = db.ApplyPlace(ctx, []model.Item{placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")})
+	require.NoError(t, err)
+
+	// A gateway close: the widened closes.source CHECK has to accept it, and a
+	// rejected value here would fail at the database rather than at the parser.
+	_, err = db.ApplyClose(ctx, []model.Item{closeItem(account, order, closeID, model.SourceGatewayUser)},
+		fixedQuote("1.10000", "1.09990"))
+	require.NoError(t, err)
+
+	var (
+		orderID, accountID   pgtype.UUID
+		symbol, side, status string
+		amount               int64
+		orderQuote, margin   model.Money
+		createdAt, updatedAt int64
+	)
+	require.NoError(t, db.pool.QueryRow(ctx, `
+		SELECT order_id, account_id, symbol, side, amount, order_quote, margin, status,
+		       created_at, updated_at
+		FROM gateway_orders WHERE order_id = $1`, uuidArg(order)).
+		Scan(&orderID, &accountID, &symbol, &side, &amount, &orderQuote, &margin,
+			&status, &createdAt, &updatedAt))
+	require.Equal(t, order, uuidOf(orderID))
+	require.Equal(t, account, uuidOf(accountID))
+	require.Equal(t, "EURUSD", symbol)
+	require.Equal(t, "BUY", side)
+	require.Equal(t, int64(100), amount)
+	require.Equal(t, "CLOSED", status,
+		"the view reports the table's status untranslated: the gateway lowercases at its own edge")
+	require.True(t, orderQuote.Equal(decimal.RequireFromString("1.08512")))
+	require.True(t, margin.Equal(decimal.RequireFromString("10.8512")),
+		"the margin the gateway shows as used is the margin that was locked")
+	require.Positive(t, createdAt)
+	require.Positive(t, updatedAt, "a closed order has an updated_at the gateway can render")
+
+	var (
+		gotCloseID, closeOrderID  pgtype.UUID
+		source                    string
+		closeQuote, balanceChange model.Money
+		closeCreatedAt            int64
+	)
+	require.NoError(t, db.pool.QueryRow(ctx, `
+		SELECT close_id, order_id, close_quote, balance_change, source, created_at
+		FROM gateway_closes WHERE order_id = $1`, uuidArg(order)).
+		Scan(&gotCloseID, &closeOrderID, &closeQuote, &balanceChange, &source, &closeCreatedAt))
+	require.Equal(t, closeID, uuidOf(gotCloseID))
+	require.Equal(t, order, uuidOf(closeOrderID))
+	require.Equal(t, model.SourceGatewayUser, source)
+	require.True(t, closeQuote.Equal(decimal.RequireFromString("1.10000")))
+	require.True(t, balanceChange.Equal(decimal.RequireFromString("1.488")))
+
+	// The join the gateway's GET /orders makes: one LEFT JOIN on order_id, so an
+	// open order survives with a NULL close.
+	var closes int
+	require.NoError(t, db.pool.QueryRow(ctx, `
+		SELECT count(*) FROM gateway_orders o LEFT JOIN gateway_closes c ON c.order_id = o.order_id
+		 WHERE o.account_id = $1`, uuidArg(account)).Scan(&closes))
+	require.Equal(t, 1, closes)
+
+	// Money state, and it survives the account being deleted: the gateway lists a
+	// DELETED account's history, so the view must keep showing it.
+	var (
+		balance, quota model.Money
+		acctStatus     string
+	)
+	require.NoError(t, db.pool.QueryRow(ctx,
+		`SELECT balance, quota, status FROM gateway_accounts WHERE account_id = $1`, uuidArg(account)).
+		Scan(&balance, &quota, &acctStatus))
+	require.True(t, balance.Equal(decimal.RequireFromString("1001.488")))
+	require.True(t, quota.Equal(balance), "nothing is locked once the position is closed")
+	require.Equal(t, "ACTIVE", acctStatus)
+
+	_, err = db.ApplyAccount(ctx, []model.Item{deleteItem(account)})
+	require.NoError(t, err)
+	require.NoError(t, db.pool.QueryRow(ctx,
+		`SELECT status FROM gateway_accounts WHERE account_id = $1`, uuidArg(account)).Scan(&acctStatus))
+	require.Equal(t, "DELETED", acctStatus)
+
+	_, err = db.pool.Exec(ctx, `DELETE FROM closes WHERE order_id = $1`, uuidArg(order))
+	require.NoError(t, err)
+	_, err = db.pool.Exec(ctx, `DELETE FROM orders WHERE order_id = $1`, uuidArg(order))
+	require.NoError(t, err)
+	_, err = db.pool.Exec(ctx, `DELETE FROM accounts WHERE account_id = $1`, uuidArg(account))
+	require.NoError(t, err)
+}
+
+// TestGatewayRoleSeesViewsAndNothingElse is the grant in scripts/readonly-role.sql
+// exercised for real: a role with SELECT on the three views, and no other
+// privilege, can read the views and cannot reach the ledger underneath. That is
+// only possible because the views run as their owner, so this is the test that
+// catches someone "tidying up" the security_invoker clause.
+//
+// It creates and drops its own role, which needs the test database's role to be
+// able to assume one: the compose stack's fxts is a superuser.
+func TestGatewayRoleSeesViewsAndNothingElse(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+
+	// Generated, not typed: a role name is an SQL identifier, and this is the only
+	// place a name enters a statement without a parameter. The whole id, because the
+	// first eight characters of a UUIDv7 are its timestamp — two runs in the same
+	// millisecond would otherwise collide.
+	role := "fxts_gateway_view_test_" + strings.ReplaceAll(uuid.NewV7().String(), "-", "_")
+
+	// Dropping needs the grant gone first: PostgreSQL refuses to drop a role that
+	// still holds privileges, and cleanup that ignores that error leaks a role.
+	t.Cleanup(func() {
+		cleanup := context.Background()
+		_, _ = db.pool.Exec(cleanup, fmt.Sprintf(
+			"REVOKE SELECT ON gateway_accounts, gateway_orders, gateway_closes FROM %s", role))
+		if _, err := db.pool.Exec(cleanup, "DROP ROLE IF EXISTS "+role); err != nil {
+			t.Errorf("drop test role %s: %v", role, err)
+		}
+	})
+
+	_, err := db.pool.Exec(ctx, "CREATE ROLE "+role+" NOLOGIN CONNECTION LIMIT 2")
+	require.NoError(t, err, "the test database role must be able to create a role to assume")
+
+	_, err = db.pool.Exec(ctx, fmt.Sprintf(
+		"GRANT SELECT ON gateway_accounts, gateway_orders, gateway_closes TO %s", role))
+	require.NoError(t, err)
+
+	conn, err := db.pool.Acquire(ctx)
+	require.NoError(t, err)
+	// Reset before release, or the connection goes back to the pool still assuming
+	// the test role and the next query in the suite runs as it.
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "RESET ROLE")
+		conn.Release()
+	}()
+
+	_, err = conn.Exec(ctx, "SET ROLE "+role)
+	require.NoError(t, err, "the test role must be able to assume %s", role)
+
+	for _, view := range []string{"gateway_accounts", "gateway_orders", "gateway_closes"} {
+		var n int
+		require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM "+view).Scan(&n),
+			"a role with SELECT on %s must be able to read it — the view runs as its owner", view)
+	}
+
+	// The whole point of the arrangement: the tables stay out of reach, so a bug in
+	// the gateway cannot read or change ledger state the read contract never gave it.
+	for _, table := range []string{"accounts", "orders", "closes"} {
+		_, err := conn.Exec(ctx, "SELECT count(*) FROM "+table)
+		require.Error(t, err, "%s must not be readable through the view grant", table)
+		require.Contains(t, err.Error(), "permission denied", table)
+
+		_, err = conn.Exec(ctx, "DELETE FROM "+table)
+		require.Error(t, err, "%s must not be writable by the gateway", table)
+		require.Contains(t, err.Error(), "permission denied", table)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 	"uuid"
 )
@@ -62,12 +63,42 @@ func (n *Nano) UnmarshalJSON(data []byte) error {
 // Time converts to a wall clock time.
 func (n Nano) Time() time.Time { return time.Unix(0, int64(n)) }
 
-// Source identifies who sent a command. FORCE_CLOSE is only honored from the
-// risk engine; see the authorization rule in internal/exec.
+// Source identifies who published a command. FORCE_CLOSE is only honored from
+// the risk engine; see the authorization rule in internal/exec. Every other
+// value is attribution: it records who published, and grants nothing.
+//
+// The GATEWAY_* names are the gateway's two roles, stamped from the user row at
+// publish time, and ACCOUNTCTL is the gateway's provisioning script. SourceUser
+// is retired — the gateway publishes as GATEWAY_USER now — but it stays accepted
+// because commands already on the wire carry it and cmd/loadgen still publishes
+// it. See docs/adr/0011-source-names-the-publisher-and-grants-nothing.md.
 const (
-	SourceUser       = "USER"
-	SourceRiskEngine = "RISK_ENGINE"
+	SourceUser         = "USER" // retired, still accepted
+	SourceGatewayUser  = "GATEWAY_USER"
+	SourceGatewayAdmin = "GATEWAY_ADMIN"
+	SourceAccountCtl   = "ACCOUNTCTL"
+	SourceRiskEngine   = "RISK_ENGINE"
 )
+
+// KnownSources is every source a command may carry. The closes.source CHECK in
+// internal/repo/schema.sql mirrors this list; keep the two in step.
+var KnownSources = map[string]bool{
+	SourceUser:         true,
+	SourceGatewayUser:  true,
+	SourceGatewayAdmin: true,
+	SourceAccountCtl:   true,
+	SourceRiskEngine:   true,
+}
+
+// SourceNames is KnownSources in the order docs/MESSAGES.md documents it, so a
+// rejection names the whole vocabulary rather than two values.
+var SourceNames = []string{
+	SourceUser,
+	SourceGatewayUser,
+	SourceGatewayAdmin,
+	SourceAccountCtl,
+	SourceRiskEngine,
+}
 
 // Command is the Command Envelope: a transport-independent wrapper around a
 // typed payload. command_id is echoed in the resulting fx.trades event, which
@@ -105,11 +136,11 @@ func ParseEnvelope(data []byte) (Command, error) {
 	if w.Source == "" {
 		return Command{}, Rejectf(CodeValidation, "source is required")
 	}
-	if w.Source != SourceUser && w.Source != SourceRiskEngine {
+	if !KnownSources[w.Source] {
 		// Anything else would fail a database CHECK constraint, which looks like
 		// an internal error. Catching it here keeps the answer honest.
 		return Command{}, Rejectf(CodeValidation,
-			"source must be %s or %s, got %q", SourceUser, SourceRiskEngine, w.Source)
+			"source must be one of %s, got %q", strings.Join(SourceNames, " | "), w.Source)
 	}
 	ct := CommandType(w.CommandType)
 	if !KnownCommandTypes[ct] {

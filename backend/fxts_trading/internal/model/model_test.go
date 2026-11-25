@@ -80,6 +80,24 @@ func TestEnvelopeRejects(t *testing.T) {
 	}
 }
 
+func TestEnvelopeAcceptsEveryKnownSource(t *testing.T) {
+	// The gateway publishes as GATEWAY_USER or GATEWAY_ADMIN and its provisioning
+	// script as ACCOUNTCTL. USER is retired but still accepted, because commands
+	// already on the wire and cmd/loadgen carry it.
+	for _, source := range SourceNames {
+		require.True(t, KnownSources[source], source)
+		c, err := ParseEnvelope(envelope(string(PlaceOrder), source, `{}`))
+		require.NoError(t, err, source)
+		require.Equal(t, source, c.Source)
+	}
+
+	// The rejection names the whole vocabulary: a caller who guessed a source
+	// needs to see the set, not one example.
+	_, err := ParseEnvelope(envelope(string(PlaceOrder), "GATEWAY_BOT", `{}`))
+	require.Contains(t, err.Error(), strings.Join(SourceNames, " | "))
+	require.Equal(t, CodeValidation, codeOf(t, err))
+}
+
 func TestUnknownCommandIsNotAClientError(t *testing.T) {
 	// A sender newer than we are is not evidence of a bad client, so the code must
 	// not be VALIDATION: dead-lettering it is what lets a human notice the version

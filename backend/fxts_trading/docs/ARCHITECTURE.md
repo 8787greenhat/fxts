@@ -152,7 +152,8 @@ wrong, incomplete, or unsafe to follow literally.
 
 | The spec said                       | What is built                        | Why                                                                    |
 | ----------------------------------- | ------------------------------------ | ---------------------------------------------------------------------- |
-| `source: "API_GATEWAY"`             | `USER` \| `RISK_ENGINE`              | The rule that matters is who may `FORCE_CLOSE`. A gateway is not a source of trading instructions; the user and the risk engine are. |
+| `source: "API_GATEWAY"`             | `GATEWAY_USER` \| `GATEWAY_ADMIN` \| `ACCOUNTCTL` \| `RISK_ENGINE` (+ retired `USER`) | The rule that matters is who may `FORCE_CLOSE`, and that stays `RISK_ENGINE` alone. The rest is attribution: which publisher, and which of the gateway's roles (`docs/adr/0011`). |
+| the gateway reads trading's state   | three `gateway_*` views, one read-only role | The spec never said how a balance is read. Views plus a SELECT-only grant keep trading's tables out of the gateway's reach while giving it a real read (`docs/adr/0012`). |
 | `"qoutes"`, symbol `EGBPUSD`        | `quotes`, `GBPUSD` | Both were typos. Neither is accepted: the field is only ever `quotes`. A producer still carrying `qoutes` publishes an empty batch, so its symbols answer `NO_QUOTE` — a visible misspelling on the producer is better than a trading service that guesses at field names. |
 | `CREATE_ACCOUNT` has no `account_id`| requires `account_id`                | It is the idempotency key and the partition key. Without it a replayed create makes a second account. |
 | `orders.order_side`, `closes.order_side` | `side`                          | One name for one concept across the wire and the row.                  |

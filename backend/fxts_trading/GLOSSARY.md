@@ -17,7 +17,20 @@ is.
 
 **Account** — a trading account owned by one `user_id`, identified by a
 caller-supplied `account_id`. Holds `balance` and `quota`, and may hold open
-orders. Soft-deleted, never hard-deleted.
+orders. Soft-deleted, never hard-deleted. Its `status` is the whole state here:
+`ACTIVE` accepts commands, `DELETED` accepts none and keeps every row it ever wrote.
+Who the owner *is*, and whether that user exists, is the gateway's decision
+(`docs/adr/0009`).
+
+**Read View** — one of `gateway_accounts`, `gateway_orders`, `gateway_closes`: the
+only thing outside this service is allowed to read (`docs/adr/0012`). Money state
+keyed by `account_id`, with no identity column and no translation — timestamps stay
+Unix nanoseconds and statuses stay uppercase, because a view is a projection, not a
+decision.
+
+**Provisioning** — creating and funding an account, which this service never starts
+on its own: it arrives as `CREATE_ACCOUNT`/`UPDATE_BALANCE` from `ACCOUNTCTL`, the
+gateway's maintainer script.
 
 **Balance** — the operator's number plus realized PnL. Opening a position does not
 move it: margin is collateral, not a fee. May go negative when an operator
@@ -47,9 +60,11 @@ back to quota, not to balance.
 closed at, times the amount, inverted for a short. This is the only thing a close
 adds to balance.
 
-**Source** — who sent a command: `USER` or `RISK_ENGINE`. `FORCE_CLOSE` is only
-honored from `RISK_ENGINE`; the two close commands otherwise share one code path and
-one arithmetic, so they differ only in authorization.
+**Source** — who published a command: `GATEWAY_USER`, `GATEWAY_ADMIN`, `ACCOUNTCTL`,
+`RISK_ENGINE`, or the retired `USER` (`docs/adr/0011`). It is attribution, not a
+capability: the only thing a value grants is that `FORCE_CLOSE` is honored from
+`RISK_ENGINE` and from nothing else. The gateway stamps it from the role in its own
+`users` row, and a client never sends it.
 
 **Quote** — the freshest bid/ask the process holds for one symbol, stamped by the
 producer. A quote older than `QUOTE_MAX_AGE` is not a stale price to trade on, it is
@@ -60,7 +75,13 @@ no price at all: `QUOTE_STALE`.
 **Idempotency key** — the primary key of the row a command writes: `account_id`,
 `order_id` or `close_id`. All three are caller-supplied UUIDv7s, so a redelivered
 command collides with the row it already wrote instead of writing a second one. The
-service never mints an id.
+service never mints an id: the gateway mints `account_id` in its provisioning script
+and `order_id`/`close_id` in `POST /orders`.
+
+**Command id** — the envelope's correlation id, and the key of the event a command
+produces. It identifies a *publish attempt*, not a request: the gateway mints a fresh
+one per attempt, so a retry after a lost ack is a replay by natural key with a new
+`command_id`.
 
 **Replay** — a command arriving again after it already succeeded. A replay answers
 `OK` with the stored row, never a conflict and never a recomputation at a moved
@@ -125,4 +146,6 @@ accepted, or accept one it would refuse (`docs/adr/0010`).
 
 **User validation** — `user_id` is carried, stored and never checked against
 anything: trading has no `users` table and does not know what a valid user is. See
-`docs/adr/0009-trading-owns-its-database-and-never-validates-a-user.md`.
+`docs/adr/0009-trading-owns-its-database-and-never-validates-a-user.md`. The
+user↔account *binding* lives in the gateway's `account_bindings` table, and the copy
+here is the gateway's assertion about ownership, not a fact trading consults.

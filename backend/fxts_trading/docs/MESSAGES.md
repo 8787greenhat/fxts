@@ -12,9 +12,9 @@ encoding. Message keys are the lowercase UUID string of the partition key.
 | Topic | Partitions | Key | Producers | Consumers | Group |
 |---|---|---|---|---|---|
 | `fx.orders` | 6 | `account_id` | gateway, risk engine | trading | shared |
-| `fx.accounts` | 6 | `account_id` | gateway | trading | shared |
+| `fx.accounts` | 6 | `account_id` | gateway's `accountctl` | trading | shared |
 | `fx.quotes` | 1 | `symbol` | market data | every trading instance | per instance |
-| `fx.trades` | 6 | `account_id` | trading | gateway, risk engine, anyone | shared |
+| `fx.trades` | 6 | `account_id` | trading | risk engine, anyone — the gateway does not consume it yet | shared |
 | `fx.orders.dlq` | 1 | as received | trading | operators | — |
 | `fx.accounts.dlq` | 1 | as received | trading | operators | — |
 | `fx.quotes.dlq` | 1 | as received | trading | operators | — |
@@ -49,7 +49,7 @@ Every command on a command topic:
 {
   "command_id": "0196b3f2-7c1f-7000-8a21-3e0f9c1d2a44",
   "command_type": "PLACE_ORDER",
-  "source": "USER",
+  "source": "GATEWAY_USER",
   "timestamp": 1763942400000000000,
   "payload": { }
 }
@@ -59,9 +59,28 @@ Every command on a command topic:
 |---|---|---|
 | `command_id` | UUIDv7 string | Unique per command. Echoed in the event, so it is the correlation key and the consumer's dedupe key. |
 | `command_type` | string | One of the six below. Anything else is dead-lettered as `UNKNOWN_COMMAND`. |
-| `source` | string | `USER` or `RISK_ENGINE`. Anything else is `VALIDATION`. |
+| `source` | string | One of the five values below. Anything else is `VALIDATION`. |
 | `timestamp` | Unix nanoseconds | Positive. Accepted as a JSON number or a quoted decimal string. |
 | `payload` | object | Required, per-command shape below. |
+
+### `source`
+
+Who published it, and nothing more: a value grants no permission except the one rule
+below (ADR-0011).
+
+| Value | Who | Notes |
+|---|---|---|
+| `GATEWAY_USER` | `fxts_gateway`, acting for a user whose role is `user` | Stamped from the gateway's own `users` row; a client never sends `source`. |
+| `GATEWAY_ADMIN` | `fxts_gateway`, acting for a user whose role is `admin` | Attribution only. An admin can reach no account it does not own and cannot send `FORCE_CLOSE`. |
+| `ACCOUNTCTL` | `fxts_gateway/cmd/accountctl`, which provisions and funds accounts | The only source that creates accounts. |
+| `RISK_ENGINE` | the risk engine | The only source `FORCE_CLOSE` is honored from. |
+| `USER` | retired | Still accepted: rows written before the rename carry it, and `cmd/loadgen` publishes it. Nothing in production produces it. |
+
+**Who mints what.** The gateway mints `account_id` (`accountctl`), `order_id` and
+`close_id` (`POST /orders`), and a fresh `command_id` for every publish attempt. The
+risk engine mints its own. So a retry after a lost publish arrives with the same
+natural key and a new `command_id`, and trading answers it as a duplicate —
+correlation on `command_id` therefore identifies an *attempt*, not a request.
 
 `timestamp` is the moment the sender produced the command, and it is checked twice:
 
@@ -94,11 +113,15 @@ and this service refuses to route money through a float (ADR-0006).
 
 - `order_id` is the caller's id and the row's primary key. Trading never mints an id:
   this is the idempotency key, so re-sending the same command is safe and re-sending a
-  *different* order with the same `order_id` is `ORDER_CONFLICT`.
+  *different* order with the same `order_id` is `ORDER_CONFLICT`. For orders from the
+  gateway it is a UUIDv7 the gateway minted and returned in the `202` response.
 - `symbol`: 6-9 uppercase letters (`EURUSD`, `GBPUSD`, `KRMUSD`).
 - `side`: `BUY` or `SELL`.
-- `amount`: integer units, greater than zero, at most 1 000 000 000.
-- `user_id` is stored, never validated (ADR-0009).
+- `amount`: integer units, greater than zero, at most 1 000 000 000. Sent as a JSON
+  number; a quoted decimal string is also accepted.
+- `user_id` is stored, never validated (ADR-0009). The gateway keeps the user↔account
+  binding and stamps `user_id` from it (ADR-0009 in reverse: this service is the one
+  that cannot check it).
 
 Priced against the freshest live quote: a BUY opens at the **ask**, a SELL at the
 **bid**. Margin is `price × amount / 10`, with leverage fixed at 10. That margin is
@@ -121,7 +144,8 @@ only trustworthy source of those, and it is what the arithmetic is computed from
 - `close_id` is the caller's id and the close row's primary key.
 - `order_id` must name an `OPEN` order owned by `account_id`.
 - `FORCE_CLOSE` is honored **only** from `source: "RISK_ENGINE"`; from any other
-  source it is `VALIDATION`. The two commands otherwise share one code path and one
+  source it is `VALIDATION` — including `GATEWAY_ADMIN`, which is attribution and not
+  a capability (ADR-0011). The two commands otherwise share one code path and one
   arithmetic — they differ only in who may send them.
 
 A long closes at the ask, a short at the bid. The close releases the margin back to
@@ -244,7 +268,7 @@ One event per command, and only after the transaction behind it committed:
   "schema_version": 1,
   "command_id": "0196b3f2-3333-7000-8a21-3e0f9c1d2a44",
   "command_type": "PLACE_ORDER",
-  "source": "USER",
+  "source": "GATEWAY_USER",
   "account_id": "0196b3f2-2222-7000-8a21-3e0f9c1d2a44",
   "timestamp": 1763942400123456789,
   "status": "OK"
