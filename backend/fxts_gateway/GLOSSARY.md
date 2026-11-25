@@ -115,6 +115,19 @@ write. Reads of one's own record still answer; every write refuses with
 `403 user_suspended`, including refresh, which refuses *before* rotating so that
 lifting a suspension does not require a new login.
 
+## Refusals
+
+**Field rule** — a refusal decided from the value alone: its shape, its length, its
+spelling, or which fields a body may name. Answered before anything is read, with
+`422 validation_failed` naming the field. An operator at a terminal is held to the
+same rules as a caller over HTTP, so there is one list rather than two
+(`docs/adr/0006).
+
+**Read rule** — a refusal only a lookup can decide: whether the account or order is
+the caller's, whether a name or address is still free, whether the account is live,
+whether the caller is over their per-second budget. Those come after the field rules,
+and their answers are `401`, `403`, `404`, `409` and `429`.
+
 ## Paging and money
 
 **Keyset page** — `GET /orders` paging: `(created_at, order_id) DESC`, with the
@@ -125,8 +138,9 @@ one on each.
 **Cursor** — the last row of a page, encoded as base64url of `nanos:uuid`. Opaque
 by contract, and only by that contract: `internal/service/cursor.go` promises that
 a client passes it back unchanged, so a client that parses it is unsupported and
-free to break. Absent on the last page, and there is no offset or page number —
-trading keeps writing while a client pages, and an offset can repeat or skip.
+free to break. One that does not decode is a field rule answered before a page is
+read. Absent on the last page, and there is no offset or page number — trading keeps
+writing while a client pages, and an offset can repeat or skip.
 
 **Money** — `numeric(38,10)` read as `col::text` and answered as a JSON string with
 ten decimals. No float and no decimal arithmetic anywhere on the path. `amount` is

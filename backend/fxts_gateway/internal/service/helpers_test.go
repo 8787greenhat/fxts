@@ -21,12 +21,6 @@ func jwtClaims(iat, exp time.Time, jti string) jwt.RegisteredClaims {
 // is reports whether err wraps target.
 func is(err, target error) bool { return errors.Is(err, target) }
 
-// isValidation reports whether err is a field-validation failure.
-func isValidation(err error) bool {
-	var validation *ValidationError
-	return errors.As(err, &validation)
-}
-
 // mustNotErr fails the test on any error.
 func mustNotErr(t *testing.T, err error) {
 	t.Helper()

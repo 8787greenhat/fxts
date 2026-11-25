@@ -11,7 +11,8 @@ Two tokens per session, both HMAC-signed (HS256), both carrying the same
 Separate signing keys are the point of the design: an access token cannot verify
 as a refresh token, and rewriting the `token_type` claim of one does not help
 either way, because only the matching key can produce a valid signature.
-Everything below is enforced in `internal/service/auth.go`.
+Everything below is enforced in `internal/service/auth.go` — except what a login
+body has to name, which the endpoint refuses before the service is called.
 
 ## Claims
 
@@ -162,8 +163,11 @@ dummy hash, so a missing account and a wrong password take the same time. Both
 answer `401 invalid_credentials` with the same message. There is no "user not
 found" on the login path: the endpoint cannot confirm which accounts exist.
 
-Changing a password requires the current one, verified against the stored hash
-before the new password is validated at all. On success the new hash is stored
+Changing a password requires the current one, verified against the stored hash.
+The new one is held to its length at the endpoint first, so a password too short
+to ever be accepted is refused with `422 validation_failed` without spending a
+bcrypt run on it, and without the caller having to guess whether the current
+password was the problem. On success the new hash is stored
 and the user's refresh token is deleted. No new tokens are issued and the body is
 empty, which forces the client to log in again to continue.
 
@@ -173,9 +177,11 @@ Public signup can only ever produce `user`: `role` is not an accepted field, and
 the service passes the role itself. The one admin path is a startup seed:
 
 - If `ADMIN_USERNAME` and `ADMIN_PASSWORD` are both set and no admin exists, one
-  is created with a derived `@gateway.local` address.
+  is created with a derived `@gateway.local` address, held to the same username and
+  password rules a caller gets `422 validation_failed` for.
 - If an admin already exists, the seed is a no-op — the environment cannot
-  overwrite a password or create a second admin.
+  overwrite a password or create a second admin, and a pair that would not pass
+  those rules is not an error either, because nothing is going to use it.
 - If either variable is missing, the gateway logs a warning and starts anyway.
 
 `role` is constrained by the database to `user` or `admin`, and `status` to

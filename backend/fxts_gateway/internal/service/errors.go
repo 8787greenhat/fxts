@@ -30,6 +30,13 @@ var (
 	// somebody else.
 	ErrOrderNotFound = errors.New("order not found")
 
+	// ErrCursorInvalid is a page cursor that is not one this service handed out. It
+	// is the only field-shaped refusal left in this package: the cursor is this
+	// service's own opaque token, so reading it back is not a rule a client can
+	// break in the way a username or an amount is (see internal/handler/validate.go
+	// for those). The handler answers it as a validation failure all the same.
+	ErrCursorInvalid = errors.New("cursor is not a valid cursor")
+
 	ErrAliasTaken      = errors.New("alias already taken for this user")
 	ErrAccountsExist   = errors.New("this user still has accounts")
 	ErrAccountBound    = errors.New("account is already bound")

@@ -87,7 +87,7 @@ func run() error {
 	bindings := repo.NewBindings(db)
 	reader := repo.NewGatewayReader(trading)
 
-	if err := service.SeedAdmin(ctx, users, config.AdminUsername, config.AdminPassword); err != nil {
+	if err := seedAdmin(ctx, users, config.AdminUsername, config.AdminPassword); err != nil {
 		return err
 	}
 
@@ -147,6 +147,32 @@ func run() error {
 		return nil
 	}
 	return serveResult
+}
+
+// seedAdmin checks the ADMIN_* pair with the same rules the API refuses a malformed
+// username or password with (see internal/handler/validate.go), so the pair an
+// operator puts in the environment is held to what a user would be refused for.
+//
+// The count comes first on purpose: the pair only has to be usable when there is an
+// admin to create, so an environment that already has one stays a no-op whatever its
+// variables say, rather than a failed deploy over a value that is never used.
+// service.SeedAdmin counts again to decide what it does with — one startup query for
+// a rule that belongs at the edge rather than inside the service.
+func seedAdmin(ctx context.Context, users *repo.Users, username, password string) error {
+	if username != "" && password != "" {
+		count, err := users.CountAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			normalized, err := handler.ValidateAdminSeed(username, password)
+			if err != nil {
+				return fmt.Errorf("server: ADMIN_USERNAME/ADMIN_PASSWORD: %w", err)
+			}
+			username = normalized
+		}
+	}
+	return service.SeedAdmin(ctx, users, username, password)
 }
 
 // requireTopic fails startup when a configured topic is not on the cluster.

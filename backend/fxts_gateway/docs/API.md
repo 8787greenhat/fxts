@@ -13,6 +13,12 @@ Each endpoint accepts exactly the fields it documents. Anything else — a
 `role`, a `status`, an `id` — is refused with `400 field_not_allowed`, so a
 client cannot ask to be an admin and cannot rewrite a field the server owns.
 
+Every other refusal that can be decided from the request alone — a value's shape,
+its length, its spelling, which fields an action may name — is answered before
+anything is read, as `422 validation_failed` naming the field: no query, no bcrypt
+comparison, no publish (`docs/adr/0006`). What needs a lookup comes after, and is
+`401`, `403`, `404`, `409` or `429`.
+
 ## Authentication
 
 `POST /auth/login` returns a pair:
@@ -77,9 +83,9 @@ the startup seed.
 }
 ```
 
-Username is normalized to lowercase before it is stored and matched, so `Alice`
-and `alice` are the same account. Email is stored exactly as given, and
-uniqueness compares it lowercased, so `Alice@Example.com` and
+Username is normalized to lowercase as it is checked, before the account is looked
+up or stored, so `Alice` and `alice` are the same account. Email is stored exactly
+as given, and uniqueness compares it lowercased, so `Alice@Example.com` and
 `alice@example.com` collide. Passwords are 8 to 72 characters with no complexity
 rule — length is the only thing bcrypt actually cares about.
 
@@ -274,7 +280,10 @@ Query parameters, all optional:
 `(created_at, order_id)`, so a page boundary cannot split two orders written in the
 same nanosecond and a page cannot drift as new orders arrive above it. A cursor the
 caller mangles or invents is `422 validation_failed`; a client passes it back and
-never reads it.
+never reads it. A `limit` outside 1 to 200, a `status` that is neither `open` nor
+`closed`, a `symbol` in the wrong spelling, and an `account_id` that is not a uuid
+are each the same answer naming the parameter — and none of them reaches trading's
+database.
 
 Orders on a deleted account are included, unconditionally: order history outlives the
 account, and that is the main reason a deleted account keeps its binding.
@@ -306,8 +315,8 @@ Each action accepts exactly its own fields. A `place` that carries `order_id`, o
 the field: quietly ignoring a field would leave the caller believing a request the
 gateway did not make. `symbol` is 6 to 9 uppercase letters, `side` is `buy` or `sell`,
 and `amount` is a positive integer no larger than 1000000000 — `fxts_trading`'s rules,
-checked here so a bad order fails with a message instead of landing in a dead-letter
-queue.
+checked before the command is published so a bad order fails with a message instead of
+landing in a dead-letter queue.
 
 `account_id` must be the caller's own, and for a close `order_id` must be an order on
 that account. Both answer `404` — `account_not_found` and `order_not_found` — for
@@ -382,7 +391,7 @@ one envelope:
 | `409`  | `alias_taken`           | Another of your accounts already answers to that alias           |
 | `409`  | `accounts_exist`        | `DELETE /users/me` while accounts are still bound                |
 | `409`  | `account_bound`         | That id is already bound — `cmd/accountctl` only                 |
-| `422`  | `validation_failed`     | A field failed its rule; the message names the field             |
+| `422`  | `validation_failed`     | A field failed its rule; the message names it, nothing was read  |
 | `429`  | `too_many_requests`     | Over `ORDER_RATE_PER_USER_PER_SEC` commands in one second        |
 | `500`  | `internal_error`        | Something the client cannot act on; the detail goes to logs      |
 | `503`  | `trading_unavailable`   | `fxts_trading`'s database could not be read                      |

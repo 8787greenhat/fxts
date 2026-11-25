@@ -3,11 +3,9 @@ package handler
 import (
 	"context"
 	"net/http"
-	"strconv"
 	"uuid"
 
 	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/service"
 )
 
 // AccountService is what the account handlers need from internal/service.
@@ -37,17 +35,10 @@ func (h *AccountHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	includeDeleted := false
-	if raw := r.URL.Query().Get("include_deleted"); raw != "" {
-		flag, err := strconv.ParseBool(raw)
-		if err != nil {
-			respondServiceErr(w, r, &service.ValidationError{
-				Field:  "include_deleted",
-				Reason: "must be true or false",
-			})
-			return
-		}
-		includeDeleted = flag
+	includeDeleted, err := queryFlag("include_deleted", r.URL.Query())
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
 	}
 
 	list, err := h.accounts.List(r.Context(), userID, includeDeleted)
@@ -61,6 +52,10 @@ func (h *AccountHandler) List(w http.ResponseWriter, r *http.Request) {
 // Rename sets an account's alias and answers 200 with the account's whole body, so
 // a client that renamed an account does not need a second request to see it. Alias
 // is the only field this endpoint can change.
+//
+// The alias is trimmed and held to its length here, so a name nobody could rename
+// away later is never written: the service is handed the label to store and decides
+// only that the account is the caller's and the name is free among their accounts.
 func (h *AccountHandler) Rename(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireScope(w, r, h.auth, model.ScopeAccountsWrite)
 	if !ok {
@@ -71,6 +66,17 @@ func (h *AccountHandler) Rename(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+
+	alias, err := ValidateAlias(req.Alias)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	if req.AccountID == uuid.Nil() {
+		respondServiceErr(w, r, invalid("account_id", "is required"))
+		return
+	}
+	req.Alias = alias
 
 	account, err := h.accounts.Rename(r.Context(), userID, req)
 	if err != nil {

@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,8 +170,10 @@ func TestOrderSubmitDecodesBothActions(t *testing.T) {
 }
 
 // TestOrderSubmitRejectsUnknownFields: the decoder refuses a field it has never
-// heard of. Which fields each action may name is the service's decision, and
-// internal/service/orders_test.go pins that.
+// heard of, before anything about the action is settled. Which fields each action
+// may name is decided at the edge too — TestOrderSubmitRefusesWithoutPublishing
+// pins that, and internal/service/orders_test.go covers the wire translation of
+// what survives that.
 func TestOrderSubmitRejectsUnknownFields(t *testing.T) {
 	api := newAPI(&stubAuth{userID: uuid.New()}, &stubUsers{})
 	accountID := uuid.New()
@@ -243,11 +247,17 @@ func TestAccountsListQuery(t *testing.T) {
 	}
 }
 
-// TestOrdersQueryBecomesAFilter pins the query surface: every parameter is parsed
-// into the service's filter, and a bad one is answered with the field that is
-// wrong rather than a vague 400.
+// TestOrdersQueryBecomesAFilter pins the query surface: every parameter is settled
+// here into the filter the service reads, and a bad one is answered with the field
+// that is wrong rather than a vague 400 — and without asking for a page, so a
+// request nobody can act on is not also a read on fxts_trading.
 func TestOrdersQueryBecomesAFilter(t *testing.T) {
 	accountID := uuid.New()
+	keyOrder := uuid.New()
+	keyNanos := time.Now().Add(-time.Hour).UnixNano()
+	// Whatever this service issued, as an opaque string: the handler never reads it,
+	// it only asks the service whether it is one (see internal/service/cursor.go).
+	cursor := base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(keyNanos, 10) + ":" + keyOrder.String()))
 
 	for _, tc := range []struct {
 		name    string
@@ -255,11 +265,16 @@ func TestOrdersQueryBecomesAFilter(t *testing.T) {
 		want    service.OrderFilter
 		wantErr string
 	}{
-		{"bare", "", service.OrderFilter{}, ""},
-		{"all", "?limit=25&account_id=" + accountID.String() + "&symbol=EURUSD&status=closed&cursor=abc",
-			service.OrderFilter{Limit: 25, AccountID: accountID, Symbol: "EURUSD", Status: "closed", Cursor: "abc"}, ""},
+		{"bare", "", service.OrderFilter{Limit: model.DefaultOrderLimit}, ""},
+		{"all", "?limit=25&account_id=" + accountID.String() + "&symbol=EURUSD&status=closed&cursor=" + cursor,
+			service.OrderFilter{Limit: 25, AccountID: accountID, Symbol: "EURUSD", Status: "closed", KeyNanos: keyNanos, KeyOrderID: keyOrder}, ""},
+		{"a status in either casing", "?status=OPEN", service.OrderFilter{Limit: model.DefaultOrderLimit, Status: "open"}, ""},
 		{"limit not a number", "?limit=many", service.OrderFilter{}, "limit"},
+		{"limit over the ceiling", "?limit=10000", service.OrderFilter{}, "limit"},
 		{"account_id not a uuid", "?account_id=123", service.OrderFilter{}, "account_id"},
+		{"symbol in lowercase", "?symbol=eurusd", service.OrderFilter{}, "symbol"},
+		{"status this service cannot report", "?status=pending", service.OrderFilter{}, "status"},
+		{"cursor that is not a cursor", "?cursor=not-a-cursor", service.OrderFilter{}, "cursor"},
 	} {
 		orders := &stubOrders{page: model.OrderPage{Items: []model.OrderResponse{}}}
 		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
@@ -272,6 +287,9 @@ func TestOrdersQueryBecomesAFilter(t *testing.T) {
 			if !strings.Contains(message, tc.wantErr) {
 				t.Errorf("%s: message %q does not name %q", tc.name, message, tc.wantErr)
 			}
+			if orders.listCalls != 0 {
+				t.Errorf("%s asked for a page anyway", tc.name)
+			}
 			continue
 		}
 		if code != http.StatusOK {
@@ -280,6 +298,99 @@ func TestOrdersQueryBecomesAFilter(t *testing.T) {
 		if orders.filter != tc.want {
 			t.Errorf("%s: filter = %+v, want %+v", tc.name, orders.filter, tc.want)
 		}
+	}
+}
+
+// TestOrderSubmitRefusesWithoutPublishing: which action the body names, and only the
+// fields that action needs, is settled at the edge — an order nobody can place is not
+// worth a publish, and the caller hears which field was wrong rather than learning it
+// from a command trading half-understands (see docs/adr/0003).
+func TestOrderSubmitRefusesWithoutPublishing(t *testing.T) {
+	accountID, orderID := uuid.New(), uuid.New()
+	idText, orderText := accountID.String(), orderID.String()
+
+	for _, tc := range []struct{ name, body, wantField string }{
+		{"no action", `{"account_id":"` + idText + `","symbol":"EURUSD","side":"buy","amount":1}`, "action"},
+		{"an action that is not one", `{"action":"cancel","account_id":"` + idText + `"}`, "action"},
+		{"no account", `{"action":"place","symbol":"EURUSD","side":"buy","amount":1}`, "account_id"},
+		{"a symbol trading would refuse", `{"action":"place","account_id":"` + idText + `","symbol":"eurusd","side":"buy","amount":1}`, "symbol"},
+		{"a side that is not one", `{"action":"place","account_id":"` + idText + `","symbol":"EURUSD","side":"long","amount":1}`, "side"},
+		{"no amount", `{"action":"place","account_id":"` + idText + `","symbol":"EURUSD","side":"buy"}`, "amount"},
+		{"an order_id on a place", `{"action":"place","account_id":"` + idText + `","symbol":"EURUSD","side":"buy","amount":1,"order_id":"` + orderText + `"}`, "order_id"},
+		{"no order_id on a close", `{"action":"close","account_id":"` + idText + `"}`, "order_id"},
+		{"a symbol on a close", `{"action":"close","account_id":"` + idText + `","order_id":"` + orderText + `","symbol":"EURUSD"}`, "symbol"},
+	} {
+		orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}
+		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+
+		code, errCode, message := api.call(t, http.MethodPost, "/orders", "tok", jsonType, tc.body)
+		if code != http.StatusUnprocessableEntity || errCode != "validation_failed" {
+			t.Errorf("%s = %d %s, want 422 validation_failed", tc.name, code, errCode)
+		}
+		if !strings.Contains(message, tc.wantField) {
+			t.Errorf("%s: message %q does not name %q", tc.name, message, tc.wantField)
+		}
+		if orders.submitCalls != 0 {
+			t.Errorf("%s published anyway: %+v", tc.name, orders.body)
+		}
+	}
+}
+
+// TestOrderSubmitHandsDownTheNormalizedBody: what the service is given is the API's
+// own vocabulary, normalized — the lowercase side and the action it spells for the
+// topic itself.
+func TestOrderSubmitHandsDownTheNormalizedBody(t *testing.T) {
+	accountID := uuid.New()
+	orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}
+	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: &stubAccounts{}, orders: orders}
+
+	body := `{"action":"PLACE","account_id":"` + accountID.String() + `","symbol":"EURUSD","side":"SELL","amount":25}`
+	if code, errCode, _ := api.call(t, http.MethodPost, "/orders", "tok", jsonType, body); code != http.StatusAccepted {
+		t.Fatalf("status = %d %s, want 202", code, errCode)
+	}
+	want := model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: model.SideSell, Amount: 25}
+	if orders.body != want {
+		t.Errorf("service got %+v, want %+v", orders.body, want)
+	}
+}
+
+// TestRenameRefusesWithoutWriting: an alias nobody could rename away later, or no
+// account to rename, is answered here rather than written.
+func TestRenameRefusesWithoutWriting(t *testing.T) {
+	accountID := uuid.New()
+
+	for _, tc := range []struct{ name, body, wantField string }{
+		{"no alias", `{"account_id":"` + accountID.String() + `","alias":""}`, "alias"},
+		{"spaces only", `{"account_id":"` + accountID.String() + `","alias":"   "}`, "alias"},
+		{"over the ceiling", `{"account_id":"` + accountID.String() + `","alias":"` + strings.Repeat("x", maxAliasLen+1) + `"}`, "alias"},
+		{"a newline", `{"account_id":"` + accountID.String() + `","alias":"bad\nname"}`, "alias"},
+		{"no account", `{"alias":"Nameless"}`, "account_id"},
+	} {
+		accounts := &stubAccounts{account: model.AccountResponse{AccountID: accountID.String()}}
+		api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+
+		code, errCode, message := api.call(t, http.MethodPut, "/accounts", "tok", jsonType, tc.body)
+		if code != http.StatusUnprocessableEntity || errCode != "validation_failed" {
+			t.Errorf("%s = %d %s, want 422 validation_failed", tc.name, code, errCode)
+		}
+		if !strings.Contains(message, tc.wantField) {
+			t.Errorf("%s: message %q does not name %q", tc.name, message, tc.wantField)
+		}
+		if accounts.renameCalls != 0 {
+			t.Errorf("%s renamed anyway: %+v", tc.name, accounts.renameReq)
+		}
+	}
+
+	// Surrounding whitespace is not part of the name, and the case the user typed is
+	// kept: the service is handed the label to store, already trimmed.
+	accounts := &stubAccounts{account: model.AccountResponse{AccountID: accountID.String()}}
+	api := &api{auth: &stubAuth{userID: uuid.New()}, users: &stubUsers{}, accounts: accounts, orders: &stubOrders{}}
+	if code, errCode, _ := api.call(t, http.MethodPut, "/accounts", "tok", jsonType,
+		`{"account_id":"`+accountID.String()+`","alias":"  My Desk  "}`); code != http.StatusOK {
+		t.Fatalf("a legal alias = %d %s, want 200", code, errCode)
+	}
+	if accounts.renameReq.Alias != "My Desk" || accounts.renameReq.AccountID != accountID {
+		t.Errorf("service got %+v, want the trimmed alias and the account id", accounts.renameReq)
 	}
 }
 
@@ -309,6 +420,9 @@ func TestOrdersPageBody(t *testing.T) {
 // is produced through the endpoint that reports it, so the table also pins which
 // service error is reachable from which route.
 func TestTradingErrorMapping(t *testing.T) {
+	// ids that are actually ids: a request naming none is refused at the edge, so
+	// these bodies carry a real one and the service's answer is what the response is
+	// about. The zero uuid would prove only that the handler notices its absence.
 	tests := []struct {
 		err      error
 		method   string
@@ -318,17 +432,16 @@ func TestTradingErrorMapping(t *testing.T) {
 		wantText string
 	}{
 		{service.ErrScopeMissing, http.MethodGet, "/accounts", "", http.StatusForbidden, "scope_missing"},
-		{service.ErrAccountNotFound, http.MethodGet, "/orders?account_id=00000000-0000-0000-0000-000000000000", "", http.StatusNotFound, "account_not_found"},
-		{service.ErrAccountNotFound, http.MethodPut, "/accounts", `{"account_id":"00000000-0000-0000-0000-000000000000","alias":"main"}`, http.StatusNotFound, "account_not_found"},
-		{service.ErrOrderNotFound, http.MethodPost, "/orders", `{"action":"close","account_id":"00000000-0000-0000-0000-000000000000","order_id":"00000000-0000-0000-0000-000000000000"}`, http.StatusNotFound, "order_not_found"},
-		{service.ErrAliasTaken, http.MethodPut, "/accounts", `{"account_id":"00000000-0000-0000-0000-000000000000","alias":"main"}`, http.StatusConflict, "alias_taken"},
-		{service.ErrAccountBound, http.MethodPut, "/accounts", `{"account_id":"00000000-0000-0000-0000-000000000000","alias":"main"}`, http.StatusConflict, "account_bound"},
-		{service.ErrUserSuspended, http.MethodPost, "/orders", `{"action":"place","account_id":"00000000-0000-0000-0000-000000000000","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusForbidden, "user_suspended"},
-		{service.ErrTooManyRequests, http.MethodPost, "/orders", `{"action":"place","account_id":"00000000-0000-0000-0000-000000000000","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusTooManyRequests, "too_many_requests"},
+		{service.ErrAccountNotFound, http.MethodGet, "/orders?account_id=11111111-1111-1111-1111-111111111111", "", http.StatusNotFound, "account_not_found"},
+		{service.ErrAccountNotFound, http.MethodPut, "/accounts", `{"account_id":"11111111-1111-1111-1111-111111111111","alias":"main"}`, http.StatusNotFound, "account_not_found"},
+		{service.ErrOrderNotFound, http.MethodPost, "/orders", `{"action":"close","account_id":"11111111-1111-1111-1111-111111111111","order_id":"22222222-2222-2222-2222-222222222222"}`, http.StatusNotFound, "order_not_found"},
+		{service.ErrAliasTaken, http.MethodPut, "/accounts", `{"account_id":"11111111-1111-1111-1111-111111111111","alias":"main"}`, http.StatusConflict, "alias_taken"},
+		{service.ErrAccountBound, http.MethodPut, "/accounts", `{"account_id":"11111111-1111-1111-1111-111111111111","alias":"main"}`, http.StatusConflict, "account_bound"},
+		{service.ErrUserSuspended, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusForbidden, "user_suspended"},
+		{service.ErrTooManyRequests, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusTooManyRequests, "too_many_requests"},
 		{service.ErrTradingDown, http.MethodGet, "/accounts", "", http.StatusServiceUnavailable, "trading_unavailable"},
 		{service.ErrTradingDown, http.MethodGet, "/orders", "", http.StatusServiceUnavailable, "trading_unavailable"},
-		{service.ErrPublishFailed, http.MethodPost, "/orders", `{"action":"place","account_id":"00000000-0000-0000-0000-000000000000","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusServiceUnavailable, "order_publish_failed"},
-		{&service.ValidationError{Field: "symbol", Reason: "must be 6-9 uppercase letters"}, http.MethodPost, "/orders", `{"action":"place","account_id":"00000000-0000-0000-0000-000000000000","symbol":"eurusd","side":"buy","amount":1}`, http.StatusUnprocessableEntity, "validation_failed"},
+		{service.ErrPublishFailed, http.MethodPost, "/orders", `{"action":"place","account_id":"11111111-1111-1111-1111-111111111111","symbol":"EURUSD","side":"buy","amount":1}`, http.StatusServiceUnavailable, "order_publish_failed"},
 		{errors.New("pool: connection refused"), http.MethodGet, "/orders", "", http.StatusInternalServerError, "internal_error"},
 	}
 

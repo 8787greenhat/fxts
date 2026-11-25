@@ -53,9 +53,16 @@ func NewAuthHandler(auth AuthService) *AuthHandler {
 
 // Login answers 200 with a fresh pair. A wrong username and a wrong password
 // are the same answer, so the response cannot confirm which accounts exist.
+// A body missing either field is the different case, and is refused here: a
+// request that names nothing to check is malformed rather than a failed guess.
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var cred model.Credential
 	if !decodeJSON(w, r, &cred) {
+		return
+	}
+	cred, err := ValidateCredential(cred)
+	if err != nil {
+		respondServiceErr(w, r, err)
 		return
 	}
 

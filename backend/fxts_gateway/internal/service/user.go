@@ -23,26 +23,19 @@ func NewUsers(users userStore, tokens tokenStore) *Users {
 
 // Create signs up a public account. It can only ever produce model.RoleUser;
 // admins come from SeedAdmin.
+//
+// The username, email and password have been checked, and the username normalized to
+// lowercase, by the edge before this is called (see internal/handler/validate.go).
+// So the first thing this does is the thing only a database can answer: whether the
+// name and the address are still free.
 func (s *Users) Create(ctx context.Context, req model.CreateUserRequest) (model.UserResponse, error) {
-	username, err := validateUsername(req.Username)
-	if err != nil {
-		return model.UserResponse{}, err
-	}
-	email, err := validateEmail(req.Email)
-	if err != nil {
-		return model.UserResponse{}, err
-	}
-	if err := validatePassword(req.Password); err != nil {
-		return model.UserResponse{}, err
-	}
-
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		return model.UserResponse{}, err
 	}
 	id := uuid.NewV7()
 
-	user, err := s.users.Create(ctx, id, username, email, string(hash), model.RoleUser)
+	user, err := s.users.Create(ctx, id, req.Username, req.Email, string(hash), model.RoleUser)
 	if err != nil {
 		return model.UserResponse{}, storeErr(err)
 	}
@@ -60,7 +53,8 @@ func (s *Users) Me(ctx context.Context, id uuid.UUID) (model.UserResponse, error
 }
 
 // Patch applies the allow-listed fields (username, email) and keeps the
-// immutable id, so existing tokens stay valid across a rename.
+// immutable id, so existing tokens stay valid across a rename. Both fields arrive
+// checked and normalized by the edge; a nil one means the caller left it alone.
 func (s *Users) Patch(ctx context.Context, id uuid.UUID, req model.PatchUserRequest) (model.UserResponse, error) {
 	user, err := s.activeUser(ctx, id)
 	if err != nil {
@@ -69,14 +63,10 @@ func (s *Users) Patch(ctx context.Context, id uuid.UUID, req model.PatchUserRequ
 
 	username, email := user.Username, user.Email
 	if req.Username != nil {
-		if username, err = validateUsername(*req.Username); err != nil {
-			return model.UserResponse{}, err
-		}
+		username = *req.Username
 	}
 	if req.Email != nil {
-		if email, err = validateEmail(*req.Email); err != nil {
-			return model.UserResponse{}, err
-		}
+		email = *req.Email
 	}
 
 	updated, err := s.users.UpdateProfile(ctx, id, username, email)
@@ -89,6 +79,9 @@ func (s *Users) Patch(ctx context.Context, id uuid.UUID, req model.PatchUserRequ
 // ChangePassword verifies the current password, stores the new hash, and
 // revokes the user's refresh token. The issued access token stays valid until
 // it expires — see docs/AUTH.md.
+//
+// The new password has already been held to its length by the edge. What only this
+// service can answer is whether the caller knows the password they already have.
 func (s *Users) ChangePassword(ctx context.Context, id uuid.UUID, current, next string) error {
 	user, err := s.activeUser(ctx, id)
 	if err != nil {
@@ -96,9 +89,6 @@ func (s *Users) ChangePassword(ctx context.Context, id uuid.UUID, current, next 
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(current)); err != nil {
 		return ErrInvalidCredentials
-	}
-	if err := validatePassword(next); err != nil {
-		return err
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
@@ -136,6 +126,11 @@ func (s *Users) activeUser(ctx context.Context, id uuid.UUID) (model.User, error
 // SeedAdmin creates the first admin when none exists. Public signup never
 // reaches here. Missing ADMIN_* is a warning, not a startup failure: the
 // gateway still serves user accounts without an admin.
+//
+// The pair arrives already held to the API's own username and password rules, by
+// cmd/server through internal/handler.ValidateAdminSeed — and only when there is an
+// admin to create, which is why the rules are not applied here: an environment that
+// already has admins stays a no-op whatever its environment says.
 func SeedAdmin(ctx context.Context, users userStore, username, password string) error {
 	if username == "" || password == "" {
 		logger.L.Warn("service: ADMIN_USERNAME/ADMIN_PASSWORD not set; no admin account seeded")
@@ -150,13 +145,6 @@ func SeedAdmin(ctx context.Context, users userStore, username, password string) 
 		return nil
 	}
 
-	normalized, err := validateUsername(username)
-	if err != nil {
-		return err
-	}
-	if err := validatePassword(password); err != nil {
-		return err
-	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
@@ -165,9 +153,9 @@ func SeedAdmin(ctx context.Context, users userStore, username, password string) 
 
 	// An admin has no real mailbox, so the address is derived; the uniqueness
 	// index still applies to it.
-	if _, err := users.Create(ctx, id, normalized, normalized+"@gateway.local", string(hash), model.RoleAdmin); err != nil {
+	if _, err := users.Create(ctx, id, username, username+"@gateway.local", string(hash), model.RoleAdmin); err != nil {
 		return storeErr(err)
 	}
-	logger.L.Info("service: seeded admin account", "username", normalized)
+	logger.L.Info("service: seeded admin account", "username", username)
 	return nil
 }

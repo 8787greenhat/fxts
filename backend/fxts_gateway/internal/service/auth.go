@@ -150,14 +150,12 @@ func (a *Auth) VerifyAccessToken(header string) (uuid.UUID, []string, error) {
 
 // Login checks the credentials and issues a fresh pair, evicting whatever
 // refresh token the user held before.
+//
+// The endpoint has already refused an empty username or password
+// (internal/handler.ValidateCredential), so every request here is one worth a
+// comparison: an unknown username still spends the dummy hash's time, which is what
+// keeps a missing account and a wrong password indistinguishable.
 func (a *Auth) Login(ctx context.Context, cred model.Credential) (model.TokenPair, error) {
-	if cred.Username == "" {
-		return model.TokenPair{}, invalid("username", "is required")
-	}
-	if cred.Password == "" {
-		return model.TokenPair{}, invalid("password", "is required")
-	}
-
 	user, err := a.users.GetByUsername(ctx, strings.ToLower(cred.Username))
 	if err != nil {
 		err = storeErr(err)

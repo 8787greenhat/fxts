@@ -244,77 +244,57 @@ func TestSubmitIsRateLimitedPerUser(t *testing.T) {
 	}
 }
 
-// TestSubmitRejectsTheOtherActionsShape: each action names the fields it needs and
-// refuses the other's. Quietly ignoring them would leave a caller believing a
-// request the gateway understood.
-func TestSubmitRejectsTheOtherActionsShape(t *testing.T) {
-	userID, accountID, orderID := uuid.New(), uuid.New(), uuid.New()
-	orders, bindings, trading, pub := newOrderService()
-	bindings.add(accountID, userID, "Main", time.Now())
-	// The order is real and on the caller's own account, so a request that reaches
-	// the ownership check instead of failing on its shape would succeed rather than
-	// answering for the wrong reason.
-	trading.orderOf[orderID] = accountID
+// TestSubmitSpellsTheAPIsWordsForTheTopic: the handler hands down the API's own
+// vocabulary, and translating it into fxts_trading's is this service's job at the
+// seam (see docs/API.md). What comes back is the order id this service minted and the
+// status it answers for a command trading has not applied — see docs/adr/0003.
+func TestSubmitSpellsTheAPIsWordsForTheTopic(t *testing.T) {
+	ctx := context.Background()
 
-	for _, tc := range []struct {
-		name      string
-		req       model.OrderCommandRequest
-		wantField string
-	}{
-		{"place with order_id", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: model.SideBuy, Amount: 1, OrderID: orderID}, "order_id"},
-		{"close with symbol", model.OrderCommandRequest{Action: model.ActionClose, AccountID: accountID, OrderID: orderID, Symbol: "EURUSD"}, "symbol"},
-		{"close with side", model.OrderCommandRequest{Action: model.ActionClose, AccountID: accountID, OrderID: orderID, Side: model.SideBuy}, "side"},
-		{"close with amount", model.OrderCommandRequest{Action: model.ActionClose, AccountID: accountID, OrderID: orderID, Amount: 5}, "amount"},
-		{"no action", model.OrderCommandRequest{AccountID: accountID, Symbol: "EURUSD", Side: model.SideBuy, Amount: 1}, "action"},
-		{"unknown action", model.OrderCommandRequest{Action: "amend", AccountID: accountID}, "action"},
-		{"no account", model.OrderCommandRequest{Action: model.ActionPlace, Symbol: "EURUSD", Side: model.SideBuy, Amount: 1}, "account_id"},
-		{"close with no order", model.OrderCommandRequest{Action: model.ActionClose, AccountID: accountID}, "order_id"},
+	for _, tc := range []struct{ side, want string }{
+		{model.SideBuy, "BUY"},
+		{model.SideSell, "SELL"},
 	} {
-		_, err := orders.Submit(context.Background(), userID, tc.req)
-		if !isValidation(err) || !strings.Contains(err.Error(), tc.wantField) {
-			t.Errorf("%s = %v, want a validation failure naming %q", tc.name, err, tc.wantField)
+		userID, accountID := uuid.New(), uuid.New()
+		orders, bindings, _, pub := newOrderService()
+		bindings.add(accountID, userID, "Main", time.Now())
+
+		req := model.OrderCommandRequest{
+			Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD",
+			Side: tc.side, Amount: model.MaxOrderAmount,
 		}
-	}
-	if len(pub.sent) != 0 {
-		t.Errorf("%d commands published from refused bodies", len(pub.sent))
+		result, err := orders.Submit(ctx, userID, req)
+		if err != nil {
+			t.Fatalf("Submit(%s): %v", tc.side, err)
+		}
+		if result.Status != model.OrderPending || result.OrderID == "" {
+			t.Errorf("result = %+v, want pending with the minted order id", result)
+		}
+
+		var payload model.PlaceOrderPayload
+		pub.one(t).payload(t, &payload)
+		if payload.Side != tc.want || payload.Symbol != "EURUSD" || payload.Amount != model.MaxOrderAmount {
+			t.Errorf("payload = %+v, want %s at the ceiling on EURUSD", payload, tc.want)
+		}
 	}
 }
 
-// TestSubmitRejectsValuesTradingWouldReject: a bad symbol, side or amount fails
-// here with something a client can read, instead of landing in a dead-letter queue.
-func TestSubmitRejectsValuesTradingWouldReject(t *testing.T) {
+// TestSubmitRefusesAnActionTheEndpointDoesNotOffer: a command naming something other
+// than place or close came from a caller that did not go through POST /orders, so it
+// is a bug to report rather than a request to refuse politely — and nothing reaches
+// the topic either way.
+func TestSubmitRefusesAnActionTheEndpointDoesNotOffer(t *testing.T) {
 	userID, accountID := uuid.New(), uuid.New()
 	orders, bindings, _, pub := newOrderService()
 	bindings.add(accountID, userID, "Main", time.Now())
-	ctx := context.Background()
 
-	for _, tc := range []struct {
-		field string
-		req   model.OrderCommandRequest
-	}{
-		{"symbol", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "eurusd", Side: model.SideBuy, Amount: 1}},
-		{"symbol", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EUR", Side: model.SideBuy, Amount: 1}},
-		{"symbol", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD1", Side: model.SideBuy, Amount: 1}},
-		{"side", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: "long", Amount: 1}},
-		{"amount", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: model.SideBuy, Amount: 0}},
-		{"amount", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: model.SideBuy, Amount: -5}},
-		{"amount", model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: model.SideBuy, Amount: model.MaxOrderAmount + 1}},
-	} {
-		_, err := orders.Submit(ctx, userID, tc.req)
-		if !isValidation(err) || !strings.Contains(err.Error(), tc.field) {
-			t.Errorf("%+v = %v, want a validation failure naming %q", tc.req, err, tc.field)
+	for _, action := range []string{"", "cancel", "amend", "PLACE"} {
+		if _, err := orders.Submit(context.Background(), userID, model.OrderCommandRequest{Action: action, AccountID: accountID}); err == nil {
+			t.Errorf("Submit(action %q) = nil, want a caller bug reported", action)
 		}
 	}
-
-	// The ceiling itself is legal, and the side is normalised to trading's spelling.
-	req := model.OrderCommandRequest{Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD", Side: "SELL", Amount: model.MaxOrderAmount}
-	if _, err := orders.Submit(ctx, userID, req); err != nil {
-		t.Fatalf("Submit at the ceiling: %v", err)
-	}
-	var payload model.PlaceOrderPayload
-	pub.one(t).payload(t, &payload)
-	if payload.Side != "SELL" || payload.Amount != model.MaxOrderAmount {
-		t.Errorf("payload = %+v, want SELL at the ceiling", payload)
+	if len(pub.sent) != 0 {
+		t.Errorf("%d commands published from actions the endpoint does not offer", len(pub.sent))
 	}
 }
 
@@ -567,9 +547,9 @@ func TestListCutsAPageAndPointsAtTheLastRow(t *testing.T) {
 	if page.NextCursor == nil {
 		t.Fatal("no next_cursor on a full page")
 	}
-	nanos, orderID, err := decodeCursor(*page.NextCursor)
+	nanos, orderID, err := DecodeCursor(*page.NextCursor)
 	if err != nil {
-		t.Fatalf("decodeCursor: %v", err)
+		t.Fatalf("DecodeCursor: %v", err)
 	}
 	last := page.Items[2]
 	if nanos != trading.orders[2].CreatedAt {
@@ -589,8 +569,9 @@ func TestListCutsAPageAndPointsAtTheLastRow(t *testing.T) {
 	}
 }
 
-// TestListSendsFiltersToTheQuery pins the translation from query parameters to the
-// view's own vocabulary, including the cursor becoming a keyset position.
+// TestListSendsFiltersToTheQuery pins the translation from an accepted filter to the
+// view's own vocabulary: the API's lowercase status becomes the word gateway_orders
+// stores, and the keyset position the handler decoded travels as given.
 func TestListSendsFiltersToTheQuery(t *testing.T) {
 	userID, accountID := uuid.New(), uuid.New()
 	keyNanos := time.Now().Add(-time.Hour).UnixNano()
@@ -601,7 +582,7 @@ func TestListSendsFiltersToTheQuery(t *testing.T) {
 
 	_, err := orders.List(context.Background(), userID, OrderFilter{
 		AccountID: accountID, Symbol: "EURUSD", Status: model.OrderClosed, Limit: 25,
-		Cursor: encodeCursor(keyNanos, keyOrder),
+		KeyNanos: keyNanos, KeyOrderID: keyOrder,
 	})
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -622,37 +603,37 @@ func TestListSendsFiltersToTheQuery(t *testing.T) {
 	if _, err := orders.List(context.Background(), userID, OrderFilter{}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if trading.lastQuery.Limit != defaultOrderLimit+1 || trading.lastQuery.KeyNanos != 0 || trading.lastQuery.Symbol != "" || trading.lastQuery.Statuses != nil {
+	if trading.lastQuery.Limit != model.DefaultOrderLimit+1 || trading.lastQuery.KeyNanos != 0 || trading.lastQuery.Symbol != "" || trading.lastQuery.Statuses != nil {
 		t.Errorf("bare query = %+v, want the default limit and no filters", trading.lastQuery)
 	}
 }
 
-// TestListRefusesBadPaging: a limit or a status nobody can act on is named in the
-// error rather than answered with an empty list a client reads as "no orders".
-func TestListRefusesBadPaging(t *testing.T) {
+// TestListBoundsAPageNobodyBounded: the endpoint refuses a page outside the bounds,
+// so a filter that arrives unbounded came from somewhere other than GET /orders.
+// Clamping rather than refusing keeps such a caller from asking for every order a
+// user has ever had, which is the only thing a limit is here to prevent.
+func TestListBoundsAPageNobodyBounded(t *testing.T) {
 	userID, accountID := uuid.New(), uuid.New()
 	orders, bindings, trading, _ := newOrderService()
 	bindings.add(accountID, userID, "Main", time.Now())
 
-	for _, tc := range []struct {
-		name   string
-		filter OrderFilter
-		field  string
-	}{
-		{"limit zero is the default", OrderFilter{Limit: -1}, "limit"},
-		{"limit above the ceiling", OrderFilter{Limit: maxOrderLimit + 1}, "limit"},
-		{"status this service cannot report", OrderFilter{Status: "pending"}, "status"},
-		{"symbol in lowercase", OrderFilter{Symbol: "eurusd"}, "symbol"},
-		{"cursor that is not a cursor", OrderFilter{Cursor: "not-base64-at-all!"}, "cursor"},
-		{"cursor with no id", OrderFilter{Cursor: "MTIzNDU="}, "cursor"},
-	} {
-		_, err := orders.List(context.Background(), userID, tc.filter)
-		if !isValidation(err) || !strings.Contains(err.Error(), tc.field) {
-			t.Errorf("%s = %v, want a validation failure naming %q", tc.name, err, tc.field)
+	for _, limit := range []int{-1, 0, model.MaxOrderLimit + 1, 1_000_000} {
+		trading.lastQuery = repo.OrdersQuery{}
+		if _, err := orders.List(context.Background(), userID, OrderFilter{Limit: limit}); err != nil {
+			t.Fatalf("List(limit %d): %v", limit, err)
 		}
-		if trading.calls != 0 {
-			t.Errorf("%s reached the database anyway", tc.name)
+		if trading.lastQuery.Limit != model.DefaultOrderLimit+1 {
+			t.Errorf("limit %d queried with %d, want the default page plus the probe row", limit, trading.lastQuery.Limit)
 		}
+	}
+
+	// A page inside the bounds is asked for as it was given.
+	trading.lastQuery = repo.OrdersQuery{}
+	if _, err := orders.List(context.Background(), userID, OrderFilter{Limit: model.MaxOrderLimit}); err != nil {
+		t.Fatalf("List(limit at the ceiling): %v", err)
+	}
+	if trading.lastQuery.Limit != model.MaxOrderLimit+1 {
+		t.Errorf("limit at the ceiling queried with %d, want %d", trading.lastQuery.Limit, model.MaxOrderLimit+1)
 	}
 }
 

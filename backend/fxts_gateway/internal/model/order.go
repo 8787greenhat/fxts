@@ -32,6 +32,16 @@ const (
 	MaxOrderAmount = 1_000_000_000
 )
 
+// The page size's bounds, part of the API contract like the amount ceiling. The
+// default is generous enough that a client rarely sees a second page, and the
+// ceiling is what keeps one request from asking for every order a user has ever had.
+// The handler refuses a ?limit= outside them; the service clamps to them so a page
+// that somehow did not come through the edge cannot turn into an unbounded read.
+const (
+	DefaultOrderLimit = 50
+	MaxOrderLimit     = 200
+)
+
 // PlaceOrderRequest is the body of POST /orders with action "place".
 type PlaceOrderRequest struct {
 	AccountID uuid.UUID `json:"account_id"`

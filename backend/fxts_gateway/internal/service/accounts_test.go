@@ -237,10 +237,10 @@ func TestRenameKeepsCaseButCollidesAcrossCase(t *testing.T) {
 	second := accountWith(t, user, bindings, trading, "Spare", time.Now())
 	accounts := NewAccounts(bindings, trading)
 
-	item, err := accounts.Rename(context.Background(), user, model.RenameAccountRequest{AccountID: second, Alias: "  My Desk  "})
+	item, err := accounts.Rename(context.Background(), user, model.RenameAccountRequest{AccountID: second, Alias: "My Desk"})
 	mustNotErr(t, err)
 	if item.Alias != "My Desk" {
-		t.Errorf("alias = %q, want the typed name trimmed but not lowercased", item.Alias)
+		t.Errorf("alias = %q, want the typed name stored as it arrived, not lowercased", item.Alias)
 	}
 
 	_, err = accounts.Rename(context.Background(), user, model.RenameAccountRequest{AccountID: second, Alias: "main"})
@@ -301,50 +301,6 @@ func TestRenameOfADeletedAccount(t *testing.T) {
 	mustNotErr(t, err)
 	if item.Alias != "Used to be mine" || item.Status != model.AccountDeleted {
 		t.Errorf("item = %+v, want the new alias and status deleted", item)
-	}
-}
-
-// TestRenameRefusesBadAliases before writing anything: a stored alias nobody can
-// rename away later is worse than a refused request.
-func TestRenameRefusesBadAliases(t *testing.T) {
-	user, accountID := uuid.New(), uuid.New()
-	bindings, trading := newFakeBindings(), newFakeTrading()
-	bindings.add(accountID, user, "Fine", time.Now())
-	accounts := NewAccounts(bindings, trading)
-	ctx := context.Background()
-
-	for _, tc := range []struct {
-		name  string
-		alias string
-	}{
-		{"empty", ""},
-		{"spaces only", "   "},
-		{"over the ceiling", strings.Repeat("x", maxAliasLen+1)},
-		{"a control character", "bad\x00name"},
-		{"a newline", "bad\nname"},
-	} {
-		_, err := accounts.Rename(ctx, user, model.RenameAccountRequest{AccountID: accountID, Alias: tc.alias})
-		if !isValidation(err) || !strings.Contains(err.Error(), "alias") {
-			t.Errorf("%s alias %q = %v, want a validation failure naming alias", tc.name, tc.alias, err)
-		}
-	}
-	if bindings.rows[accountID].Alias != "Fine" {
-		t.Errorf("a refused rename wrote %q", bindings.rows[accountID].Alias)
-	}
-	// The ceiling itself is legal.
-	if _, err := accounts.Rename(ctx, user, model.RenameAccountRequest{AccountID: accountID, Alias: strings.Repeat("x", maxAliasLen)}); err != nil {
-		t.Errorf("an alias at the ceiling = %v, want success", err)
-	}
-}
-
-// TestRenameRequiresAnAccountID: without one there is nothing to rename, and the
-// handler's decoder cannot tell a missing uuid from a zero one.
-func TestRenameRequiresAnAccountID(t *testing.T) {
-	bindings, trading := newFakeBindings(), newFakeTrading()
-
-	_, err := NewAccounts(bindings, trading).Rename(context.Background(), uuid.New(), model.RenameAccountRequest{Alias: "Nameless"})
-	if !isValidation(err) || !strings.Contains(err.Error(), "account_id") {
-		t.Errorf("Rename with no account_id = %v, want a validation failure naming account_id", err)
 	}
 }
 

@@ -104,48 +104,19 @@ func TestProvisionKeepsTheBindingWhenThePublishFails(t *testing.T) {
 	}
 }
 
-// TestProvisionRefusesBeforeWritingAnything: an alias or a seed the operator typed
-// wrongly must not leave a binding, or a command, behind.
-func TestProvisionRefusesBeforeWritingAnything(t *testing.T) {
-	userID := uuid.New()
-
-	for _, tc := range []struct {
-		name    string
-		alias   string
-		balance string
-		field   string
-	}{
-		{"no alias", "", "1000", "alias"},
-		{"an alias over the ceiling", strings.Repeat("x", maxAliasLen+1), "1000", "alias"},
-		{"no balance", "Main", "", "balance"},
-		{"a negative seed", "Main", "-1", "balance"},
-		{"too many decimal places", "Main", "1.00000000000", "balance"},
-		{"not a number", "Main", "1000abc", "balance"},
-	} {
-		provisioner, bindings, _, pub := newProvisioner()
-		_, err := provisioner.Provision(context.Background(), userID, tc.alias, tc.balance)
-		if !isValidation(err) || !strings.Contains(err.Error(), tc.field) {
-			t.Errorf("%s = %v, want a validation failure naming %q", tc.name, err, tc.field)
-		}
-		if len(bindings.rows) != 0 {
-			t.Errorf("%s recorded a binding anyway", tc.name)
-		}
-		if len(pub.sent) != 0 {
-			t.Errorf("%s published a command anyway", tc.name)
-		}
-	}
-}
-
-// TestProvisionTrimsButKeepsTheAliasAsTyped: uniqueness is compared case-folded
-// while the stored name is what the user wrote, the same rule PUT /accounts uses.
-func TestProvisionTrimsButKeepsTheAliasAsTyped(t *testing.T) {
+// TestProvisionStoresTheAliasAsTyped: what cmd/accountctl handed over is what the
+// binding carries. Trimming and length are the edge's answer
+// (internal/handler.ValidateAlias, which accountctl calls before provisioning), and
+// uniqueness is compared case-folded by the index, so the stored name stays as the
+// operator wrote it.
+func TestProvisionStoresTheAliasAsTyped(t *testing.T) {
 	userID := uuid.New()
 	provisioner, bindings, _, pub := newProvisioner()
 
-	binding, err := provisioner.Provision(context.Background(), userID, "  My Desk  ", "1000")
+	binding, err := provisioner.Provision(context.Background(), userID, "My Desk", "1000")
 	mustNotErr(t, err)
 	if binding.Alias != "My Desk" {
-		t.Errorf("alias = %q, want it trimmed", binding.Alias)
+		t.Errorf("alias = %q, want it stored as given", binding.Alias)
 	}
 	if bindings.rows[binding.AccountID].Alias != "My Desk" {
 		t.Errorf("the stored alias is %q", bindings.rows[binding.AccountID].Alias)

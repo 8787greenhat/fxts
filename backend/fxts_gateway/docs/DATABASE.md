@@ -37,8 +37,8 @@ UUIDv7 sorts by creation time, which keeps the primary key b-tree appending
 instead of scattering inserts.
 
 **`username`** is stored lowercase because that is how it is matched on login.
-The service normalizes before inserting, so the unique constraint is the whole
-case-insensitivity story and no index expression is needed.
+The endpoint normalizes before the service is asked to insert, so the unique
+constraint is the whole case-insensitivity story and no index expression is needed.
 
 **`email`** is stored exactly as the user typed it — that is the address they
 will want to see — while uniqueness is enforced by an expression index on

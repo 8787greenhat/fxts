@@ -17,9 +17,9 @@ func TestCursorRoundTrip(t *testing.T) {
 	orderID := uuid.NewV7()
 
 	raw := encodeCursor(nanos, orderID)
-	gotNanos, gotID, err := decodeCursor(raw)
+	gotNanos, gotID, err := DecodeCursor(raw)
 	if err != nil {
-		t.Fatalf("decodeCursor: %v", err)
+		t.Fatalf("DecodeCursor: %v", err)
 	}
 	if gotNanos != nanos || gotID != orderID {
 		t.Errorf("round trip = %d/%v, want %d/%v", gotNanos, gotID, nanos, orderID)
@@ -52,17 +52,21 @@ func TestCursorIsOpaqueToAClient(t *testing.T) {
 // why GET /orders needs no separate first-page parameter.
 func TestEmptyCursorIsTheFirstPage(t *testing.T) {
 	for _, raw := range []string{"", "   "} {
-		nanos, orderID, err := decodeCursor(raw)
+		nanos, orderID, err := DecodeCursor(raw)
 		if err != nil {
-			t.Errorf("decodeCursor(%q) = %v, want no error", raw, err)
+			t.Errorf("DecodeCursor(%q) = %v, want no error", raw, err)
 			continue
 		}
 		if nanos != 0 || orderID != uuid.Nil() {
-			t.Errorf("decodeCursor(%q) = %d/%v, want the newest position 0/%v", raw, nanos, orderID, uuid.Nil())
+			t.Errorf("DecodeCursor(%q) = %d/%v, want the newest position 0/%v", raw, nanos, orderID, uuid.Nil())
 		}
 	}
 }
 
+// TestDecodeCursorRefusesAnythingThatIsNotOne. A cursor is this service's own token,
+// so decoding is the one field-shaped refusal that stays here rather than at the
+// edge — and the handler asks before it asks for a page, which is what
+// internal/handler's tests pin.
 func TestDecodeCursorRefusesAnythingThatIsNotOne(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -79,9 +83,9 @@ func TestDecodeCursorRefusesAnythingThatIsNotOne(t *testing.T) {
 		{"an order id that is not a uuid", base64.RawURLEncoding.EncodeToString([]byte("1700000000000000000:not-a-uuid"))},
 		{"a valid cursor with text appended", encodeCursor(time.Now().UnixNano(), uuid.NewV7()) + "x"},
 	} {
-		_, _, err := decodeCursor(tc.raw)
-		if !isValidation(err) || !strings.Contains(err.Error(), "cursor") {
-			t.Errorf("%s = %v, want a validation failure naming cursor", tc.name, err)
+		_, _, err := DecodeCursor(tc.raw)
+		if !is(err, ErrCursorInvalid) || !strings.Contains(err.Error(), "cursor") {
+			t.Errorf("%s = %v, want ErrCursorInvalid naming cursor", tc.name, err)
 		}
 	}
 }
@@ -91,7 +95,7 @@ func TestDecodeCursorRefusesAnythingThatIsNotOne(t *testing.T) {
 // than from anything the caller supplies.
 func TestACursorIsNotATemplate(t *testing.T) {
 	issued := encodeCursor(time.Now().UnixNano(), uuid.NewV7())
-	if _, _, err := decodeCursor(issued); err != nil {
+	if _, _, err := DecodeCursor(issued); err != nil {
 		t.Errorf("a cursor this service issued was refused: %v", err)
 	}
 	if strings.Contains(issued, "EURUSD") || strings.Contains(issued, "OPEN") {

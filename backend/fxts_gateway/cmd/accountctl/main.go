@@ -21,6 +21,7 @@ import (
 
 	"fxts_gateway/internal/broker"
 	"fxts_gateway/internal/config"
+	"fxts_gateway/internal/handler"
 	"fxts_gateway/internal/logger"
 	"fxts_gateway/internal/repo"
 	"fxts_gateway/internal/service"
@@ -112,7 +113,20 @@ func run() error {
 		return err
 	}
 
-	binding, err := provisioner.Provision(ctx, userID, *alias, *balance)
+	// What the operator typed is held to the same rules the API answers a caller
+	// with, before anything is minted or published: a wrongly typed alias or seed
+	// should be a message at the terminal, not a binding and a command nobody can
+	// undo (see docs/adr/0001).
+	label, err := handler.ValidateAlias(*alias)
+	if err != nil {
+		return err
+	}
+	seed, err := handler.ValidateBalance(*balance)
+	if err != nil {
+		return err
+	}
+
+	binding, err := provisioner.Provision(ctx, userID, label, seed)
 	if err != nil {
 		return err
 	}

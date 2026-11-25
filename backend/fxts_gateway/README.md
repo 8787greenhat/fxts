@@ -59,8 +59,8 @@ code:
 ```
 cmd/server/         entrypoint: config, two databases, broker probe, routes, purge worker
 cmd/accountctl/     provisions a trading account: binding, alias, CREATE_ACCOUNT, verify
-internal/handler/   HTTP surface: decode, validate, one error envelope
-internal/service/   the rules, with no http types in sight
+internal/handler/   HTTP surface: decode, the field rules, one error envelope
+internal/service/   what only a read can decide, with no http types in sight
 internal/repo/      Postgres: two pools, schema.sql, users, refresh tokens, bindings, views
 internal/broker/    publishing: Kafka/Redpanda or Pulsar, chosen by MQ_KIND
 internal/model/     request, response, token, scope, and command types
@@ -73,7 +73,9 @@ The dependency arrow points one way: handler → service → repo and service �
 broker. The service layer takes the raw `Authorization` header rather than an
 `http.Request`, which is why it can be tested without a server, and
 `internal/broker` is the only package that knows which message system is behind
-it — `MQ_KIND` picks one, exactly as `fxts_trading` does.
+it — `MQ_KIND` picks one, exactly as `fxts_trading` does. Nothing about a request's
+shape is decided below the handler: a request that could not have been accepted is
+answered before the service is called at all (`docs/adr/0006`).
 
 ## Run it locally
 

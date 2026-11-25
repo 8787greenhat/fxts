@@ -46,15 +46,20 @@ func respondError(w http.ResponseWriter, status int, code, message string) {
 	respondJSON(w, status, errorEnvelope{Error: errorFields{Code: code, Message: message}})
 }
 
-// respondServiceErr maps a service error onto a status and a code. Anything
-// unrecognized is an internal error: the detail goes to the logs, not to the
-// client.
+// respondServiceErr maps a failure onto a status and a code: a validation error this
+// package raised, or an error internal/service returned. Anything unrecognized is an
+// internal error: the detail goes to the logs, not to the client.
 func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
-	var validation *service.ValidationError
+	var validation *ValidationError
 
 	switch {
 	case errors.As(err, &validation):
 		respondError(w, http.StatusUnprocessableEntity, "validation_failed", validation.Error())
+	// The page cursor is the service's own token, so only it can say whether one is
+	// real. The endpoint asks before it asks for a page, and this is the answer it
+	// gives back.
+	case errors.Is(err, service.ErrCursorInvalid):
+		respondError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrDuplicateUsername):
 		respondError(w, http.StatusConflict, "duplicate_username", "username already taken")
 	case errors.Is(err, service.ErrDuplicateEmail):

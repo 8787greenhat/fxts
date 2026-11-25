@@ -41,12 +41,30 @@ func (h *UserHandler) currentUser(w http.ResponseWriter, r *http.Request) (uuid.
 	return id, true
 }
 
-// Create is public signup: it always yields a "user" account.
+// Create is public signup: it always yields a "user" account. The body is held to
+// the account rules here, and the username is handed down normalized, so the service
+// begins with the uniqueness read.
 func (h *UserHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var req model.CreateUserRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+
+	username, err := ValidateUsername(req.Username)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	email, err := ValidateEmail(req.Email)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	if err := ValidatePassword(req.Password); err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	req.Username, req.Email = username, email
 
 	created, err := h.users.Create(r.Context(), req)
 	if err != nil {
@@ -73,7 +91,9 @@ func (h *UserHandler) Me(w http.ResponseWriter, r *http.Request) {
 }
 
 // Patch updates the allow-listed fields. The struct's json tags are the whole
-// allow-list, so id, role and status are refused by decodeJSON.
+// allow-list, so id, role and status are refused by decodeJSON. A field that is
+// present is checked and normalized here: the service is handed the values to store,
+// and decides only whether they are still free.
 func (h *UserHandler) Patch(w http.ResponseWriter, r *http.Request) {
 	id, ok := h.currentUser(w, r)
 	if !ok {
@@ -82,6 +102,23 @@ func (h *UserHandler) Patch(w http.ResponseWriter, r *http.Request) {
 	var req model.PatchUserRequest
 	if !decodeJSON(w, r, &req) {
 		return
+	}
+
+	if req.Username != nil {
+		username, err := ValidateUsername(*req.Username)
+		if err != nil {
+			respondServiceErr(w, r, err)
+			return
+		}
+		req.Username = &username
+	}
+	if req.Email != nil {
+		email, err := ValidateEmail(*req.Email)
+		if err != nil {
+			respondServiceErr(w, r, err)
+			return
+		}
+		req.Email = &email
 	}
 
 	user, err := h.users.Patch(r.Context(), id, req)
@@ -95,6 +132,11 @@ func (h *UserHandler) Patch(w http.ResponseWriter, r *http.Request) {
 // ChangePassword requires the current password and answers 200 with no body.
 // The caller's access token stays valid until it expires, and its refresh token
 // is gone, so the next thing a client must do is log in again.
+//
+// The new password is held to its length before anything is compared: a request that
+// could not be accepted whichever password is right is refused without spending a
+// bcrypt run on it, and the caller learns which field was wrong rather than only
+// that the passwords did not match.
 func (h *UserHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	id, ok := h.currentUser(w, r)
 	if !ok {
@@ -102,6 +144,11 @@ func (h *UserHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	var req model.PasswordRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+
+	if err := ValidatePassword(req.NewPassword); err != nil {
+		respondServiceErr(w, r, err)
 		return
 	}
 

@@ -37,26 +37,22 @@ func NewProvisioner(bindings bindingStore, trading tradingReader, pub publisher,
 // Provision mints an account id, records who owns it, and publishes the command
 // that makes it exist in fxts_trading.
 //
+// The alias and the seed arrive checked, by cmd/accountctl through
+// internal/handler.ValidateAlias and ValidateBalance: an operator who typed either
+// wrongly is told so at the terminal rather than learning it from a command nobody
+// can see.
+//
 // The binding is written first on purpose. If the publish fails afterwards the
 // binding stands and is reported: an account the gateway knows about but trading
 // has no row for shows as unprovisioned in GET /accounts, which is the truth a
 // maintainer can act on. Removing the binding instead would delete the only record
 // of what needs republishing, and the id is not something a user can see anyway.
 func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias, balance string) (model.AccountBinding, error) {
-	trimmed, err := validateAlias(alias)
-	if err != nil {
-		return model.AccountBinding{}, err
-	}
-	seed, err := validateBalance(balance)
-	if err != nil {
-		return model.AccountBinding{}, err
-	}
-
 	// Minted here because the same uuid has to be this service's primary key and
 	// fxts_trading's: there is exactly one place allowed to choose it.
 	accountID := uuid.NewV7()
 
-	binding, err := p.bindings.Bind(ctx, accountID, userID, trimmed)
+	binding, err := p.bindings.Bind(ctx, accountID, userID, alias)
 	if err != nil {
 		return model.AccountBinding{}, storeErr(err)
 	}
@@ -69,7 +65,7 @@ func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias, ba
 		Payload: model.CreateAccountPayload{
 			UserID:    userID,
 			AccountID: accountID,
-			Balance:   seed,
+			Balance:   balance,
 		},
 	})
 	if err != nil {

@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"net/http"
-	"strconv"
 	"uuid"
 
 	"fxts_gateway/internal/model"
@@ -31,6 +30,11 @@ func NewOrderHandler(orders OrderService, auth AuthService) *OrderHandler {
 // List reads one page of the caller's orders, newest first, narrowed by the query
 // parameters. The cursor is opaque: a client passes back what it was given and
 // never reads it.
+//
+// Every parameter is settled here, so a request the endpoint cannot answer is
+// answered without reaching the service at all. The cursor is the one thing this
+// package cannot judge on its own — it is the service's token — so the service's
+// decoder is asked, and a page is only requested once it accepted one.
 func (h *OrderHandler) List(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireScope(w, r, h.auth, model.ScopeOrdersRead)
 	if !ok {
@@ -38,27 +42,40 @@ func (h *OrderHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	query := r.URL.Query()
-	filter := service.OrderFilter{
-		Symbol: query.Get("symbol"),
-		Status: query.Get("status"),
-		Cursor: query.Get("cursor"),
+
+	accountID, err := queryUUID("account_id", query)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	limit, err := queryLimit(query)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	symbol, err := queryText("symbol", query, ValidateSymbol)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	status, err := queryText("status", query, ValidateStatus)
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
+	}
+	keyNanos, keyOrderID, err := service.DecodeCursor(query.Get("cursor"))
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return
 	}
 
-	if raw := query.Get("limit"); raw != "" {
-		limit, err := strconv.Atoi(raw)
-		if err != nil {
-			respondServiceErr(w, r, &service.ValidationError{Field: "limit", Reason: "must be a whole number"})
-			return
-		}
-		filter.Limit = limit
-	}
-	if raw := query.Get("account_id"); raw != "" {
-		accountID, err := uuid.Parse(raw)
-		if err != nil {
-			respondServiceErr(w, r, &service.ValidationError{Field: "account_id", Reason: "must be a uuid"})
-			return
-		}
-		filter.AccountID = accountID
+	filter := service.OrderFilter{
+		AccountID:  accountID,
+		Symbol:     symbol,
+		Status:     status,
+		Limit:      limit,
+		KeyNanos:   keyNanos,
+		KeyOrderID: keyOrderID,
 	}
 
 	page, err := h.orders.List(r.Context(), userID, filter)
@@ -73,6 +90,11 @@ func (h *OrderHandler) List(w http.ResponseWriter, r *http.Request) {
 // The status is pending and there is no command_id in the body: the gateway has
 // read nothing back, and the wire's idempotency key is not something a client
 // retries with. See docs/adr/0003.
+//
+// Which action the body names, and only the fields that action needs, is settled
+// here before the service is asked — an order nobody can place is not worth a
+// publish, and a body that mixes the two shapes is a client mistake the caller
+// should hear about rather than a command trading half-understands.
 func (h *OrderHandler) Submit(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireScope(w, r, h.auth, model.ScopeOrdersWrite)
 	if !ok {
@@ -81,6 +103,11 @@ func (h *OrderHandler) Submit(w http.ResponseWriter, r *http.Request) {
 
 	var req model.OrderCommandRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req, err := validateOrderCommand(req)
+	if err != nil {
+		respondServiceErr(w, r, err)
 		return
 	}
 

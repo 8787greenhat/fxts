@@ -81,16 +81,13 @@ func (s *Accounts) List(ctx context.Context, userID uuid.UUID, includeDeleted bo
 // an alias change is idempotent, so the caller can repeat it and get the body, or
 // read GET /accounts. Answering 200 with null money fields instead would report a
 // provisioned account as if it were not.
+//
+// The alias arrives trimmed and checked, and the account id present, because the
+// endpoint refused otherwise (see internal/handler/validate.go). What only this
+// service decides is that the account belongs to the caller, and that no other
+// account of theirs already answers to the name.
 func (s *Accounts) Rename(ctx context.Context, userID uuid.UUID, req model.RenameAccountRequest) (model.AccountResponse, error) {
-	if req.AccountID == uuid.Nil() {
-		return model.AccountResponse{}, invalid("account_id", "is required")
-	}
-	alias, err := validateAlias(req.Alias)
-	if err != nil {
-		return model.AccountResponse{}, err
-	}
-
-	binding, err := s.bindings.Rename(ctx, req.AccountID, userID, alias)
+	binding, err := s.bindings.Rename(ctx, req.AccountID, userID, req.Alias)
 	if err != nil {
 		return model.AccountResponse{}, storeErr(err)
 	}

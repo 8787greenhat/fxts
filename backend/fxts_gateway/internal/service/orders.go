@@ -48,12 +48,17 @@ func NewOrders(bindings bindingStore, trading tradingReader, pub publisher, orde
 // OrderFilter is a narrowed page of GET /orders. An empty field means "no filter"
 // rather than "match nothing", which is what a query parameter absent means to a
 // client.
+//
+// The caller is internal/handler, which has already bounded the limit, checked the
+// symbol and the status, and decoded the cursor: a filter that arrived here is one
+// the endpoint accepted. See internal/handler/validate.go for those rules.
 type OrderFilter struct {
-	AccountID uuid.UUID
-	Symbol    string
-	Status    string
-	Limit     int
-	Cursor    string
+	AccountID  uuid.UUID
+	Symbol     string
+	Status     string
+	Limit      int
+	KeyNanos   int64
+	KeyOrderID uuid.UUID
 }
 
 // List reads one page of the caller's orders, newest first.
@@ -86,29 +91,25 @@ func (s *Orders) List(ctx context.Context, userID uuid.UUID, filter OrderFilter)
 		return model.OrderPage{Items: []model.OrderResponse{}}, nil
 	}
 
-	limit, err := validateLimit(filter.Limit)
-	if err != nil {
-		return model.OrderPage{}, err
-	}
-	keyNanos, keyOrderID, err := decodeCursor(filter.Cursor)
-	if err != nil {
-		return model.OrderPage{}, err
+	// The page size is bounded at the edge; clamping again costs nothing and keeps a
+	// filter that came from somewhere other than GET /orders from asking for every
+	// order a user has ever had.
+	limit := filter.Limit
+	if limit < 1 || limit > model.MaxOrderLimit {
+		limit = model.DefaultOrderLimit
 	}
 
-	query := repo.OrdersQuery{AccountIDs: ids, Limit: limit + 1, KeyNanos: keyNanos, KeyOrderID: keyOrderID}
+	query := repo.OrdersQuery{
+		AccountIDs: ids,
+		Limit:      limit + 1,
+		KeyNanos:   filter.KeyNanos,
+		KeyOrderID: filter.KeyOrderID,
+	}
 	if filter.Symbol != "" {
-		symbol, err := validateSymbol(filter.Symbol)
-		if err != nil {
-			return model.OrderPage{}, err
-		}
-		query.Symbol = symbol
+		query.Symbol = filter.Symbol
 	}
 	if filter.Status != "" {
-		status, err := tradingStatus(filter.Status)
-		if err != nil {
-			return model.OrderPage{}, err
-		}
-		query.Statuses = []string{status}
+		query.Statuses = []string{tradingStatus(filter.Status)}
 	}
 
 	// One extra row is how a next page is known without a second query: if there
@@ -135,37 +136,13 @@ func (s *Orders) List(ctx context.Context, userID uuid.UUID, filter OrderFilter)
 // Submit publishes one order command. It answers as soon as the broker acks: no
 // read-back, because the command is idempotent by its own ids and the outcome is
 // trading's to record. The status is "pending" for that reason — see docs/adr/0003.
+//
+// Which fields the body had to carry, and what action it named, is decided at the
+// edge before this is called (see internal/handler/validate.go). What only this
+// service can decide is who owns the account.
 func (s *Orders) Submit(ctx context.Context, userID uuid.UUID, req model.OrderCommandRequest) (model.OrderResult, error) {
 	if !s.limiter.allow(userID) {
 		return model.OrderResult{}, ErrTooManyRequests
-	}
-
-	action, err := validateAction(req.Action)
-	if err != nil {
-		return model.OrderResult{}, err
-	}
-	if req.AccountID == uuid.Nil() {
-		return model.OrderResult{}, invalid("account_id", "is required")
-	}
-
-	// Each action has exactly one shape, and the fields the other action needs are
-	// refused rather than ignored. A body that mixes them is a client mistake:
-	// quietly dropping order_id from a place would leave the caller believing its
-	// order was tied to an existing one, and quietly ignoring a symbol on a close
-	// would look like a request the gateway understood.
-	if action == model.ActionPlace && req.OrderID != uuid.Nil() {
-		return model.OrderResult{}, invalid("order_id", "belongs to "+model.ActionClose+" only")
-	}
-	if action == model.ActionClose {
-		if req.Symbol != "" {
-			return model.OrderResult{}, invalid("symbol", "belongs to "+model.ActionPlace+" only")
-		}
-		if req.Side != "" {
-			return model.OrderResult{}, invalid("side", "belongs to "+model.ActionPlace+" only")
-		}
-		if req.Amount != 0 {
-			return model.OrderResult{}, invalid("amount", "belongs to "+model.ActionPlace+" only")
-		}
 	}
 
 	// Ownership and provenance both come from the binding join, read now: a user
@@ -186,33 +163,24 @@ func (s *Orders) Submit(ctx context.Context, userID uuid.UUID, req model.OrderCo
 		return model.OrderResult{}, err
 	}
 
-	switch action {
+	switch req.Action {
 	case model.ActionPlace:
 		return s.publishPlace(ctx, userID, req, source)
-	default:
+	case model.ActionClose:
 		return s.publishClose(ctx, userID, req, source)
+	default:
+		// Unreachable through the endpoint, which accepts only these two. Reaching
+		// it is a caller that did not go through it, which is a bug worth a 500.
+		return model.OrderResult{}, fmt.Errorf("service: %q is not an action this endpoint offers", req.Action)
 	}
 }
 
 func (s *Orders) publishPlace(ctx context.Context, userID uuid.UUID, req model.OrderCommandRequest, source string) (model.OrderResult, error) {
-	symbol, err := validateSymbol(req.Symbol)
-	if err != nil {
-		return model.OrderResult{}, err
-	}
-	side, err := validateSide(req.Side)
-	if err != nil {
-		return model.OrderResult{}, err
-	}
-	amount, err := validateAmount(req.Amount)
-	if err != nil {
-		return model.OrderResult{}, err
-	}
-
 	// The order id is minted here because the client has nothing to offer: it is
 	// fxts_trading's idempotency key, so the gateway has to be the one that
 	// chooses it and tells the client what it chose.
 	orderID := uuid.NewV7()
-	err = s.commands.publish(ctx, s.topic, command{
+	err := s.commands.publish(ctx, s.topic, command{
 		Type:      model.CmdPlaceOrder,
 		Source:    source,
 		UserID:    userID,
@@ -221,9 +189,9 @@ func (s *Orders) publishPlace(ctx context.Context, userID uuid.UUID, req model.O
 			UserID:    userID,
 			AccountID: req.AccountID,
 			OrderID:   orderID,
-			Symbol:    symbol,
-			Side:      side,
-			Amount:    amount,
+			Symbol:    req.Symbol,
+			Side:      tradingSide(req.Side),
+			Amount:    req.Amount,
 		},
 		LogFields: []string{"order_id", orderID.String()},
 	})
@@ -234,10 +202,6 @@ func (s *Orders) publishPlace(ctx context.Context, userID uuid.UUID, req model.O
 }
 
 func (s *Orders) publishClose(ctx context.Context, userID uuid.UUID, req model.OrderCommandRequest, source string) (model.OrderResult, error) {
-	if req.OrderID == uuid.Nil() {
-		return model.OrderResult{}, invalid("order_id", "is required when action is "+model.ActionClose)
-	}
-
 	accountID, err := s.trading.OrderAccount(ctx, req.OrderID)
 	if err != nil {
 		if errors.Is(err, repo.ErrNoOrder) {
@@ -275,6 +239,33 @@ func (s *Orders) publishClose(ctx context.Context, userID uuid.UUID, req model.O
 	}
 	return model.OrderResult{OrderID: req.OrderID.String(), Status: model.OrderPending}, nil
 }
+
+// fxts_trading's wire vocabulary. Its columns CHECK these words, so they are what
+// goes on the topic and nowhere else: the API keeps the shorter words a client would
+// write (see internal/model/order.go) and this service translates at the seam.
+const (
+	tradingSideBuy  = "BUY"
+	tradingSideSell = "SELL"
+)
+
+// tradingSide answers the word fxts_trading stores for a side. An input that is not
+// one of the API's two answers empty rather than guessing BUY: a command carrying a
+// side nobody chose is a bug worth seeing in the payload, not one filled in quietly.
+func tradingSide(side string) string {
+	switch side {
+	case model.SideBuy:
+		return tradingSideBuy
+	case model.SideSell:
+		return tradingSideSell
+	default:
+		return ""
+	}
+}
+
+// tradingStatus spells the API's lowercase status the way gateway_orders stores it.
+// Which statuses a caller may ask for is decided at the edge, so this is a change of
+// spelling and not a rule.
+func tradingStatus(status string) string { return strings.ToUpper(status) }
 
 // renderOrder maps a view row to the API shape: trading's uppercase status and
 // bigint timestamps become the lowercase vocabulary and RFC 3339 this service

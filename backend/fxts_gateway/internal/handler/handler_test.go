@@ -27,9 +27,14 @@ type stubAuth struct {
 	refreshPair model.TokenPair
 	refreshErr  error
 	logoutErr   error
+
+	loginCalls int
+	loginReq   model.Credential
 }
 
-func (s *stubAuth) Login(context.Context, model.Credential) (model.TokenPair, error) {
+func (s *stubAuth) Login(_ context.Context, cred model.Credential) (model.TokenPair, error) {
+	s.loginCalls++
+	s.loginReq = cred
 	return s.pair, s.loginErr
 }
 
@@ -59,9 +64,17 @@ type stubUsers struct {
 	patchErr  error
 	passErr   error
 	delErr    error
+
+	createCalls int
+	patchCalls  int
+	passCalls   int
+	createReq   model.CreateUserRequest
+	patchReq    model.PatchUserRequest
 }
 
-func (s *stubUsers) Create(context.Context, model.CreateUserRequest) (model.UserResponse, error) {
+func (s *stubUsers) Create(_ context.Context, req model.CreateUserRequest) (model.UserResponse, error) {
+	s.createCalls++
+	s.createReq = req
 	return s.create, s.createErr
 }
 
@@ -69,11 +82,14 @@ func (s *stubUsers) Me(context.Context, uuid.UUID) (model.UserResponse, error) {
 	return s.me, s.meErr
 }
 
-func (s *stubUsers) Patch(context.Context, uuid.UUID, model.PatchUserRequest) (model.UserResponse, error) {
+func (s *stubUsers) Patch(_ context.Context, _ uuid.UUID, req model.PatchUserRequest) (model.UserResponse, error) {
+	s.patchCalls++
+	s.patchReq = req
 	return s.patch, s.patchErr
 }
 
 func (s *stubUsers) ChangePassword(context.Context, uuid.UUID, string, string) error {
+	s.passCalls++
 	return s.passErr
 }
 
@@ -81,23 +97,29 @@ func (s *stubUsers) Delete(context.Context, uuid.UUID) error { return s.delErr }
 
 // stubAccounts and stubOrders answer the trading endpoints with canned values and
 // errors, and record what the handler passed down: what the query parameters
-// became, and what the body decoded to.
+// became, and what the body decoded to. The counts say whether the service was asked
+// at all, which is what the tests about refusal are about: a request the endpoint
+// refused on its own rules never reaches internal/service (see internal/handler/validate.go).
 type stubAccounts struct {
 	list    model.AccountList
 	listErr error
 	account model.AccountResponse
 	rename  error
 
+	listCalls      int
+	renameCalls    int
 	includeDeleted bool
 	renameReq      model.RenameAccountRequest
 }
 
 func (s *stubAccounts) List(_ context.Context, _ uuid.UUID, includeDeleted bool) (model.AccountList, error) {
+	s.listCalls++
 	s.includeDeleted = includeDeleted
 	return s.list, s.listErr
 }
 
 func (s *stubAccounts) Rename(_ context.Context, _ uuid.UUID, req model.RenameAccountRequest) (model.AccountResponse, error) {
+	s.renameCalls++
 	s.renameReq = req
 	return s.account, s.rename
 }
@@ -108,16 +130,20 @@ type stubOrders struct {
 	result model.OrderResult
 	submit error
 
-	filter service.OrderFilter
-	body   model.OrderCommandRequest
+	listCalls   int
+	submitCalls int
+	filter      service.OrderFilter
+	body        model.OrderCommandRequest
 }
 
 func (s *stubOrders) List(_ context.Context, _ uuid.UUID, filter service.OrderFilter) (model.OrderPage, error) {
+	s.listCalls++
 	s.filter = filter
 	return s.page, s.list
 }
 
 func (s *stubOrders) Submit(_ context.Context, _ uuid.UUID, req model.OrderCommandRequest) (model.OrderResult, error) {
+	s.submitCalls++
 	s.body = req
 	return s.result, s.submit
 }
@@ -217,6 +243,63 @@ func TestSignup(t *testing.T) {
 		if code != tc.wantCode {
 			t.Errorf("body %q = code %q, want %q", tc.body, code, tc.wantCode)
 		}
+	}
+}
+
+// TestAccountRulesRefuseWithoutReachingTheService: what a signup, a login, a profile
+// patch and a password change can be refused for is decided from the request alone,
+// so a request that breaks one of those rules is answered without asking the service
+// anything — no uniqueness read, no bcrypt comparison, no token minted.
+func TestAccountRulesRefuseWithoutReachingTheService(t *testing.T) {
+	for _, tc := range []struct {
+		method    string
+		path      string
+		token     string
+		body      string
+		wantField string
+	}{
+		{http.MethodPost, "/users", "", `{"username":"a","password":"correct horse battery","email":"a@b.com"}`, "username"},
+		{http.MethodPost, "/users", "", `{"username":"alice","password":"correct horse battery","email":"nope"}`, "email"},
+		{http.MethodPost, "/users", "", `{"username":"alice","password":"short","email":"a@b.com"}`, "password"},
+		{http.MethodPost, "/auth/login", "", `{"username":"","password":"correct horse battery"}`, "username"},
+		{http.MethodPost, "/auth/login", "", `{"username":"alice","password":""}`, "password"},
+		{http.MethodPatch, "/users/me", "tok", `{"username":"a b"}`, "username"},
+		{http.MethodPatch, "/users/me", "tok", `{"email":"alice@example"}`, "email"},
+		{http.MethodPut, "/users/me/password", "tok", `{"current_password":"correct horse battery","new_password":"short"}`, "password"},
+	} {
+		auth, users := &stubAuth{userID: uuid.New()}, &stubUsers{}
+		code, errCode, message := call(t, auth, users, tc.method, tc.path, tc.token, jsonType, tc.body)
+		if code != http.StatusUnprocessableEntity || errCode != "validation_failed" {
+			t.Errorf("%s %s = %d %s, want 422 validation_failed", tc.method, tc.path, code, errCode)
+		}
+		if !strings.Contains(message, tc.wantField) {
+			t.Errorf("%s %s: message %q does not name %q", tc.method, tc.path, message, tc.wantField)
+		}
+		if users.createCalls != 0 || users.patchCalls != 0 || users.passCalls != 0 || auth.loginCalls != 0 {
+			t.Errorf("%s %s asked the service anyway: %+v %q", tc.method, tc.path, users, auth.loginReq)
+		}
+	}
+
+	// A request that passes is handed down in the API's own normalized spelling: the
+	// lowercase username the row is keyed on, and the address as its owner wrote it.
+	auth, users := &stubAuth{userID: uuid.New()}, &stubUsers{create: model.UserResponse{Username: "alice"}}
+	if code, errCode, _ := call(t, auth, users, http.MethodPost, "/users", "", jsonType,
+		`{"username":"Alice","password":"correct horse battery","email":"Alice@Example.com"}`); code != http.StatusCreated {
+		t.Fatalf("a legal signup = %d %s, want 201", code, errCode)
+	}
+	if users.createReq.Username != "alice" || users.createReq.Email != "Alice@Example.com" {
+		t.Errorf("service got %+v, want the lowercase username and the address as typed", users.createReq)
+	}
+
+	// A login is not normalized: a name spelled wrongly has to cost the same bcrypt
+	// run as one spelled right, so the service sees what the caller typed.
+	auth = &stubAuth{userID: uuid.New()}
+	if code, errCode, _ := call(t, auth, users, http.MethodPost, "/auth/login", "", jsonType,
+		`{"username":"ALICE","password":"correct horse battery"}`); code != http.StatusOK {
+		t.Fatalf("a legal login = %d %s, want 200", code, errCode)
+	}
+	if auth.loginReq.Username != "ALICE" {
+		t.Errorf("service got %q, want the name as typed", auth.loginReq.Username)
 	}
 }
 
@@ -336,7 +419,8 @@ func TestErrorMapping(t *testing.T) {
 		wantCode int
 		wantText string
 	}{
-		{&service.ValidationError{Field: "email", Reason: "must look like local@domain"}, http.StatusUnprocessableEntity, "validation_failed"},
+		{&ValidationError{Field: "email", Reason: "must look like local@domain"}, http.StatusUnprocessableEntity, "validation_failed"},
+		{service.ErrCursorInvalid, http.StatusUnprocessableEntity, "validation_failed"},
 		{service.ErrDuplicateUsername, http.StatusConflict, "duplicate_username"},
 		{service.ErrDuplicateEmail, http.StatusConflict, "duplicate_email"},
 		{service.ErrInvalidCredentials, http.StatusUnauthorized, "invalid_credentials"},

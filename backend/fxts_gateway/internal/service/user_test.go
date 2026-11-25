@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"uuid"
 
@@ -16,13 +15,15 @@ func TestCreate(t *testing.T) {
 	users, tokens := newFakeUsers(), newFakeTokens()
 	ctx := context.Background()
 
+	// The endpoint hands this the username it already normalized, so what is stored
+	// is what it was given (internal/handler/validate.go owns the casing rule).
 	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
-		Username: "Alice", Password: "correct horse battery", Email: "Alice@Example.com",
+		Username: "alice", Password: "correct horse battery", Email: "Alice@Example.com",
 	})
 	mustNotErr(t, err)
 
 	if created.Username != "alice" {
-		t.Errorf("username = %q, want the normalized alice", created.Username)
+		t.Errorf("username = %q, want alice as the edge handed it over", created.Username)
 	}
 	if created.Email != "Alice@Example.com" {
 		t.Errorf("email = %q, want the address as given", created.Email)
@@ -56,27 +57,6 @@ func TestCreate(t *testing.T) {
 	mustNotErr(t, err)
 	if other.ID == created.ID {
 		t.Error("two accounts share an id")
-	}
-}
-
-func TestCreateValidationNamesTheField(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
-	ctx := context.Background()
-
-	for field, req := range map[string]model.CreateUserRequest{
-		"username": {Username: "a b", Password: "correct horse battery", Email: "a@b.com"},
-		"email":    {Username: "alice", Password: "correct horse battery", Email: "nope"},
-		"password": {Username: "alice", Password: "short", Email: "a@b.com"},
-	} {
-		_, err := NewUsers(users, tokens).Create(ctx, req)
-		if !isValidation(err) {
-			t.Errorf("Create(%s case) = %v, want a validation failure", field, err)
-			continue
-		}
-		var validation *ValidationError
-		if !errors.As(err, &validation) || validation.Field != field {
-			t.Errorf("Create(%s case) named field %q", field, validation.Field)
-		}
 	}
 }
 
@@ -137,10 +117,10 @@ func TestPatch(t *testing.T) {
 	})
 	mustCreate(t, users, tokens, model.CreateUserRequest{Username: "taken", Password: "correct horse battery", Email: "taken@example.com"})
 
-	renamed, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Username: ptr("Bob")})
+	renamed, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Username: ptr("bob")})
 	mustNotErr(t, err)
 	if renamed.Username != "bob" {
-		t.Errorf("username = %q, want normalized bob", renamed.Username)
+		t.Errorf("username = %q, want the name the edge handed over", renamed.Username)
 	}
 	if renamed.ID != created.ID {
 		t.Errorf("id = %v, want the immutable %v", renamed.ID, created.ID)
@@ -172,10 +152,6 @@ func TestPatch(t *testing.T) {
 	if _, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Email: ptr("taken@example.com")}); !is(err, ErrDuplicateEmail) {
 		t.Errorf("Patch to a taken email = %v, want ErrDuplicateEmail", err)
 	}
-	if _, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Username: ptr("a b")}); !isValidation(err) {
-		t.Errorf("Patch with a bad username = %v, want a validation failure", err)
-	}
-
 	users.setStatus(created.ID, model.StatusSuspended)
 	if _, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Email: ptr("whoever@example.com")}); !is(err, ErrUserSuspended) {
 		t.Errorf("Patch while suspended = %v, want ErrUserSuspended", err)
@@ -194,7 +170,10 @@ func TestChangePassword(t *testing.T) {
 	pair, err := auth.Login(ctx, model.Credential{Username: "alice", Password: "correct horse battery"})
 	mustNotErr(t, err)
 
-	// A wrong current password is refused before the new one is even inspected.
+	// A wrong current password is refused by comparison, not by anything the
+	// request says about itself: the endpoint has already held the new password to
+	// its length (internal/handler/validate.go), so what is left to decide here is
+	// whether the caller knows the one they already have.
 	if err := accounts.ChangePassword(ctx, created.ID, "nope nope nope", "short"); !is(err, ErrInvalidCredentials) {
 		t.Errorf("wrong current password = %v, want ErrInvalidCredentials", err)
 	}
@@ -218,9 +197,6 @@ func TestChangePassword(t *testing.T) {
 		t.Errorf("Refresh after a password change = %v, want ErrRefreshTokenInvalid", err)
 	}
 
-	if err := accounts.ChangePassword(ctx, created.ID, "brand new password", "short"); !isValidation(err) {
-		t.Errorf("too-short new password = %v, want a validation failure", err)
-	}
 	if err := accounts.ChangePassword(ctx, uuid.New(), "brand new password", "another password 1"); !is(err, ErrUserNotFound) {
 		t.Errorf("ChangePassword(unknown id) = %v, want ErrUserNotFound", err)
 	}
@@ -292,15 +268,6 @@ func TestSeedAdminWithoutCredentials(t *testing.T) {
 	mustNotErr(t, SeedAdmin(context.Background(), users, "rootadmin", ""))
 	if count, err := users.CountAdmins(context.Background()); err != nil || count != 0 {
 		t.Errorf("CountAdmins = %d, %v, want 0", count, err)
-	}
-}
-
-func TestSeedAdminValidates(t *testing.T) {
-	if err := SeedAdmin(context.Background(), newFakeUsers(), "a b", "admin-password-1"); !isValidation(err) {
-		t.Errorf("bad admin username = %v, want a validation failure", err)
-	}
-	if err := SeedAdmin(context.Background(), newFakeUsers(), "rootadmin", "short"); !isValidation(err) {
-		t.Errorf("bad admin password = %v, want a validation failure", err)
 	}
 }
 
