@@ -463,3 +463,8 @@ curl -s -X POST $API/orders -H "Authorization: Bearer $ACC" \
 `-balance`, and reads the same environment as the server. The close is answered by
 `GET /orders`, where that order turns up with a `close` once trading has applied it —
 not by `POST /orders`, which only ever says `pending`.
+
+Every value above is the local shape, and one of them is a one-time setup rather
+than a variable: the read-only role behind `TRADING_DATABASE_URL`, the topics these
+commands are published to, and what changes when both databases live elsewhere, are
+`docs/DEPLOY.md`.

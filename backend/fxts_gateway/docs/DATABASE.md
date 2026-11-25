@@ -303,7 +303,9 @@ postgres://fxts:fxts@127.0.0.1:5432/fxts?sslmode=disable
 
 The compose file binds to `127.0.0.1` only, so the database is unreachable from
 outside the machine. TLS termination for the gateway is nginx's job; Postgres
-stays behind it.
+stays behind it. None of this is a deployment shape: a database someone else
+already runs is `docs/DEPLOY.md`, including the dedicated-schema option and the
+pooler setting this container does not need.
 
 The second database is not in this compose file, and cannot be: it is
 `fxts_trading`'s own container, on `127.0.0.1:5433`, with its own schema and its

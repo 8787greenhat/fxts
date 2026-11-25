@@ -44,15 +44,17 @@ code:
 
 ## Where to look
 
-| Question                                   | Read                      |
-| ------------------------------------------ | ------------------------- |
-| What can I call, and what does it answer?  | `docs/API.md`             |
-| How do the tokens and scopes work?         | `docs/AUTH.md`            |
-| What is stored where, and read from where? | `docs/DATABASE.md`        |
-| What is deliberately not built yet?        | `docs/TODO.md`            |
-| What do the words mean?                    | `GLOSSARY.md`             |
-| Why was a decision made this way?          | `docs/adr/0001…0005`      |
-| What does `fxts_trading` promise?          | `../fxts_trading/docs/`   |
+| Question                                      | Read                    |
+| --------------------------------------------- | ----------------------- |
+| What can I call, and what does it answer?     | `docs/API.md`           |
+| How do I deploy it against existing services? | `docs/DEPLOY.md`        |
+| How does it behave under real traffic?        | `docs/PRODUCTION.md`    |
+| How do the tokens and scopes work?            | `docs/AUTH.md`          |
+| What is stored where, and read from where?    | `docs/DATABASE.md`      |
+| What is deliberately not built yet?           | `docs/TODO.md`          |
+| What do the words mean?                       | `GLOSSARY.md`           |
+| Why was a decision made this way?             | `docs/adr/0001…0006`    |
+| What does `fxts_trading` promise?             | `../fxts_trading/docs/` |
 
 ## Layout
 
@@ -175,22 +177,10 @@ DSN with trading's owner would give this service writes it must not have.
 `gofmt -l .` and `go vet ./...` are both clean, and that is the whole style gate:
 no linter config, no Makefile.
 
-## Production notes
+## Deploying it
 
-Nginx terminates TLS and forwards plain HTTP; the gateway binds `0.0.0.0:8080`
-by default and never reads `X-Forwarded-*`. Rate limiting for login and signup
-belongs in nginx, which is the only thing that can see a client address;
-`POST /orders` is limited in-process per user by `internal/handler`, which refuses
-an over-limit request before the order service is reached, because a runaway client
-there publishes commands another service executes. SIGINT and SIGTERM drain
-in-flight requests for up to ten seconds, which is how podman stops a container.
-
-Two clocks matter. `fxts_trading` rejects a command older than 30 seconds or stamped
-more than 5 seconds ahead, so the host publishing them needs NTP. The gateway's own
-token checks use its clock for `exp` and `iat`, and the refresh purge compares
-against the same clock that wrote `expires_at` — never Postgres's.
-
-The read pool's ceiling is the `fxts_gateway` role's own connection limit (20) rather
-than `TRADING_DB_MAX_CONNS`, which defaults to 5: if `GET /accounts` starts failing
-with a connection error, that role's limit is the first thing to check, and the
-answer is a cache or a bigger grant, not a bigger pool.
+`docs/DEPLOY.md` covers running this against a PostgreSQL and a broker you already
+operate — two DSNs, the read-only grant on trading's views, the topics, the whole
+environment, and how to verify a deployment without a health endpoint.
+`docs/PRODUCTION.md` covers how it behaves once it is serving traffic: what the
+proxy owes it, what is limited and where, shutdown, and what stays invisible.
