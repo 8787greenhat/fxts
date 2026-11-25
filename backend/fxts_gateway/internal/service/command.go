@@ -12,33 +12,11 @@ import (
 	"fxts_gateway/internal/model"
 )
 
-// commandPublisher renders an envelope and sends it to one topic. Every write this
-// service makes goes through here, so there is one place that decides what a
-// command looks like on the wire and what gets logged about it.
-type commandPublisher struct {
-	pub   publisher
-	clock func() time.Time
-}
-
 func newCommandPublisher(pub publisher, clock func() time.Time) *commandPublisher {
 	if clock == nil {
 		clock = time.Now
 	}
 	return &commandPublisher{pub: pub, clock: clock}
-}
-
-// command is one thing to publish. Source is not a caller's input: it is the
-// publisher's answer to "who is sending this", derived from a role read from this
-// service's own database, which is what keeps it true after a demotion.
-type command struct {
-	Type      string
-	Source    string
-	UserID    uuid.UUID
-	AccountID uuid.UUID
-	Payload   any
-	// LogFields are extra pairs written with the publish, such as order_id. They
-	// are what lets a human follow one command from the request log to the topic.
-	LogFields []string
 }
 
 // publish sends one command and waits for the broker's ack.
