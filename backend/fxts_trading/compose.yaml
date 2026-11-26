@@ -110,7 +110,20 @@ services:
       - "127.0.0.1:6650:6650"
       - "127.0.0.1:8082:8080"
     healthcheck:
-      test: ["CMD-SHELL", "pulsar admin namespaces get persistent://public/default || exit 1"]
+      # The broker launcher and the admin CLI are different binaries — `pulsar admin …`
+      # is not a command at all ("Invalid command 'admin'"), and on Pulsar 5 the CLI has
+      # no `namespaces get` either, only `namespaces policies`. So this check failed on
+      # every attempt and the container read unhealthy however healthy the broker was,
+      # which is also what would hang a Pulsar topics one-shot the way
+      # `depends_on: condition: service_healthy` gates the Kafka one above.
+      #
+      # /admin/v2/brokers/health is the broker's own readiness answer — the documented
+      # "is this broker fully initialized" — rather than a configuration-store read like
+      # /admin/v2/clusters, which only proves the HTTP server and the store respond.
+      # curl rather than pulsar-admin because the CLI is a JVM start: measured at 1.8s
+      # wall and 4.7s CPU per invocation against this container's 80ms curl, on a laptop
+      # already running the broker.
+      test: ["CMD-SHELL", "curl -sf -m 5 http://localhost:8080/admin/v2/brokers/health"]
       interval: 10s
       timeout: 10s
       retries: 18
