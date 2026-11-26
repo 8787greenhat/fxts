@@ -90,6 +90,15 @@ type Engine struct {
 	// running rather than stalled.
 	lastSummary time.Time
 
+	// The three counts from the last line that was written: how many accounts this
+	// process could not decide, and how many it decided were below the level. A
+	// quote batch changes none of them, which is what keeps a fast price feed from
+	// writing one INFO line per batch; a breach that persists changes none of them
+	// either, so the WARN and the summary about it are written once.
+	lastBelow    int
+	lastUnpriced int
+	lastUnknown  int
+
 	// lag reads consumer lag, installed by cmd once the consumers exist.
 	lag func() map[string]int64
 

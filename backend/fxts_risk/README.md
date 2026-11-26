@@ -104,6 +104,13 @@ On `PORT` (8082 by default; `8081` is trading's):
 market's state, not this process's health, and they are on `/metrics` where they can be
 alerted on rather than guessed at from a status code.
 
+The log is quiet in the same way: `risk.evaluate` is written when a pass plans a close,
+cannot publish one, or sees a count move — accounts it could not decide, accounts below
+the level — plus the first line at startup and one heartbeat per `SYNC_INTERVAL`. A price
+feed on its own writes nothing: running against a feed sending five batches a second, the
+service wrote one line per `SYNC_INTERVAL` rather than one per batch
+(`docs/ARCHITECTURE.md`, "What it says out loud").
+
 ## Tests
 
 ```bash
@@ -117,7 +124,8 @@ missing or stale price deciding nothing, an account whose balance is unknown dec
 nothing, one burst per pass, offsets committed only after a publish, a claim retried
 under the same `close_id` with a fresh `command_id`, attempts exhausted, a permanent
 refusal dropping the position, a reconcile replacing the view without losing live
-claims, and a quote queue that drops the oldest rather than blocking.
+claims, a quote queue that drops the oldest rather than blocking, and a summary line a
+price feed cannot force.
 
 The integration tests cover what only real infrastructure answers: that a `FORCE_CLOSE`
 survives a broker with its key and header intact, that a group resumes from committed

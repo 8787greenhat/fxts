@@ -90,7 +90,9 @@ func (e *Engine) pass(ctx context.Context, quoteReqs, tradeReqs []*request) {
 		}
 	}
 
-	e.report(verdicts, planned, publishErr, applied, discarded, start, time.Since(e.now()))
+	// The clock that decided the pass also measures it, so a test clock reports a
+	// duration a test can reason about rather than the gap between two epochs.
+	e.report(verdicts, planned, publishErr, applied, discarded, start, e.now().Sub(start))
 	e.commit(quoteReqs, tradeReqs, publishErr)
 }
 

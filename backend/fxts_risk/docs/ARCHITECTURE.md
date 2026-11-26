@@ -174,6 +174,32 @@ every close refused while nothing else on this dashboard looks broken.
   loop, so a process never liquidates accounts on its way out; a signal is an expected
   ending and exits zero, while a consumer or the debug server giving up exits non-zero.
 
+## What it says out loud
+
+The log is written at the rate of this process's decisions, not the market's. A pass
+gets one INFO `risk.evaluate` line when it planned a close, failed to publish one, or saw
+a count move — the accounts it could not decide, or the accounts below the level. The
+first pass always writes one: that line is this process naming what it can decide, which
+is the difference between a feed that arrived and one that did not. `SYNC_INTERVAL` then
+buys a heartbeat line, so silence means a calm market rather than a stalled loop.
+
+Applying quotes is deliberately not a reason. A feed delivers a batch per tick, so that
+trigger would write a line at the market's rate: a service running against a feed at five
+batches a second wrote one line per `SYNC_INTERVAL` once this was narrowed, and five a
+second while it still counted quotes. The quotes are counters on `/metrics`, where they
+can be alerted on.
+
+`evaluated` is not compared either, and that is the subtler half. A quote pass evaluates
+only the accounts its symbols could have moved; a reconcile evaluates the whole book.
+Those two numbers alternate between two values with nothing decided differently, so
+comparing them would write two summaries an interval about a book that had not moved.
+
+The lines that are always written are the ones naming something to act on: a refusal, a
+malformed batch, an exhausted close, a publish failure, a clock disagreement between this
+process and trading. A breach is written once with its numbers rather than once per pass,
+because an account below the level is a state and repeating it buries the number an
+operator came to read.
+
 ## Conventions borrowed from `fxts_trading`
 
 The broker seam, the model package, the quote parsing rules, the log line shape, the
@@ -212,7 +238,11 @@ because a batch that names no symbol decides no account.
   engines would both ask for the same close, and the `close_id` they each invent would
   be different (`docs/adr/0004`). Trading's own serialization makes that harmless rather
   than dangerous, which is why one instance is a simplicity choice rather than a
-  correctness requirement.
+  correctness requirement. Running a second one with the same `INSTANCE_ID` is the
+  interesting case: they share the quote group, so one process gets no partitions, holds
+  no prices, and reports every account `Unpriced` — `quotes_held=0` on `/metrics`, and it
+  decides nothing. That is the safe direction rather than a wrong liquidation, which is
+  the same property that makes a stopped feed safe.
 - **No partial closes,** because `closes.order_id` is unique and `orders.status` has no
   partial state: there is nothing to represent.
 - **No per-account or per-symbol metric labels.** The book is bounded by nothing, and a

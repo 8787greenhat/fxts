@@ -256,14 +256,15 @@ func (e *Engine) refusal(evn model.Event, accountID uuid.UUID) {
 
 // report writes the pass's summary and publishes the numbers /metrics reads.
 //
-// The summary is one INFO line, and it is written when it carries something: a
-// price moved, a position was planned, an account became Unpriced or breached, or
-// a heartbeat is due. A pass that decided nothing because every price went stale
-// has to look different from a pass with nothing to do — otherwise a risk engine
-// that has stopped watching is indistinguishable from a market that is calm.
+// The summary is one INFO line, and it is written when the pass decided something or
+// could not: a close planned, a publish that failed, a count of Undecidable or
+// below-the-level accounts that moved, the first line this process has ever written, or
+// a heartbeat that is due. A pass that decided nothing because every price went stale
+// has to look different from a pass with nothing to do — otherwise a risk engine that
+// has stopped watching is indistinguishable from a market that is calm.
 //
 // Metrics are updated on every pass regardless, because a gauge nobody sets is
-// indistinguishable from zero.
+// indistinguishable from zero, and they are where the quote stream is counted.
 func (e *Engine) report(verdicts []Verdict, planned []Planned, publishErr error, applied, discarded int, start time.Time, took time.Duration) {
 	var unpriced, unknown, below int
 	for _, v := range verdicts {
@@ -314,10 +315,13 @@ func (e *Engine) report(verdicts []Verdict, planned []Planned, publishErr error,
 		Reason:          reason,
 	})
 
-	if !e.summaryWorthWriting(applied, len(planned), below, unpriced, unknown, publishErr) {
+	if !e.summaryWorthWriting(len(planned), below, unpriced, unknown, publishErr) {
 		return
 	}
 	e.lastSummary = start
+	e.lastBelow = below
+	e.lastUnpriced = unpriced
+	e.lastUnknown = unknown
 
 	fields := []any{
 		"accounts", e.view.Count(),
@@ -343,19 +347,33 @@ func (e *Engine) report(verdicts []Verdict, planned []Planned, publishErr error,
 	logger.L.Info("risk.evaluate", fields...)
 }
 
-// summaryWorthWriting decides whether this pass gets an INFO line. A heartbeat is
-// still written on SyncInterval so silence is provable: the last line's timestamp
-// tells an operator how long the engine has been doing nothing.
-func (e *Engine) summaryWorthWriting(applied, planned, below, unpriced, unknown int, publishErr error) bool {
-	if applied > 0 || planned > 0 || below > 0 || publishErr != nil {
+// summaryWorthWriting decides whether this pass gets an INFO line: a pass that
+// decided something, changed which accounts it can decide, or is due as a heartbeat.
+//
+// Applying quotes is deliberately not a reason. A price feed delivers one batch per
+// tick, so "it applied a quote" would write a line at the market's rate — thousands a
+// day, each saying nothing was decided. Those quotes are already counters on
+// /metrics, and the heartbeat says the loop is alive without them.
+func (e *Engine) summaryWorthWriting(planned, below, unpriced, unknown int, publishErr error) bool {
+	if planned > 0 || publishErr != nil {
 		return true
 	}
-	// An account becoming Unpriced is worth a line the first time and then
-	// silence; the gauge carries the ongoing count.
-	if unpriced > 0 && e.stats.Load().Unpriced != unpriced {
+	// What this process could not decide, and how many it decided to be below the
+	// level: a symbol going stale, a balance arriving, an account crossing the
+	// line. These counts move on transitions rather than on every tick.
+	//
+	// `evaluated` is deliberately not compared. A quote pass evaluates only the
+	// accounts its symbols could have moved while a reconcile evaluates the whole
+	// book, so that number alternates between two values with nothing having been
+	// decided differently — comparing it would write two summaries every
+	// SYNC_INTERVAL for a book that had not moved.
+	if below != e.lastBelow || unpriced != e.lastUnpriced || unknown != e.lastUnknown {
 		return true
 	}
-	if unknown > 0 && e.stats.Load().Unknown != unknown {
+	// Nothing has been written yet, so the first pass always writes one: that line
+	// is this process saying what it can decide at all, which is the difference
+	// between a feed that arrived and one that did not.
+	if e.lastSummary.IsZero() {
 		return true
 	}
 	return e.now().Sub(e.lastSummary) >= e.cfg.SyncInterval
