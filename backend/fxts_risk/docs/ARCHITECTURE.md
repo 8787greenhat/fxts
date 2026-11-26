@@ -231,7 +231,10 @@ batch that names no symbol decides no account.
   way to answer — whether a topic already exists, and how many messages a subscription
   still owes — because a startup gate and `fxts_risk_consumer_lag` have no other source
   on Pulsar (`docs/adr/0006`). A subscribe would have answered the first question by
-  creating the topic, which is the failure the gate exists to catch.
+  creating the topic, which is the failure the gate exists to catch. Running a real
+  broker is what settled which endpoints those two reads are: a topic's `/partitions`,
+  because `/metadata` answers 404 for a topic that exists, and the stats of each
+  `…-partition-N`, because a partitioned topic answers 404 at its own name.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
   command on `fx.orders`, which is what makes trading's re-decision the real check
   (`docs/adr/0001`).
@@ -245,6 +248,15 @@ batch that names no symbol decides no account.
   On Pulsar those are the subscription's `Latest` and `Earliest` initial positions for
   the same reason, and a cursor that survives the broker restarting is why a
   `non-persistent://` topic is refused rather than mapped (docs/adr/0006).
+- **Both adapters are tested against the broker they talk to.** The unit tests drive
+  each against a fake — a fake admin API for Pulsar, a fake consumer for both — because
+  those are the decisions this service makes. What a broker does with a message is the
+  integration suite's job: a close surviving with its key and header, an acknowledged
+  message not coming back and a nacked one coming back, `Key_Shared` giving one account
+  to one consumer, and the backlog the admin reports being the lag the metric shows. The
+  whole-loop test in `internal/risk` follows `MQ_KIND`, so one liquidation is proved
+  through trading on whichever transport is being run rather than on whichever the test
+  was written against.
 
 ## What is deliberately not here
 
@@ -269,13 +281,6 @@ batch that names no symbol decides no account.
 - **No bound on the price cache or the account view.** Both are bounded by trading's book.
   A cap here would evict a position this engine is watching, and an evicted account stops
   being decided without anything saying so.
-- **No integration test for the Pulsar adapter.** Its unit tests drive it against a fake
-  admin API and a fake consumer, which is enough to pin every decision this adapter
-  makes: the ack that waits for the publish, the reconcile on a failed receive, a lag
-  number absent rather than zero when the broker cannot say. What they cannot pin is the
-  client's own behaviour against a real broker, and no test here runs one: the
-  integration stack is trading's Kafka profile, and trading's Pulsar profile has never
-  been run either (`docs/adr/0006`).
 - **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
 - **No market data ingestion, no order routing, no database of its own.** It reads,
   decides, and asks.

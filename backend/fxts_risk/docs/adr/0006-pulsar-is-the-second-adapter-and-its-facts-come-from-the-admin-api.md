@@ -80,7 +80,17 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
 - Two adapters now genuinely exist behind one seam and can drift, which is the cost
   ADR-0003 accepted. The difference is that the drift is now between two implementations
   rather than between one implementation and a promise in a document.
-- The Pulsar path has no integration test. The unit tests cover topic naming, the gate
-  against a fake admin API, the ack-after-publish rule, reconcile-on-gap, and producer
-  recovery; running a real broker through the whole loop is a follow-up, and trading's
-  own Pulsar profile has never been run either.
+- Both adapters now run against a real broker. `internal/broker/pulsar` has an
+  integration suite behind the same build tag as the Kafka one, and
+  `internal/risk`'s whole-loop test follows `MQ_KIND`, so a liquidation is proved
+  through trading on either transport. Running it proved three things the fake admin API
+  had guessed wrong, and they are what the adapter now reads: existence comes from a
+  topic's `/partitions` endpoint — `/metadata` answers 404 for a topic that exists —
+  a `deleted: true` topic does not exist, and a partitioned topic's `/stats` 404s at its
+  own name, so lag is the sum of its `…-partition-N` stats.
+- A test that subscribes has to undo it through the admin API. The client refuses to
+  unsubscribe a `Shared` or `Key_Shared` cursor — it belongs to the subscription, not to
+  the consumer asking — so `DropSubscription` deletes it, retrying while the broker says
+  a consumer is still connected. Nothing in the running service calls it: this process's
+  own subscriptions outlive it on purpose, which is how a restart resumes where it
+  stopped.

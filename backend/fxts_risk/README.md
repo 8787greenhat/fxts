@@ -93,7 +93,13 @@ For `MQ_KIND=pulsar`, start trading's `--profile pulsar` stack instead — it pu
 the broker on `127.0.0.1:6650` and its admin API on `127.0.0.1:8082`, which is what
 `PULSAR_URL` and `PULSAR_ADMIN_URL` point at. Trading has to have run at least once
 first: Pulsar creates a topic when something first produces to it, and this service
-refuses to produce the topics it is waiting for.
+refuses to produce the topics it is waiting for. `fx.quotes` needs a producer too —
+trading's `cmd/loadgen`, or any feed of quote batches — because nothing else writes that
+topic, and with no price for a symbol every account holding it reads `Unpriced`.
+
+A stopped process is not a lost cursor: subscriptions survive the restart, so a stack
+that ran while this service was down shows a lag that drains from where it stopped
+rather than a replay from the beginning.
 
 Startup is a gate, not a readiness report (`docs/adr/0005`). The broker must answer,
 the three topics must already exist, the database must answer, the role must hold its
@@ -128,7 +134,9 @@ service wrote one line per `SYNC_INTERVAL` rather than one per batch
 ```bash
 go test ./...                        # unit: the loop against fakes, money, the price cache, the view, both adapters
 go vet ./...
-INTEGRATION=1 go test -tags integration ./...   # needs the stack: real Postgres + Kafka
+INTEGRATION=1 go test -tags integration ./...                     # needs the stack: real Postgres + Kafka
+# the same loop against trading's Pulsar profile, needing only Pulsar and Postgres:
+INTEGRATION=1 MQ_KIND=pulsar go test -tags integration ./internal/broker/pulsar ./internal/risk
 ```
 
 The unit tests cover what a fake can decide: the boundary at Level exactly `0.5`, a
@@ -139,12 +147,14 @@ with a fresh `command_id`, attempts exhausted, a permanent refusal dropping the
 position, a reconcile replacing the view without losing live claims, a quote queue that
 drops the oldest rather than blocking, and a summary line a price feed cannot force.
 
-The Pulsar adapter is tested against a fake broker admin API rather than a broker: a
-bare name asked about as `persistent://public/default/…`, the gate refusing an admin it
-cannot reach without calling any topic missing, a subscription the broker never named
-being absent from lag rather than zero, one `Job` per message acknowledged only by
-`Commit`, a failed handler nacking so the broker resends, a failed receive reconciling
-once and carrying on, and a producer rebuilt only when the client gave up on it.
+The Pulsar adapter's unit tests drive it against a fake broker admin API: a bare name
+asked about as `persistent://public/default/…`, the gate refusing an admin it cannot
+reach without calling any topic missing — including a topic the broker has reported as
+deleted — a subscription the broker never named being absent from lag rather than zero,
+a partitioned topic's backlog summed across the partitions the broker serves, one `Job`
+per message acknowledged only by `Commit`, a failed handler nacking so the broker
+resends, a failed receive reconciling once and carrying on, and a producer rebuilt only
+when the client gave up on it.
 
 The integration tests cover what only real infrastructure answers: that a `FORCE_CLOSE`
 survives a broker with its key and header intact, that a group resumes from committed
@@ -152,16 +162,24 @@ offsets rather than replaying close deltas, that the `fxts_risk` role can read t
 views and nothing else, and — in `internal/risk` — the whole loop: an open position read
 from the view, a close published the way the engine publishes it, trading's answer on
 `fx.trades`, and the book afterwards agreeing with the event. That last test really
-closes a position, so it only runs when `INTEGRATION=1` says so. They run against Kafka;
-the Pulsar path has no integration test yet, which `docs/adr/0006` records as the
-outstanding gap.
+closes a position, so it only runs when `INTEGRATION=1` says so, and it follows
+`MQ_KIND` — the same loop, on either broker.
+
+Against a real Pulsar broker they also pin what a fake could only assert: that a
+`Key_Shared` subscription routes one account's events to one consumer in the order they
+were written, that an acknowledged message does not come back and a nacked one does, and
+that the backlog the admin API reports is the number `fxts_risk_consumer_lag` shows. Each
+names a subscription unique to its run and deletes it afterwards through the admin API,
+because the client cannot unsubscribe a shared cursor and a leftover subscription keeps
+retaining messages for a consumer that never arrives. They ignore messages they did not
+publish: a live trading puts its own events on `fx.trades`, and a count that included
+them would fail depending on whether anyone was trading.
 
 ## What is deliberately not here
 
 One stop-out threshold and no margin-call warning; no partial closes; no user or owner
 anywhere — a `FORCE_CLOSE` names an `account_id` and no owner (`docs/adr/0002`); no
-integration test for the Pulsar path (`docs/adr/0006`); no second instance, no leader
-election, no sharding (`docs/adr/0004`); no database of its own; no per-account or
-per-symbol metric labels; no bound on the price cache, because the book is bounded by
-trading rather than by a number someone has to keep correct. `docs/ARCHITECTURE.md` has
-the reasons.
+second instance, no leader election, no sharding (`docs/adr/0004`); no database of its
+own; no per-account or per-symbol metric labels; no bound on the price cache, because the
+book is bounded by trading rather than by a number someone has to keep correct.
+`docs/ARCHITECTURE.md` has the reasons.
