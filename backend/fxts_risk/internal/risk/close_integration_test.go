@@ -15,6 +15,7 @@ import (
 
 	"fxts_risk/internal/broker"
 	"fxts_risk/internal/broker/kafka"
+	"fxts_risk/internal/broker/pulsar"
 	"fxts_risk/internal/model"
 	"fxts_risk/internal/repo"
 )
@@ -31,33 +32,115 @@ import (
 //	podman compose up -d                       # in fxts_trading: postgres, redpanda, trading
 //	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 //	INTEGRATION=1 go test -tags integration ./internal/risk -race -run TestForceCloseEndToEnd
+//
+// MQ_KIND picks the broker, as cmd/riskd does, so this proves the same loop on either
+// transport. It defaults to kafka because that is the profile trading's plain
+// `compose up` runs. A test that always talked Kafka would instead read a topic nobody
+// is consuming while a trading on Pulsar never saw the command at all.
 const (
 	defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
 	defaultTestBrokers     = "127.0.0.1:9092"
+	defaultTestPulsarURL   = "pulsar://127.0.0.1:6650"
+	defaultTestPulsarAdmin = "http://127.0.0.1:8082"
 )
 
-func requireStack(t *testing.T) (string, []string, string, string) {
+// transport is the broker-specific part of this loop: how the topics are checked, how
+// a command is published, and how the answer is read back. The assertions after it are
+// the same either way, which is the point — a close is a close.
+type transport struct {
+	// kind is named in the failure messages, so a test that timed out says which
+	// broker it was waiting on.
+	kind string
+	gate func(ctx context.Context, topics []string) error
+
+	// newReader subscribes fx.trades under a throwaway name. On Kafka that is a group
+	// nothing else uses; on Pulsar it is a subscription of the same kind, and a
+	// subscription is the broker's, so the reader registers its own removal.
+	newReader func(ctx context.Context, topic, name string) (broker.Consumer, error)
+
+	newProducer func() (broker.Producer, error)
+}
+
+func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp transport) {
 	t.Helper()
 	if os.Getenv("INTEGRATION") != "1" {
 		t.Skip("set INTEGRATION=1 to run against a live stack; this test closes a real position")
 	}
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		url = defaultTestDatabaseURL
+
+	dbURL = envOr("TEST_DATABASE_URL", defaultTestDatabaseURL)
+	tradesTopic = envOr("TOPIC_TRADES", "fx.trades")
+	ordersTopic = envOr("TOPIC_ORDERS", "fx.orders")
+
+	switch kind := envOr("MQ_KIND", "kafka"); kind {
+	case "kafka":
+		brokers := splitBrokers(envOr("KAFKA_BROKERS", defaultTestBrokers))
+		tp = transport{
+			kind: "kafka",
+			gate: func(ctx context.Context, topics []string) error {
+				return kafka.Gate(ctx, brokers, topics)
+			},
+			newReader: func(_ context.Context, topic, name string) (broker.Consumer, error) {
+				return kafka.NewConsumer(kafka.ConsumerOptions{
+					Brokers:   brokers,
+					Group:     name,
+					Topics:    []string{topic},
+					MaxPoll:   100,
+					QueueSize: 8,
+				})
+			},
+			newProducer: func() (broker.Producer, error) { return kafka.NewProducer(brokers) },
+		}
+
+	case "pulsar":
+		url := envOr("PULSAR_URL", defaultTestPulsarURL)
+		adminURL := envOr("PULSAR_ADMIN_URL", defaultTestPulsarAdmin)
+		tp = transport{
+			kind: "pulsar",
+			gate: func(ctx context.Context, topics []string) error {
+				return pulsar.Gate(ctx, adminURL, topics)
+			},
+			newReader: func(_ context.Context, topic, name string) (broker.Consumer, error) {
+				// Registered before subscribing so it runs last: the broker refuses to
+				// delete a subscription while a consumer is connected to it, and the
+				// test's consumer is closed by a defer that runs before t.Cleanup. A
+				// subscription left behind would keep its cursor and the messages
+				// published after it in trading's dev topic.
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					require.NoError(t, pulsar.DropSubscription(ctx, adminURL, topic, name))
+				})
+
+				return pulsar.NewConsumer(pulsar.ConsumerOptions{
+					URL:          url,
+					AdminURL:     adminURL,
+					Topic:        topic,
+					Subscription: name,
+					// Key_Shared, as the service's own trade subscription is, so the answer
+					// arrives in the order trading wrote it. Latest rather than from the
+					// start: the reader joins before the command is sent, and replaying
+					// other accounts' closes is noise rather than evidence.
+					KeyShared:    true,
+					ReceiverSize: 100,
+					// The admin poll is off: this reader is here for the answer, and
+					// fxts_risk_consumer_lag belongs to the service, not to a test.
+					LagInterval: time.Hour,
+				})
+			},
+			newProducer: func() (broker.Producer, error) { return pulsar.NewProducer(url) },
+		}
+
+	default:
+		t.Fatalf("MQ_KIND must be kafka or pulsar, got %q", kind)
 	}
-	brokers := os.Getenv("KAFKA_BROKERS")
-	if brokers == "" {
-		brokers = defaultTestBrokers
+	return dbURL, tradesTopic, ordersTopic, tp
+}
+
+func envOr(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
 	}
-	trades := os.Getenv("TOPIC_TRADES")
-	if trades == "" {
-		trades = "fx.trades"
-	}
-	orders := os.Getenv("TOPIC_ORDERS")
-	if orders == "" {
-		orders = "fx.orders"
-	}
-	return url, splitBrokers(brokers), trades, orders
+	return fallback
 }
 
 func splitBrokers(s string) []string {
@@ -89,14 +172,14 @@ func openOrders(snap repo.Snapshot) []repo.OrderRow {
 }
 
 func TestForceCloseEndToEnd(t *testing.T) {
-	url, brokers, tradesTopic, ordersTopic := requireStack(t)
+	dbURL, tradesTopic, ordersTopic, tp := requireStack(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	require.NoError(t, kafka.Gate(ctx, brokers, []string{ordersTopic, tradesTopic}))
+	require.NoError(t, tp.gate(ctx, []string{ordersTopic, tradesTopic}))
 
-	db, err := repo.Open(ctx, url, 4)
+	db, err := repo.Open(ctx, dbURL, 4)
 	require.NoError(t, err)
 	defer db.Close()
 	require.NoError(t, db.Ping(ctx))
@@ -112,18 +195,13 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	target := positions[0]
 
 	// The answer is what proves the loop, so the reader joins before the command is
-	// sent: a group starting at the end of the topic cannot see a reply that arrived
+	// sent: a cursor starting at the end of the topic cannot see a reply that arrived
 	// before it subscribed.
 	answers := make(chan model.Event, 32)
-	cons, err := kafka.NewConsumer(kafka.ConsumerOptions{
-		Brokers: brokers,
-		// A throwaway group: this test is not the trade consumer, and committing
-		// nothing keeps the service's own group untouched.
-		Group:     "fxts-risk-e2e-" + uuid.NewV7().String(),
-		Topics:    []string{tradesTopic},
-		MaxPoll:   100,
-		QueueSize: 8,
-	})
+	// A throwaway cursor, named for this run: this test is not the service's trade
+	// consumer, and on Pulsar a subscription name is the broker's, so a name reused
+	// across runs would inherit where an earlier run stopped.
+	cons, err := tp.newReader(ctx, tradesTopic, "fxts-risk-e2e-"+uuid.NewV7().String())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cons.Close()) }()
 
@@ -141,12 +219,14 @@ func TestForceCloseEndToEnd(t *testing.T) {
 				default:
 				}
 			}
-			// Deliberately uncommitted: this group exists to read, once.
+			// Moved after reading, which is what the service's own consumer does and
+			// is harmless here: this cursor belongs to no decision, and its name is
+			// deleted at the end of the run.
 			return job.Commit()
 		})
 	}()
 
-	// Give the group time to join and reach the end of the topic before producing.
+	// Give the reader time to join and reach the end of the topic before producing.
 	time.Sleep(2 * time.Second)
 
 	commandID := uuid.NewV7()
@@ -155,7 +235,7 @@ func TestForceCloseEndToEnd(t *testing.T) {
 		CommandID: commandID, AccountID: target.AccountID, CloseID: closeID, OrderID: target.OrderID,
 	}.Marshal()
 
-	prod, err := kafka.NewProducer(brokers)
+	prod, err := tp.newProducer()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 
@@ -174,8 +254,8 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	for answer.CommandID != commandID {
 		select {
 		case <-deadline:
-			t.Fatalf("trading never answered command_id %s on %s within 30s. Is fxts_trading running, and is its %s group consuming?",
-				commandID, tradesTopic, "fxts-trading-orders")
+			t.Fatalf("trading never answered command_id %s on %s within 30s. Is fxts_trading running on %s, and is its fxts-trading-orders subscription consuming?",
+				commandID, tradesTopic, tp.kind)
 		case evn := <-answers:
 			if evn.CommandID == commandID {
 				answer = evn
