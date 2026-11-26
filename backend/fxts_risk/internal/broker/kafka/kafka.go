@@ -59,8 +59,11 @@ type Consumer struct {
 	client *kgo.Client
 	opts   ConsumerOptions
 
-	// per partition: a queue of jobs plus a cancel that stops its worker
-	workers map[tpKey]*partitionWorker
+	// per partition: a queue of jobs plus the quit signal that stops its worker.
+	// revoke runs on franz-go's rebalance goroutine while Start and stopAll run on
+	// the poller's, so the map needs the lock.
+	workers   map[tpKey]*partitionWorker
+	workersMu sync.Mutex
 
 	// lag is records behind the high watermark per partition, as last polled.
 	lag   map[tpKey]int64
@@ -77,9 +80,78 @@ type tpKey struct {
 	partition int32
 }
 
+// partitionWorker is one partition's queue and the goroutine that works it.
+//
+// Shutdown is a `quit` signal rather than closing `jobs`, for two reasons. Closing a
+// channel someone may still be sending to panics, and a rebalance can revoke a
+// partition while the poller is mid-send. And closing `jobs` lets the worker drain
+// everything it has buffered, which is exactly the duplicate work a revocation exists
+// to avoid: those offsets were never committed, and the partition's next owner reads
+// them. A quit signal finishes the job in flight and drops the rest.
 type partitionWorker struct {
 	jobs chan broker.Job
+	quit chan struct{}
 	done chan struct{}
+
+	// stopOnce because a revocation and a shutdown can both ask, on different
+	// goroutines, in either order.
+	stopOnce sync.Once
+}
+
+// stop asks the worker to finish the job in flight and exit. Idempotent.
+func (w *partitionWorker) stop() { w.stopOnce.Do(func() { close(w.quit) }) }
+
+func (w *partitionWorker) run(ctx context.Context, handler broker.Handler) {
+	defer close(w.done)
+	for {
+		// Asking to stop wins over a job that has not started, and that ordering has
+		// to be explicit: a select with both ready picks one at random, which would
+		// make "queued work is dropped" a coin flip. The job already being handled
+		// still finishes, because this check happens after it returns.
+		select {
+		case <-w.quit:
+			return
+		default:
+		}
+		select {
+		case job := <-w.jobs:
+			// The poll context is the right one to hand down: when it is cancelled
+			// the service stops taking work and leaves the job unacked, which is
+			// what makes a shutdown a replay rather than a loss.
+			if err := handler(ctx, job); err != nil {
+				logger.L.Warn("handler failed, offsets left uncommitted",
+					"topic", job.Topic, "partition", job.Partition, "err", err)
+			}
+		case <-w.quit:
+			return
+		}
+	}
+}
+
+// submit hands the worker a job, waiting if its queue is full — which is what makes
+// backpressure show up as consumer lag rather than as memory. It reports false when
+// the worker is stopping or the poll context ended, and the caller leaves the job
+// unacked in that case.
+//
+// The stopping check comes first rather than only being a case in the select below:
+// a queue with room makes the send ready, and a select with two ready cases picks one
+// at random, so "a revoked partition takes no more work" would be a coin flip. The
+// quit case is still here for the stop that arrives while this is blocked on a full
+// queue.
+func (w *partitionWorker) submit(job broker.Job, ctx context.Context) bool {
+	select {
+	case <-w.quit:
+		return false
+	default:
+	}
+	select {
+	case w.jobs <- job:
+		return true
+	case <-w.quit:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func NewConsumer(o ConsumerOptions) (*Consumer, error) {
@@ -150,12 +222,7 @@ func (c *Consumer) Start(ctx context.Context, handler broker.Handler) error {
 			if len(p.Records) == 0 {
 				return
 			}
-			w, ok := c.worker(key, ctx, handler)
-			if !ok {
-				// This partition was revoked while we were polling. Its offsets
-				// were never committed, so the new owner reads these records again.
-				return
-			}
+			w := c.worker(key, ctx, handler)
 			job := broker.Job{
 				Topic:     p.Topic,
 				Partition: p.Partition,
@@ -170,10 +237,11 @@ func (c *Consumer) Start(ctx context.Context, handler broker.Handler) error {
 					return c.client.CommitRecords(cctx, p.Records[len(p.Records)-1])
 				},
 			}
-			select {
-			case w.jobs <- job:
-			case <-w.done:
-			case <-ctx.Done():
+			if !w.submit(job, ctx) {
+				// Revoked while we were polling, or shutting down. The offsets were
+				// never committed, so whoever owns this partition next reads these
+				// records again.
+				return
 			}
 		})
 	}
@@ -208,31 +276,24 @@ func (c *Consumer) Lag() map[string]int64 {
 	return out
 }
 
-// worker returns the partition's queue, creating its worker goroutine on first
-// use. It reports false once the partition has been revoked.
-func (c *Consumer) worker(key tpKey, ctx context.Context, handler broker.Handler) (*partitionWorker, bool) {
+// worker returns the partition's queue, creating its worker goroutine on first use.
+// A partition revoked since the last poll gets a worker of its own here, which is
+// harmless: submit below reports it as stopping the moment it is quit.
+func (c *Consumer) worker(key tpKey, ctx context.Context, handler broker.Handler) *partitionWorker {
+	c.workersMu.Lock()
+	defer c.workersMu.Unlock()
+
 	w, ok := c.workers[key]
-	if ok {
-		return w, true
-	}
-	w = &partitionWorker{
-		jobs: make(chan broker.Job, c.opts.QueueSize),
-		done: make(chan struct{}),
-	}
-	c.workers[key] = w
-	go func() {
-		defer close(w.done)
-		for job := range w.jobs {
-			// The poll context is the right one to hand down: when it is cancelled
-			// the service stops taking work and leaves the job unacked, which is
-			// what makes a shutdown a replay rather than a loss.
-			if err := handler(ctx, job); err != nil {
-				logger.L.Warn("handler failed, offsets left uncommitted",
-					"topic", job.Topic, "partition", job.Partition, "err", err)
-			}
+	if !ok {
+		w = &partitionWorker{
+			jobs: make(chan broker.Job, c.opts.QueueSize),
+			quit: make(chan struct{}),
+			done: make(chan struct{}),
 		}
-	}()
-	return w, true
+		c.workers[key] = w
+		go w.run(ctx, handler)
+	}
+	return w
 }
 
 // revoke stops delivering to the lost partitions and lets their workers finish
@@ -243,18 +304,24 @@ func (c *Consumer) revoke(ctx context.Context, _ *kgo.Client, revoked map[string
 	for topic, partitions := range revoked {
 		for _, partition := range partitions {
 			key := tpKey{topic: topic, partition: partition}
+
+			c.workersMu.Lock()
 			w, ok := c.workers[key]
+			if ok {
+				delete(c.workers, key)
+			}
+			c.workersMu.Unlock()
 			if !ok {
 				continue
 			}
-			close(w.jobs)
+
+			w.stop()
 			select {
 			case <-w.done:
 			case <-ctx.Done():
 				logger.L.Warn("rebalance timeout, dropping queued work",
 					"topic", topic, "partition", partition)
 			}
-			delete(c.workers, key)
 
 			c.lagMu.Lock()
 			delete(c.lag, key)
@@ -273,12 +340,23 @@ func (c *Consumer) revoke(ctx context.Context, _ *kgo.Client, revoked map[string
 	}
 }
 
+// stopAll stops every worker and waits for it. The waiting happens outside the lock:
+// a handler still working a job must not be blocked by a rebalance arriving on
+// franz-go's goroutine, and it must not be blocked by this one either.
 func (c *Consumer) stopAll() {
+	c.workersMu.Lock()
+	workers := make([]*partitionWorker, 0, len(c.workers))
 	for key, w := range c.workers {
-		close(w.jobs)
-		<-w.done
+		workers = append(workers, w)
 		delete(c.workers, key)
 	}
+	c.workersMu.Unlock()
+
+	for _, w := range workers {
+		w.stop()
+		<-w.done
+	}
+
 	c.lagMu.Lock()
 	c.lag = make(map[tpKey]int64)
 	c.lagMu.Unlock()

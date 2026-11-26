@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -182,32 +183,62 @@ func TestCommittedOffsetsAreResumed(t *testing.T) {
 	group := "fxts-risk-offset-test-" + uuid.NewV7().String()
 
 	// Round one: read from the start and commit, the way the trade consumer does.
-	committed := map[int64]bool{}
-	rounds := 0
-	readOnce(t, ctx, brokers, group, topic, true, func(job broker.Job) {
-		for _, m := range job.Msgs {
-			if off, ok := offsetOf(m); ok {
-				committed[off] = true
-			}
-		}
-		rounds++
-	})
-	require.NotEmpty(t, committed, "the topic holds messages, or this test proves nothing")
+	committed := newOffsets()
+	readOnce(t, ctx, brokers, group, topic, true, committed.add)
+	require.NotEmpty(t, committed.all(), "the topic holds messages, or this test proves nothing")
 
 	// Round two: the same group joining again sees nothing it already committed.
 	// AtEnd is irrelevant here — a group with committed offsets resumes from them.
-	again := map[int64]bool{}
-	readOnce(t, ctx, brokers, group, topic, false, func(job broker.Job) {
-		for _, m := range job.Msgs {
-			if off, ok := offsetOf(m); ok {
-				again[off] = true
-			}
-		}
-	})
+	again := newOffsets()
+	readOnce(t, ctx, brokers, group, topic, false, again.add)
 
-	require.Empty(t, again,
-		"a group that committed %d records across %d polls must not be handed them again",
-		len(committed), rounds)
+	require.Empty(t, again.all(),
+		"a group that committed %d records across %d jobs must not be handed them again",
+		committed.count(), committed.jobs())
+}
+
+// offsets is what one round of readOnce collected. A consumer gives every partition
+// its own worker, so a handler counting into one map needs the lock: fx.trades has
+// six partitions, and the race this guards is real delivery, not a test artefact.
+type offsets struct {
+	mu    sync.Mutex
+	seen  map[int64]bool
+	jobsN int
+}
+
+func newOffsets() *offsets { return &offsets{seen: make(map[int64]bool)} }
+
+func (o *offsets) add(job broker.Job) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.jobsN++
+	for _, m := range job.Msgs {
+		if off, ok := offsetOf(m); ok {
+			o.seen[off] = true
+		}
+	}
+}
+
+func (o *offsets) all() map[int64]bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make(map[int64]bool, len(o.seen))
+	for off, ok := range o.seen {
+		out[off] = ok
+	}
+	return out
+}
+
+func (o *offsets) count() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.seen)
+}
+
+func (o *offsets) jobs() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.jobsN
 }
 
 // offsetOf is the transport's own offset for a message, which the service itself

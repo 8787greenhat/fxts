@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/fnv"
 	"net"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -130,6 +131,161 @@ func TestConsumerLagStartsEmpty(t *testing.T) {
 	require.NoError(t, c.Close())
 
 	require.Empty(t, c.Lag(), "nothing has been polled, so there is nothing to report")
+}
+
+// --- one partition's worker: who stops it, and what happens to its queue ------
+
+func newTestConsumer(queue int) *Consumer {
+	return &Consumer{
+		opts:    ConsumerOptions{QueueSize: queue},
+		workers: make(map[tpKey]*partitionWorker),
+		lag:     make(map[tpKey]int64),
+	}
+}
+
+var traded = tpKey{topic: "fx.trades", partition: 3}
+
+// A revocation and a shutdown can both stop the same partition, on different
+// goroutines, in either order, and franz-go can hand the same revoked partition
+// more than once. A worker whose queue is closed to stop it makes that a panic —
+// close of closed channel, or send on closed channel from the poller — which is why
+// stopping is a quit signal guarded by a sync.Once rather than a close of the queue.
+func TestStoppingTheSamePartitionTwiceIsNotAPanic(t *testing.T) {
+	c := newTestConsumer(4)
+	handler := func(context.Context, broker.Job) error { return nil }
+
+	w := c.worker(traded, context.Background(), handler)
+	require.Equal(t, w, c.worker(traded, context.Background(), handler), "one partition, one worker")
+
+	revoked := map[string][]int32{"fx.trades": {traded.partition}}
+	ctx := context.Background()
+	c.revoke(ctx, nil, revoked)
+	c.revoke(ctx, nil, revoked)
+	c.stopAll()
+	c.stopAll()
+
+	require.False(t, w.submit(broker.Job{Topic: traded.topic, Partition: traded.partition}, ctx),
+		"submitting to a stopped worker must report it rather than send into a dead queue. Its "+
+			"queue has room here on purpose: a ready send and a ready quit are a coin flip unless "+
+			"submit checks stopping first")
+
+	// A partition that comes back gets a worker of its own: the stopped one is gone
+	// from the map, and reusing it would mean a queue nobody reads.
+	reborn := c.worker(traded, ctx, handler)
+	require.NotEqual(t, w, reborn)
+	require.True(t, reborn.submit(broker.Job{Topic: traded.topic, Partition: traded.partition}, ctx))
+	c.stopAll()
+}
+
+// Work that was queued but never started is dropped when the partition is revoked.
+// Its offsets were never committed, so the partition's next owner reads it again, and
+// running it here as well would publish the same decision twice. The job already
+// being handled still finishes — a half-applied batch is the state a wrong
+// FORCE_CLOSE is decided from.
+func TestRevocationFinishesTheJobInFlightAndDropsTheQueuedOne(t *testing.T) {
+	c := newTestConsumer(4)
+
+	var mu sync.Mutex
+	var handled []int32
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+
+	handler := func(_ context.Context, job broker.Job) error {
+		mu.Lock()
+		handled = append(handled, job.Partition)
+		first := len(handled) == 1
+		mu.Unlock()
+		if first {
+			close(inFlight)
+			<-release
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	w := c.worker(traded, ctx, handler)
+	require.True(t, w.submit(broker.Job{Partition: 1}, ctx))
+	<-inFlight
+	require.True(t, w.submit(broker.Job{Partition: 2}, ctx), "queued behind the job in flight")
+
+	done := make(chan struct{})
+	go func() { c.revoke(ctx, nil, map[string][]int32{"fx.trades": {traded.partition}}); close(done) }()
+
+	require.Eventually(t, func() bool {
+		c.workersMu.Lock()
+		defer c.workersMu.Unlock()
+		return len(c.workers) == 0
+	}, time.Second, 5*time.Millisecond, "the revoked partition should leave the map before its worker is waited on")
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoke did not return: the job in flight never finished")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []int32{1}, handled, "the queued job must not run after a revocation")
+}
+
+// The engine reconciles against Postgres when it loses partitions, because its state
+// comes from the snapshot plus events rather than from partition ownership: losing a
+// partition must not lose the accounts that arrived through it. That has to happen
+// even when no records had been fetched on that partition, so it is reported from the
+// revocation itself and not from the workers dropped.
+func TestRevocationReportsLostTopicsEvenWithNoWorker(t *testing.T) {
+	c := newTestConsumer(4)
+	var lost []string
+	c.opts.OnRevoked = func(topics []string) { lost = topics }
+
+	c.revoke(context.Background(), nil, map[string][]int32{"fx.trades": {7}})
+	require.Equal(t, []string{"fx.trades"}, lost)
+
+	lost = nil
+	c.revoke(context.Background(), nil, map[string][]int32{})
+	require.Nil(t, lost, "an empty revocation is not a lost partition")
+}
+
+// The workers map is written by the poller and by franz-go's rebalance goroutine, and
+// read by stopAll on the way out. Under -race this is the test that says so: a plain
+// map would report a concurrent read and write here, and the production failure is a
+// partition whose worker is recreated after it was stopped.
+func TestWorkersRebalanceAndShutdownFromSeveralGoroutines(t *testing.T) {
+	c := newTestConsumer(8)
+	handler := func(context.Context, broker.Job) error { return nil }
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				key := tpKey{topic: "fx.trades", partition: int32(j % 4)}
+				w := c.worker(key, ctx, handler)
+				if !w.submit(broker.Job{Topic: key.topic, Partition: key.partition}, ctx) {
+					return // stopped by a concurrent revoke, which is the point
+				}
+			}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				c.revoke(ctx, nil, map[string][]int32{"fx.trades": {int32(j % 4)}})
+			}
+		}()
+	}
+	wg.Wait()
+
+	c.stopAll()
+	c.workersMu.Lock()
+	defer c.workersMu.Unlock()
+	require.Empty(t, c.workers, "shutdown leaves no worker behind")
+	require.Empty(t, c.Lag(), "a stopped consumer reports no lag, not a stale one")
 }
 
 var _ broker.Handler = func(context.Context, broker.Job) error { return nil }
