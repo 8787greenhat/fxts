@@ -358,6 +358,42 @@ command here even when the partition count is 1, and `topics list` shows the dif
 partitioned topics appear as `…-partition-0`, `…-partition-1`, and so on. Partitioning is
 not what keeps a topic alive; the deletion policy below is.
 
+The `--profile pulsar` compose stack runs this same recipe for `public/default`: a
+`pulsar-topics` one-shot creates the seven topics at those counts, sets the two policies
+on that namespace, and prints the readback and the topic list. It runs only once the
+broker's healthcheck passes, and it is idempotent the way the Kafka one-shot is — an
+existing topic is left alone and a topic at the wrong count is reported with what to
+delete, because its messages are not the one-shot's to overwrite. Verified on 2026-11-27
+against the `latest` image, 22 names again, no warnings, and the four topics nobody
+subscribes to still listed 75 seconds later, past the 108 s at which the same topics
+under the defaults were gone. Its warnings name the delete command below rather than a
+generic "delete it", because the plain delete answers 409 for a partitioned topic.
+
+That image is Pulsar 5.0.1 rather than the 4.0.4 the runs above were made on, and six
+things had moved:
+
+- `pulsar admin …` has never been a command — `pulsar` is the broker launcher and
+  `pulsar-admin` is the CLI. It is why the compose healthcheck failed every attempt and
+  the container read `unhealthy` on a broker that was answering every request.
+- The CLI has no `namespaces get`. The readback is `namespaces policies <ns>`, and
+  auto-creation appears there as `autoTopicCreationOverride` with `allowAutoTopicCreation`
+  inside it, not as the flat object quoted above.
+- `PUT /admin/v2/persistent/…/partitions/N` answers 404 — including for a topic that
+  already exists at that count — and `/admin/v3` serves no topic endpoints at all. So
+  partition creation comes from the CLI, while existence reads stay on
+  `GET …/partitions`, which is the endpoint the startup gate uses and still answers.
+  Deletion, at least, is a REST call: `DELETE …/partitions?force=true` answers 204.
+- A partitioned topic is deleted with `topics delete-partitioned-topic`, not `topics
+  delete`: the latter answers 409, `is a partitioned topic, instead of calling
+  delete-partitioned-topic`, and the CLI **exits 0 anyway**. Nothing downstream can tell
+  that the delete did not happen, so a script that deletes topics decides by reading
+  `GET …/partitions` afterwards rather than by exit status.
+- `/admin/v2/brokers/health` answers `ok` when the broker is fully initialized, which is
+  what a healthcheck should be asking. `/admin/v2/clusters` answers `["standalone"]` from
+  the configuration store and says nothing about the broker process.
+- `pulsar-admin` defaults to `http://localhost:8080`, which in a one-shot container is
+  that container. Every administrative call in the stack passes `--admin-url`.
+
 What auto-creation actually does, measured rather than assumed:
 
 - Subscribing to a topic that does not exist creates it **non-partitioned**. A `fx.quotes`

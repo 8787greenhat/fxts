@@ -38,9 +38,10 @@ fx.quotes ─┘        ▲                                             │
   import in either direction.
 - **Quotes are broadcast** (every instance sees every price) and **commands are
   partitioned** (6 partitions keyed by `account_id`). Both are contracts, so the
-  compose stack creates topics with `rpk` rather than letting auto-creation decide:
-  an auto-created topic silently has one partition, which caps throughput and puts
-  every account on one worker.
+  compose stack creates topics itself — `rpk` on the Kafka profile, `pulsar-admin` on
+  the Pulsar one, since that broker's HTTP admin has no way to create partitions —
+  rather than letting auto-creation decide: an auto-created topic silently has one
+  partition, which caps throughput and puts every account on one worker.
 
 ## Money
 
@@ -175,5 +176,8 @@ wrong, incomplete, or unsafe to follow literally.
 - No `user_id` validation: trading owns its own database and has no way to know what a
   user is (`docs/adr/0009`).
 - No retention policy for `closes`; that decision belongs in an ADR, not in code.
-- Pulsar compiles and satisfies the same `broker` contract, but it has never been run
-  on this machine — the `--profile pulsar` path is untested.
+- Pulsar satisfies the same `broker` contract and has been run on this machine against
+  the `--profile pulsar` stack — the one-shot that creates its topics, its namespace
+  policies and its healthcheck included, as `docs/DEPLOYING.md` records. What is still
+  untested is a Pulsar cluster rather than a standalone, and authentication, which
+  neither transport has here.
