@@ -16,12 +16,13 @@ looks wrong.
 | DSN | `DATABASE_URL`, no default — e.g. `postgres://fxts:fxts@127.0.0.1:5433/fxts_trading?sslmode=disable` |
 | Pool | `DB_MAX_CONNS`, default 16 |
 
-This is not the gateway's database and must not become one. There is no `users`
-table here, and no foreign key that reaches outside these three tables: `user_id` is
-an opaque owner label that trading stores and never validates (ADR-0009). The gateway
-gets a read through three views and one role with SELECT on nothing else, which is the
-exception spelled out in ADR-0012 and in "What the gateway reads" below: it can project
-these tables, it cannot write them, and no gateway migration runs here.
+This is not the gateway's database and must not become one, and it is not the risk
+engine's either. There is no `users` table here, and no foreign key that reaches outside
+these three tables: `user_id` is an opaque owner label that trading stores and never
+validates (ADR-0009). Both outside services get a read through views and a role with
+SELECT on nothing else, which is the exception spelled out in ADR-0012, ADR-0013 and
+"What other services read" below: they can project these tables, they cannot write them,
+and no migration of theirs runs here.
 
 Deployed against a server you already run rather than this container, the ownership
 rules are the same and only the container goes away: `docs/DEPLOYING.md`, "Pointing it
@@ -91,12 +92,13 @@ key; `order_id` is unique, which is the second close-once guard.
 | `source` | `text` | Who asked for the close: `GATEWAY_USER`, `GATEWAY_ADMIN`, `RISK_ENGINE`, `ACCOUNTCTL`, or the retired `USER` (ADR-0011). |
 | `created_at` | `bigint` | Envelope timestamp of the close command. |
 
-## What the gateway reads
+## What other services read
 
-Three views, created by `schema.sql` on every start, granted to one read-only role
-that sees nothing else (ADR-0012). They are a published contract in the same sense an
-HTTP response body is: renaming or dropping a column breaks `fxts_gateway`, adding one
-does not — which is why they list columns explicitly instead of `SELECT *`.
+Three views, created by `schema.sql` on every start, granted to two read-only roles
+that see nothing else (ADR-0012, ADR-0013). They are a published contract in the same
+sense an HTTP response body is: renaming or dropping a column breaks every reader —
+`fxts_gateway` today, and `fxts_risk` for the two it is granted — adding one does not,
+which is why they list columns explicitly instead of `SELECT *`.
 
 ```
 gateway_accounts   account_id, balance, quota, status, created_at, updated_at
@@ -106,26 +108,32 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
                    balance_change, source, created_at
 ```
 
+| Role           | May SELECT                                   | Why |
+| -------------- | -------------------------------------------- | --- |
+| `fxts_gateway` | all three views                              | `GET /accounts` and `GET /orders`, including order history |
+| `fxts_risk`    | `gateway_accounts`, `gateway_orders`         | the whole book at startup; not `gateway_closes`, because a close's post-state reaches it on `fx.trades` (ADR-0013) |
+
 - **No `user_id` in any of them.** The gateway owns the user↔account binding and
   filters by `account_id`; a copy of the owner here would be a second source of truth
-  for a fact trading does not decide.
+  for a fact trading does not decide. The risk engine names no owner either
+  (`fxts_risk/docs/adr/0002`).
 - **No translation.** Timestamps stay bigint nanoseconds and statuses stay `OPEN` /
   `CLOSED` / `ACTIVE` / `DELETED`. The gateway renders RFC3339 and lowercase at its own
   edge, so the view stays a column projection and cannot drift from the table.
-- `security_invoker = false` is what lets the grant work: PostgreSQL 17 defaults views
-  to invoker semantics, and `fxts_gateway` has SELECT on the views and none on the
-  tables.
-- Setup is one-time and out of band:
+- `security_invoker = false` is what lets the grants work: PostgreSQL 17 defaults views
+  to invoker semantics, and neither role has SELECT on the views' base tables.
+- Setup is one-time and out of band, and creates both roles:
 
 ```bash
 psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 ```
 
-To see what the role can reach:
+To see what the roles can reach — six rows, three per reader, no base table:
 
 ```sql
-SELECT table_name FROM information_schema.tables
- WHERE table_schema = 'public' AND table_name LIKE 'gateway\_%';
+SELECT grantee, table_name FROM information_schema.table_privileges
+ WHERE grantee IN ('fxts_gateway', 'fxts_risk') AND table_schema = 'public'
+ ORDER BY grantee, table_name;
 ```
 
 ## The invariant

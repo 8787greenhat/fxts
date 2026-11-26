@@ -152,41 +152,55 @@ the only growth is positions ever opened. `docs/DATABASE.md`, "Retention" record
 no retention decision exists yet — decide it in a new ADR before a long-lived
 deployment makes it for you.
 
-### Grant the gateway its read
+### Grant the readers their reads
 
-`fxts_gateway` reads this database through three views and one role, and nothing else
-(`docs/adr/0012`). The views are created by `schema.sql` at startup, so the grant runs
-after trading has started at least once:
+Two services read this database through views and roles, and neither writes anything
+(`docs/adr/0012`, `docs/adr/0013`). The views are created by `schema.sql` at startup, so
+the grants run after trading has started at least once:
 
 ```bash
 psql 'postgres://fxts_trading_app:…@db-host:5432/fxts_trading' -f scripts/readonly-role.sql
 ```
 
-That creates `fxts_gateway` with `CONNECT`, `USAGE` and `SELECT` on
-`gateway_accounts`, `gateway_orders` and `gateway_closes` — no SELECT on `accounts`,
-`orders` or `closes`, and no write privilege anywhere. The views run as their owner
-(`security_invoker = false`), which is the only reason that is possible on PostgreSQL
-17, where views default to invoker semantics.
+That creates:
 
-In a dedicated-schema deployment, point the grant at that schema and give the role
+| Role           | Privileges                                                                    |
+| -------------- | ----------------------------------------------------------------------------- |
+| `fxts_gateway` | `CONNECT`, `USAGE`, `SELECT` on `gateway_accounts`, `gateway_orders`, `gateway_closes` |
+| `fxts_risk`    | `CONNECT`, `USAGE`, `SELECT` on `gateway_accounts`, `gateway_orders` only      |
+
+Neither gets SELECT on `accounts`, `orders` or `closes`, and neither gets a write
+privilege anywhere. The views run as their owner (`security_invoker = false`), which is
+the only reason that is possible on PostgreSQL 17, where views default to invoker
+semantics. The risk engine is not given `gateway_closes` because a close's post-state
+arrives for it on `fx.trades` (ADR-0013).
+
+In a dedicated-schema deployment, point the grants at that schema and give each role
 `USAGE` on it:
 
 ```sql
 GRANT USAGE ON SCHEMA trading TO fxts_gateway;
 GRANT SELECT ON trading.gateway_accounts, trading.gateway_orders,
                 trading.gateway_closes TO fxts_gateway;
+
+GRANT USAGE ON SCHEMA trading TO fxts_risk;
+GRANT SELECT ON trading.gateway_accounts, trading.gateway_orders TO fxts_risk;
 ```
 
-Verify it the way the gateway will see it — as the role, on the views, and then a table
-it must not reach:
+Verify each one the way its own service will see it — as the role, on the views, on
+what it must not reach, and then a table no reader may reach:
 
 ```
 psql 'postgres://fxts_gateway:…@db-host:5432/fxts_trading' -c 'SELECT count(*) FROM gateway_accounts'
 psql 'postgres://fxts_gateway:…@db-host:5432/fxts_trading' -c 'SELECT count(*) FROM accounts'
+psql 'postgres://fxts_risk:…@db-host:5432/fxts_trading'    -c 'SELECT count(*) FROM gateway_orders'
+psql 'postgres://fxts_risk:…@db-host:5432/fxts_trading'    -c 'SELECT count(*) FROM gateway_closes'
+psql 'postgres://fxts_risk:…@db-host:5432/fxts_trading'    -c 'SELECT count(*) FROM orders'
 ```
 
-The second must fail with `permission denied for table accounts`. If it succeeds, the
-role has more than the read contract gives it.
+The last three must fail with `permission denied`. If any succeeds, a role has more than
+its read contract gives it — and for `gateway_closes` that is not merely wide, it is a
+second path to a balance that `fx.trades` already carries.
 
 ## Pointing it at an existing Kafka or Redpanda
 

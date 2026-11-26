@@ -50,8 +50,8 @@ float.
 | What is on the wire, including every status and error code? | `docs/MESSAGES.md` |
 | What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
 | How do I deploy it against a Postgres and a broker I already run? | `docs/DEPLOYING.md` |
-| What may be read from outside this service, and by whom? | `docs/DATABASE.md`, "What the gateway reads" |
-| Why was a decision made this way? | `docs/adr/0001…0012` |
+| What may be read from outside this service, and by whom? | `docs/DATABASE.md`, "What other services read" |
+| Why was a decision made this way? | `docs/adr/0001…0013` |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 | What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
 
