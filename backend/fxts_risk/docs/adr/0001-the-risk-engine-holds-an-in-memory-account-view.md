@@ -1,0 +1,40 @@
+# 1. The risk engine holds an in-memory account view, and Postgres still decides
+
+Status: accepted
+
+## Context
+
+`fxts_trading` deleted its in-memory account cache (ADR-0005, superseded by ADR-0010)
+because a second decider there could accept margin that did not exist. A stop-out
+engine has the same shape of problem with the opposite danger: deciding a Margin
+Level needs Balance and the open orders of every account in front of a quote stream,
+and reading Postgres per tick would put a risk decision on the trading hot path.
+
+## Decision
+
+Keep the whole account view in memory — Balance, and each open Order's symbol, side,
+Amount, `order_quote` and Margin — loaded once from the Read Views at startup, then
+maintained from `fx.trades`, then reconciled against Postgres on an interval with the
+database winning. Memory decides *whether* an account is stopped out; it never decides
+anything else. The close itself is a `FORCE_CLOSE` message, and every guard on it is
+re-evaluated inside trading's transaction, under the row lock, at a price trading
+fetches then.
+
+## Consequences
+
+- A stale in-memory number can cause a close that Postgres will refuse or later accept,
+  or a close that never happens. Both are recoverable, because trading re-reads the
+  order row and the quote inside the transaction and answers `ORDER_NOT_OPEN`,
+  `QUOTE_STALE` or `NO_QUOTE` rather than acting on this service's arithmetic.
+- Nothing here can accept money that does not exist: this service only ever removes
+  positions, and it never writes to either database. Trading's ADR-0010 stays intact —
+  the deleted decider there was one that could approve an order.
+- `fx.trades` is at-least-once and can be missing (`docs/MESSAGES.md:356-369`), so
+  reconciliation is not optional. The `quota = balance − Σ margin` invariant is checked
+  on each reconcile and counted as drift when it disagrees — that is how a lost event
+  becomes visible instead of silently wrong.
+- Reconciliation is a full replace of the account and order sets, so an account or
+  position that disappears from Postgres disappears here too. Pending-close markers
+  survive it, since an emitted close is still in flight.
+- State is not observable to callers. The Postgres rows are the truth; `/metrics`
+  reports how much is cached and how much of it drifted.
