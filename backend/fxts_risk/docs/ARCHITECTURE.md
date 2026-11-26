@@ -1,0 +1,227 @@
+# Architecture
+
+How the pieces fit, and why they are shaped that way. `GLOSSARY.md` is the vocabulary,
+`docs/adr/` is the reasoning behind the five decisions that could have gone otherwise,
+and `fxts_trading`'s `docs/MESSAGES.md` is the wire contract this service reads rather
+than redefines.
+
+## The shape
+
+```
+                 fx.quotes ──► quote consumer ─┐
+                                               │  quoteReqs (bounded, drop-oldest)
+   trading's Postgres ─► repo.Snapshot ────────┤  snapshots
+   (read-only role)                            │
+                                               │  tradeReqs (bounded, blocks)
+                 fx.trades ──► trade consumer ─┘
+                                    ▲
+                                    │ one Produce per pass
+                 fx.orders ◄── risk.Engine ─── state.View ─── quote.Cache
+```
+
+One goroutine owns the account view, and that goroutine is the decision loop
+(`docs/adr/0001`). Every input arrives through a channel — quote batches, event
+batches, snapshot results, a tick — so there is no lock around the view and no
+possibility of a decision made against a half-applied batch. A wrong `FORCE_CLOSE`
+cannot be un-said, so the model that removes the possibility is worth more than the
+throughput a lock would buy.
+
+One pass is:
+
+1. **Parse** what arrived. A malformed quote batch or event is refused with a WARN and
+   dropped, which is what trading does with the same message.
+2. **Apply** it: prices into the cache, events into the view. Applying before deciding
+   means deciding against the newest prices rather than superseded ones.
+3. **Decide** only the accounts that could have moved — the ones holding a symbol the
+   batch named, plus the ones an event touched, found through a symbol→accounts index
+   rather than a scan of the book.
+4. **Plan** the closes for accounts at or below the level, skipping anything already
+   claimed inside its window.
+5. **Publish** at most one burst. A publish failure leaves the request's offsets
+   uncommitted, so Kafka redelivers the same records and the same decision is made
+   again from the same state.
+6. **Answer** every request that fed the pass, committing only now.
+
+A reconcile replaces the view wholesale and then re-decides every account, which is
+what catches an event this process never saw and a position that opened while the
+consumer was rebalancing. Partition revocation triggers one immediately for the same
+reason: this service's state comes from the snapshot plus events, not from partition
+ownership, so losing a partition must not lose the accounts that came through it.
+
+## Money
+
+Everything is `shopspring/decimal`, and nothing is ever a float
+(`docs/adr/0006` in `fxts_trading`): the comparison that ends a position's life must
+not depend on binary rounding. Division is `DivRound(used, 10)`, the precision the
+money columns store, because an exact quotient of two decimals can be non-terminating
+and a Level that cannot divide would otherwise be a Level nobody can compare.
+
+```
+Close price      BUY → ask,  SELL → bid            (trading's rule, not re-derived)
+Unrealized PnL   (close − order quote) × amount, negated for a short
+Equity           Balance + Σ Unrealized PnL
+Used Margin      Σ margin of OPEN positions
+Margin Level     Equity / Used Margin
+Breach           Level ≤ STOPOUT_LEVEL, inclusive
+```
+
+Margin appears in Used Margin and nowhere in Equity: it sits in `quota`, not in
+`balance`, so counting it in Equity as well would double-count the locked margin.
+Positions are summed in `order_id` order so a logged Equity is reproducible by hand.
+
+## The view
+
+`internal/state` holds what the last snapshot plus the events since it say: balances,
+open positions, close claims, and a symbol→accounts index. Two states are
+distinguished on purpose:
+
+- **Unknown** — an account this process has never read a balance for, learned from a
+  `PLACE_ORDER` event before any account row reached it. It is watched the moment it
+  holds something, and stays undecided until a balance arrives. Assuming zero would
+  close a freshly provisioned account on its first tick.
+- **Unpriced** — an account holding a symbol with no fresh price. Not exempt, not
+  safe: undecided, and re-decided as soon as a price for that symbol arrives.
+
+`Replace` is the reconcile's whole job: install the rows the database has, remove the
+rows it no longer has, and keep a close claim only when its order is still open. The
+database has no column for what this engine is waiting on, so clearing claims on every
+reconcile would re-ask for a close that is already in flight. Positions whose account
+is not in the snapshot are dropped rather than carried as Unknown, because nothing can
+be decided from them.
+
+`quota = balance − Σ margin` is checked on every reconcile and reported as drift, never
+used. Margin Level is Equity over Used Margin and quota is in neither, so a wrong quota
+cannot liquidate anything — but a mismatch means trading's derived column disagrees with
+its rows, which is trading's business to notice. It is logged at WARN, capped at twenty
+accounts per reconcile, because a book that drifts everywhere is one cause rather than
+ten thousand findings.
+
+## Prices
+
+`fx.quotes` is broadcast, so this service consumes it in its own per-instance group and
+every instance sees every price (`docs/adr/0004`). The cache is copy-on-write, so the
+evaluation loop reads it without a lock while the consumer writes it.
+
+Three rules, all copied from trading's quote handling so both services agree about what
+a usable price is:
+
+- **Last wins by timestamp, not by arrival.** A partition does not order a broadcast
+  topic, so an older batch arriving later must not reopen a price that has moved.
+- **A batch stamped more than five seconds ahead of this clock is discarded whole.** A
+  producer with a broken clock must not pin a price: an unreplaceable quote is one that
+  never moves, and every account holding that symbol would be decided against it for as
+  long as the process runs. Inside the skew window a slightly-ahead batch is kept — a
+  producer running a few hundred milliseconds fast is ordinary, and refusing it would
+  leave the book Unpriced for a rounding error.
+- **Age is checked on read, not on write.** A price older than `QUOTE_MAX_AGE` reports
+  absent rather than old. Pricing a position against a price the market stopped
+  reporting is how a risk engine liquidates against a market that no longer exists.
+
+The quote queue is bounded and drops the oldest entry when full, because a superseded
+price is worthless and the quote path must never block. The event queue is bounded too
+but blocks, because a dropped event is a balance that never moved; backpressure there
+shows up as consumer lag, which is what `fxts_risk_consumer_lag` exists to show.
+
+## The close plan
+
+A breached account has every open position claimed in one burst, unordered. One
+position closing changes the account's Equity and Used Margin, and the rest are still
+under water by the same arithmetic; trading re-decides each order on its own terms
+inside its close transaction, so asking for all of them is a burst rather than a guess
+about the order they should close in. When an account is below the level, the order of
+closing changes which position dies first, and no ordering is defensible.
+
+Claims are per `order_id`, and one order can only ever be closed once:
+
+| Situation | What happens |
+| --------- | ------------ |
+| Claimed, inside `CLOSE_PENDING_TTL` | left alone — that window is trading's answer arriving |
+| TTL passed | the **same** `close_id` is tried again, with a fresh `command_id` and a fresh timestamp |
+| `CLOSE_MAX_ATTEMPTS` reached | the claim goes cold for one more TTL, then is released so a fresh `close_id` asks again |
+| Retriable refusal (`QUOTE_STALE`, `NO_QUOTE`, `INTERNAL`, `STALE_COMMAND`, `FUTURE_TIMESTAMP`) | the claim stays and its cooldown clears, so the next pass retries promptly |
+| Permanent refusal (`VALIDATION`, `ORDER_NOT_OPEN`, `ACCOUNT_NOT_FOUND`, `ORDER_CONFLICT`) | the position leaves the view — trading knows something about that order this process does not |
+
+`close_id` is what trading deduplicates on, so it survives a retry; `command_id` is what
+it ages against `CMD_MAX_AGE`, so a fresh one per attempt is what stops a retry being
+refused `STALE_COMMAND` before it is considered. `user_id` is the zero UUID: trading
+requires the field to parse as a UUID and records nothing from it, because this service
+has no idea who owns an account (`docs/adr/0002`). The message also carries a `source`
+header so a consumer of `fx.orders` can filter this service's commands without decoding
+the payload.
+
+Two refusal codes mean a clock disagrees rather than a market moved — `STALE_COMMAND`
+and `FUTURE_TIMESTAMP`. Those log at ERROR naming both clocks and are counted under
+`fxts_risk_close_clock_faults_total`, because a process running ahead of trading has
+every close refused while nothing else on this dashboard looks broken.
+
+## Reliability
+
+- **At-least-once, absorbed by ids.** Offsets commit after the publish is acknowledged.
+  A crash replays records; replaying an event changes nothing because `command_id` is
+  deduplicated last-wins, and a re-sent `FORCE_CLOSE` carries the `close_id` trading
+  deduplicates on.
+- **A failed database read keeps the view.** That is not caution: a Postgres outage
+  must not stop the price feed from deciding accounts this process already knows about,
+  and the retry keeps asking. The gap is bounded by `SYNC_INTERVAL`, because the next
+  reconcile replaces everything. A snapshot failure *at startup* is fatal, though —
+  a service that started with an empty view would decide nothing while its `/metrics`
+  looked fine.
+- **Startup is a gate** (`docs/adr/0005`): broker reachable, three topics existing,
+  database answering, grants present, first snapshot loaded. There is no readiness
+  endpoint because every one of those is a reason not to start, and `/healthz` answers
+  `ok` whenever the process is running.
+- **Shutdown stops emitting first.** A SIGTERM stops queueing closes before it stops the
+  loop, so a process never liquidates accounts on its way out; a signal is an expected
+  ending and exits zero, while a consumer or the debug server giving up exits non-zero.
+
+## Conventions borrowed from `fxts_trading`
+
+The broker seam, the model package, the quote parsing rules, the log line shape, the
+config-reading rules and the debug server are copies rather than imports: Go's `internal/`
+packages cannot cross module boundaries, and a shared module would couple two services'
+releases (`docs/adr/0003`). Copying the parser matters more than copying the seam — two
+parsers that disagree about what a valid quote or a valid event is means this service
+prices something trading would refuse. That includes the quirks: a message with the
+producer's `qoutes` typo parses to an empty batch and is dropped rather than guessed at,
+because a batch that names no symbol decides no account.
+
+## Where this diverges, and why
+
+- **Kafka only.** Trading has both Kafka and Pulsar compiled in and `MQ_KIND` picks one.
+  A risk engine has one transport requirement — offsets that commit after the decision —
+  and building a second adapter before a second broker exists would be two seams to keep
+  in step (`docs/adr/0003`). `MQ_KIND` still has to say `kafka`, and anything else is a
+  startup error rather than a default.
+- **Nothing is written.** Trading writes its own database. Every effect here is a
+  command on `fx.orders`, which is what makes trading's re-decision the real check
+  (`docs/adr/0001`).
+- **The snapshot is two queries, no pagination.** The book is bounded by what trading
+  holds, `orders_account_status` makes the open-only read cheap, and a partial snapshot
+  would mean a risk view that is briefly incomplete — the torn state a wrong
+  `FORCE_CLOSE` is decided from.
+- **The trade group starts at the committed offset, the quote group at the start.**
+  Prices are absolute and last-wins makes a replay harmless; replaying close deltas
+  would credit the same balance twice against a snapshot that already contains them.
+
+## What is deliberately not here
+
+- **No margin-call warning.** One threshold, one action. A warning with no consumer is a
+  metric nobody alerts on and a log line nobody reads, and the level at which it would
+  fire is a number someone has to keep correct.
+- **No second instance.** No leader election, no sharding, no distributed claims. Two
+  engines would both ask for the same close, and the `close_id` they each invent would
+  be different (`docs/adr/0004`). Trading's own serialization makes that harmless rather
+  than dangerous, which is why one instance is a simplicity choice rather than a
+  correctness requirement.
+- **No partial closes,** because `closes.order_id` is unique and `orders.status` has no
+  partial state: there is nothing to represent.
+- **No per-account or per-symbol metric labels.** The book is bounded by nothing, and a
+  label per account would make `/metrics` the expensive thing about this service. The two
+  labels that exist — refusal `code` and lagging `topic` — are the two an operator can
+  act on.
+- **No bound on the price cache or the account view.** Both are bounded by trading's book.
+  A cap here would evict a position this engine is watching, and an evicted account stops
+  being decided without anything saying so.
+- **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
+- **No market data ingestion, no order routing, no database of its own.** It reads,
+  decides, and asks.
