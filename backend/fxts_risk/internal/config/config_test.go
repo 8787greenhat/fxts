@@ -14,6 +14,7 @@ var optional = []string{
 	"STOPOUT_LEVEL", "SYNC_INTERVAL", "QUOTE_MAX_AGE", "QUOTE_QUEUE_MAX",
 	"CLOSE_MAX_ATTEMPTS", "CLOSE_PENDING_TTL", "DB_MAX_CONNS",
 	"TOPIC_ORDERS", "TOPIC_QUOTES", "TOPIC_TRADES", "GROUP_TRADES", "GROUP_QUOTES",
+	"PULSAR_URL", "PULSAR_ADMIN_URL",
 	"INSTANCE_ID", "HOST", "PORT",
 }
 
@@ -50,7 +51,8 @@ func TestLoadDefaults(t *testing.T) {
 	require.Equal(t, 30*time.Second, ClosePendingTTL)
 	require.Equal(t, 8, MaxConns)
 	require.Equal(t, "0.0.0.0", Host)
-	require.Equal(t, "8082", Port, "8081 is trading's operational port, so this service does not collide with it")
+	require.Equal(t, "8083", Port,
+		"8080 is the gateway's and 8081 is trading's, and 8082 is where trading's Pulsar profile maps the admin API this service has to reach")
 }
 
 // fx.quotes is broadcast: each instance needs its own group, or a shared group
@@ -81,18 +83,57 @@ func TestInstanceIDFallsBackToTheHostname(t *testing.T) {
 	require.Equal(t, "fxts-risk-quotes-"+host, GroupQuotes)
 }
 
-func TestMQKindIsCaseInsensitiveAndTheOnlyKind(t *testing.T) {
+// pulsarEnv is requiredEnv with the Pulsar transport selected. Both endpoints are
+// named because the pulsar:// protocol can answer neither of the two questions this
+// service asks — whether the topics exist, and how far behind it is.
+func pulsarEnv(t *testing.T) {
+	t.Helper()
+	requiredEnv(t)
+	t.Setenv("MQ_KIND", "pulsar")
+	t.Setenv("KAFKA_BROKERS", "")
+	t.Setenv("PULSAR_URL", "pulsar://127.0.0.1:6650")
+	t.Setenv("PULSAR_ADMIN_URL", "http://127.0.0.1:8082")
+}
+
+func TestMQKindIsCaseInsensitive(t *testing.T) {
 	requiredEnv(t)
 	t.Setenv("MQ_KIND", "KAFKA")
 	require.NoError(t, Load())
 	require.Equal(t, BrokerKafka, BrokerKind)
+	require.Empty(t, PulsarURL, "the transport this process is not using is not half-configured into it")
 
-	// A Pulsar adapter is not compiled in here; see docs/adr/0003.
-	t.Setenv("MQ_KIND", "pulsar")
-	require.Error(t, Load())
+	pulsarEnv(t)
+	t.Setenv("MQ_KIND", "Pulsar")
+	require.NoError(t, Load())
+	require.Equal(t, BrokerPulsar, BrokerKind)
+	require.Equal(t, "pulsar://127.0.0.1:6650", PulsarURL)
+	require.Equal(t, "http://127.0.0.1:8082", PulsarAdminURL)
+
+	t.Setenv("MQ_KIND", "redis")
+	require.ErrorContains(t, Load(), `must be "kafka" or "pulsar"`)
 
 	t.Setenv("MQ_KIND", "")
 	require.ErrorContains(t, Load(), "MQ_KIND")
+}
+
+// Both adapters are compiled in and MQ_KIND picks one, as in trading. Each kind is
+// asked for its own endpoints and not the other's: a Pulsar-configured process is
+// not told to set KAFKA_BROKERS, and a Kafka one is not told to set PULSAR_URL.
+func TestEachKindIsAskedForItsOwnEndpoints(t *testing.T) {
+	requiredEnv(t)
+	t.Setenv("KAFKA_BROKERS", "")
+	require.ErrorContains(t, Load(), "KAFKA_BROKERS")
+
+	pulsarEnv(t)
+	require.NoError(t, Load(), "Pulsar does not need a broker list it will not use")
+
+	pulsarEnv(t)
+	t.Setenv("PULSAR_URL", "")
+	require.ErrorContains(t, Load(), "PULSAR_URL")
+
+	pulsarEnv(t)
+	t.Setenv("PULSAR_ADMIN_URL", "")
+	require.ErrorContains(t, Load(), "PULSAR_ADMIN_URL")
 }
 
 func TestLoadRefusesAMissingBrokerOrDatabase(t *testing.T) {

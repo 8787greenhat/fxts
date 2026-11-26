@@ -14,9 +14,11 @@ process stay up while it decides nothing.
 `/healthz` answers `200 ok` whenever the process is running, and nothing else. What
 would have been readiness checks became startup requirements instead: trading's
 Postgres must answer a ping, and `fx.orders`, `fx.quotes` and `fx.trades` must already
-exist — auto-creation is off on the producer, so a missing topic is fatal rather than
-conjured into being. Anything else a future reader might want here lives in `/metrics`
-and the log, not in the health response.
+exist — auto-creation is off on the Kafka producer, and Pulsar's broker cannot be told
+to turn it off from a client at all, so the gate asks the admin API before anything
+subscribes and a missing topic is fatal rather than conjured into being (ADR-0006).
+Anything else a future reader might want here lives in `/metrics` and the log, not in
+the health response.
 
 ## Consequences
 
@@ -27,9 +29,9 @@ and the log, not in the health response.
   honest later. Build info is logged once at startup instead of being served.
 - Runtime is deliberately softer than startup: a Postgres outage after startup does not
   stop the service. The snapshot plus `fx.trades` keep the view live, closes still
-  publish over Kafka alone, and `fxts_risk_sync_failures_total` plus a `WARN` per failed
-  reconcile are how that shows. Stopping during a database blip would remove all
-  protection to avoid deciding from a slightly older view.
+  publish over the broker alone, and `fxts_risk_sync_failures_total` plus a `WARN`
+  per failed reconcile are how that shows. Stopping during a database blip would
+  remove all protection to avoid deciding from a slightly older view.
 - A terminal consumer error ends the process, since health can no longer report it and
   the restart is the only path back to a truthful view.
 - Partition counts are not checked at startup. The topic must exist; how it is

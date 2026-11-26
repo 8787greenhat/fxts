@@ -27,3 +27,7 @@ Run exactly one instance, in groups nobody else uses — `fxts-risk-trades` for
   partitions away from trading, which would make trading slower to protect itself.
 - `INSTANCE_ID` must be unique per process, since the quote group is named after it and
   two instances with the same id would split the broadcast.
+- On Pulsar the same two names are subscriptions rather than groups (`docs/adr/0006`):
+  `fxts-risk-trades` is a `Key_Shared` subscription on `account_id`, and a quote
+  subscription named after this instance is how broadcast is spelled there, because the
+  Go client has no Broadcast type.

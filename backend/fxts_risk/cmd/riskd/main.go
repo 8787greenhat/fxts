@@ -22,7 +22,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"fxts_risk/internal/broker"
 	"fxts_risk/internal/broker/kafka"
+	"fxts_risk/internal/broker/pulsar"
 	"fxts_risk/internal/config"
 	"fxts_risk/internal/debug"
 	"fxts_risk/internal/logger"
@@ -36,6 +38,12 @@ import (
 // views, and nothing else. See fxts_trading's scripts/readonly-role.sql.
 var views = []string{"gateway_accounts", "gateway_orders"}
 
+// tradeQueueMax bounds the inbound event queue. A dropped event is a balance that
+// never moved, so that path blocks rather than drops, and the transport's own
+// bound is set to the same number so the pressure lands on the broker — as Kafka
+// poll backpressure, as Pulsar receiver-queue flow control — rather than in memory.
+const tradeQueueMax = 256
+
 // pingTries and pingWait cover a database container still coming up. Three tries
 // five seconds apart is long enough for Postgres' own first-start sequence and
 // short enough that an operator notices a wrong URL inside fifteen seconds.
@@ -43,6 +51,139 @@ const (
 	pingTries = 3
 	pingWait  = 5 * time.Second
 )
+
+// consumers are this instance's two subscriptions: fx.quotes in its own name so
+// every price is seen, fx.trades in the shared one so close deltas are read once.
+type consumers struct {
+	quotes broker.Consumer
+	trades broker.Consumer
+}
+
+func (c *consumers) close() error {
+	// Both are closed even when the first reports: a consumer that will not close
+	// cleanly is still a consumer this process is done with.
+	return errors.Join(c.quotes.Close(), c.trades.Close())
+}
+
+// lag sums both consumers' numbers under their topic names. The quote path has one
+// consumer and the event path one, so a topic never appears twice; the merge is
+// here so the metric does not care which transport produced the numbers.
+func (c *consumers) lag() map[string]int64 {
+	out := make(map[string]int64)
+	for topic, lag := range c.quotes.Lag() {
+		out[topic] += lag
+	}
+	for topic, lag := range c.trades.Lag() {
+		out[topic] += lag
+	}
+	return out
+}
+
+// brokerGate refuses to start without a broker that answers and three topics that
+// already exist (docs/adr/0005). Each transport asks in its own way, and both
+// decline to conjure a topic nobody created.
+func brokerGate(ctx context.Context, topics []string) error {
+	switch config.BrokerKind {
+	case config.BrokerKafka:
+		return kafka.Gate(ctx, config.KafkaBrokers, topics)
+	case config.BrokerPulsar:
+		return pulsar.Gate(ctx, config.PulsarAdminURL, topics)
+	}
+	return fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+}
+
+// newProducer connects the broker this process publishes FORCE_CLOSE to.
+func newProducer() (broker.Producer, error) {
+	switch config.BrokerKind {
+	case config.BrokerKafka:
+		p, err := kafka.NewProducer(config.KafkaBrokers)
+		if err != nil {
+			return nil, fmt.Errorf("riskd: producer: %w", err)
+		}
+		return p, nil
+	case config.BrokerPulsar:
+		p, err := pulsar.NewProducer(config.PulsarURL)
+		if err != nil {
+			return nil, fmt.Errorf("riskd: producer: %w", err)
+		}
+		return p, nil
+	}
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+}
+
+// newConsumers builds the two subscriptions for the transport MQ_KIND names. The
+// two kinds differ in shape — a Kafka group of partitions versus a Pulsar
+// subscription of keys — and agree on the two facts that matter here: fx.quotes is
+// read whole by this instance, and fx.trades is read once.
+func newConsumers(engine *risk.Engine) (*consumers, error) {
+	switch config.BrokerKind {
+	case config.BrokerKafka:
+		quotes, err := kafka.NewConsumer(kafka.ConsumerOptions{
+			Brokers: config.KafkaBrokers,
+			Group:   config.GroupQuotes,
+			Topics:  []string{config.TopicQuotes},
+			// Prices are absolute and last-wins makes a replay harmless, so reading
+			// the topic from the start means the first pass has prices rather than an
+			// empty cache and a book full of Unpriced accounts.
+			FromEarliest: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("riskd: quote consumer: %w", err)
+		}
+		trades, err := kafka.NewConsumer(kafka.ConsumerOptions{
+			Brokers: config.KafkaBrokers,
+			Group:   config.GroupTrades,
+			Topics:  []string{config.TopicTrades},
+			// A replay of close deltas would credit the same balance twice against a
+			// snapshot that already contains those closes, so this group starts at the
+			// committed offset, or at the end when it has none.
+			FromEarliest: false,
+			// Losing a partition must not lose the accounts that came through it: the
+			// state comes from the snapshot plus events, not from partition ownership.
+			OnRevoked: func(_ []string) { engine.TriggerReconcile() },
+		})
+		if err != nil {
+			_ = quotes.Close()
+			return nil, fmt.Errorf("riskd: trade consumer: %w", err)
+		}
+		return &consumers{quotes: quotes, trades: trades}, nil
+
+	case config.BrokerPulsar:
+		quotes, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
+			URL:      config.PulsarURL,
+			AdminURL: config.PulsarAdminURL,
+			Topic:    config.TopicQuotes,
+			// A subscription name only this instance uses is how broadcast works on
+			// Pulsar: the Go client has no Broadcast type, so every instance needs its
+			// own cursor over the whole topic.
+			Subscription: config.GroupQuotes,
+			FromEarliest: true,
+			ReceiverSize: config.QuoteQueueMax,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("riskd: quote consumer: %w", err)
+		}
+		trades, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
+			URL:          config.PulsarURL,
+			AdminURL:     config.PulsarAdminURL,
+			Topic:        config.TopicTrades,
+			Subscription: config.GroupTrades,
+			// Key_Shared routes an account's events to one consumer, which is what
+			// keeps one account's deltas in the order trading wrote them.
+			KeyShared:    true,
+			ReceiverSize: tradeQueueMax,
+			// A gap in what this instance heard is reconciled now rather than at the
+			// next tick — the same reason Kafka reconciles on a revocation.
+			OnDisconnected: engine.TriggerReconcile,
+		})
+		if err != nil {
+			_ = quotes.Close()
+			return nil, fmt.Errorf("riskd: trade consumer: %w", err)
+		}
+		return &consumers{quotes: quotes, trades: trades}, nil
+	}
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -61,7 +202,7 @@ func run() error {
 	defer stop()
 
 	topics := []string{config.TopicOrders, config.TopicQuotes, config.TopicTrades}
-	if err := kafka.Gate(ctx, config.KafkaBrokers, topics); err != nil {
+	if err := brokerGate(ctx, topics); err != nil {
 		return err
 	}
 
@@ -78,9 +219,9 @@ func run() error {
 		return err
 	}
 
-	prod, err := kafka.NewProducer(config.KafkaBrokers)
+	prod, err := newProducer()
 	if err != nil {
-		return fmt.Errorf("riskd: producer: %w", err)
+		return err
 	}
 	defer prod.Close()
 
@@ -113,51 +254,17 @@ func run() error {
 		CloseMaxAttempts: config.CloseMaxAttempts,
 		ClosePendingTTL:  config.ClosePendingTTL,
 		QuoteQueueMax:    config.QuoteQueueMax,
-		TradeQueueMax:    256,
+		TradeQueueMax:    tradeQueueMax,
 		TopicOrders:      config.TopicOrders,
 	}, view, cache, prod, db)
 
-	quotes, err := kafka.NewConsumer(kafka.ConsumerOptions{
-		Brokers: config.KafkaBrokers,
-		Group:   config.GroupQuotes,
-		Topics:  []string{config.TopicQuotes},
-		// Prices are absolute and last-wins makes a replay harmless, so reading
-		// the topic from the start means the first pass has prices rather than an
-		// empty cache and a book full of Unpriced accounts.
-		FromEarliest: true,
-	})
+	cons, err := newConsumers(engine)
 	if err != nil {
-		return fmt.Errorf("riskd: quote consumer: %w", err)
+		return err
 	}
-	defer quotes.Close()
+	defer cons.close()
 
-	trades, err := kafka.NewConsumer(kafka.ConsumerOptions{
-		Brokers: config.KafkaBrokers,
-		Group:   config.GroupTrades,
-		Topics:  []string{config.TopicTrades},
-		// A replay of close deltas would credit the same balance twice against a
-		// snapshot that already contains those closes, so this group starts at the
-		// committed offset, or at the end when it has none.
-		FromEarliest: false,
-		// Losing a partition must not lose the accounts that came through it: the
-		// state comes from the snapshot plus events, not from partition ownership.
-		OnRevoked: func(_ []string) { engine.TriggerReconcile() },
-	})
-	if err != nil {
-		return fmt.Errorf("riskd: trade consumer: %w", err)
-	}
-	defer trades.Close()
-
-	engine.SetLag(func() map[string]int64 {
-		out := make(map[string]int64)
-		for topic, lag := range quotes.Lag() {
-			out[topic] += lag
-		}
-		for topic, lag := range trades.Lag() {
-			out[topic] += lag
-		}
-		return out
-	})
+	engine.SetLag(cons.lag)
 
 	// A shutdown stops emitting closes before it stops the loop: a SIGTERM must
 	// not leave a process liquidating accounts on its way out.
@@ -169,8 +276,8 @@ func run() error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return srv.Serve(gctx, 3*time.Second) })
 	g.Go(func() error { return engine.Run(gctx) })
-	g.Go(func() error { return quotes.Start(gctx, engine.QuoteHandler) })
-	g.Go(func() error { return trades.Start(gctx, engine.TradeHandler) })
+	g.Go(func() error { return cons.quotes.Start(gctx, engine.QuoteHandler) })
+	g.Go(func() error { return cons.trades.Start(gctx, engine.TradeHandler) })
 
 	err = g.Wait()
 	if errors.Is(err, context.Canceled) {

@@ -5,8 +5,8 @@ from `fx.quotes`, and publishes `FORCE_CLOSE` on `fx.orders` for any account who
 Margin Level has fallen to or below the stop-out level. `fxts_trading` executes the
 close and records it; this service never writes to anyone's database.
 
-Nothing here is a framework: `pgx`, one broker seam, and the standard library. The
-packages under `internal/` are the service.
+Nothing here is a framework: `pgx`, two broker client libraries behind one seam, and
+the standard library. The packages under `internal/` are the service.
 
 ## What it reads and what it writes
 
@@ -31,16 +31,19 @@ would mean liquidating against balances that moved somewhere else.
 - **The view is a pre-check, not the decision.** Margin Level is computed here, and
   trading re-decides the close inside its own transaction against the row it locks. A
   stale view produces a refused command, not a wrong liquidation (`docs/adr/0001`).
-- **Offsets commit after the publish is acknowledged.** A pass that cannot publish
-  leaves its records uncommitted, so Kafka redelivers them and the same decision is
-  made again from the same state. Committing first loses the decision.
+- **Nothing is acknowledged before the publish is.** A pass that cannot publish
+  leaves its records uncommitted — nacked, on Pulsar — so the broker redelivers them
+  and the same decision is made again from the same state. Committing first loses the
+  decision.
 - **One pass, one burst.** Every close a pass produces goes out in a single `Produce`,
   unordered: when an account is below the stop-out level, the order in which its
   positions close changes which one dies first, and no ordering is defensible.
 - **Exactly one instance, in its own groups.** `fx.trades` is consumed under
   `fxts-risk-trades`, `fx.quotes` under a per-instance group so every price is seen
-  (`docs/adr/0004`). This service never joins `fxts-trading-orders` or
-  `fxts-trading-accounts`.
+  (`docs/adr/0004`). Those are the subscription names on Pulsar as well, where
+  `fx.trades` is `Key_Shared` on `account_id` and `fx.quotes` is broadcast by being a
+  subscription nobody else uses (`docs/adr/0006`). This service never joins
+  `fxts-trading-orders` or `fxts-trading-accounts`.
 
 ## Where to read next
 
@@ -49,7 +52,7 @@ would mean liquidating against balances that moved somewhere else.
 | What do the words mean here — Equity, Used Margin, Margin Level, Unpriced? | `GLOSSARY.md` |
 | What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
 | What is on the wire? | `fxts_trading`'s `docs/MESSAGES.md` — this service copies that contract rather than defining its own |
-| Why was a decision made this way? | `docs/adr/0001…0005` |
+| Why was a decision made this way? | `docs/adr/0001…0006` |
 | What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
 
 ## Layout
@@ -60,7 +63,7 @@ internal/risk/      the decision loop: one pass, the evaluation, the close plan
 internal/state/     the account view: positions, balances, claims, the symbol index
 internal/quote/     the price cache: last-wins, skew-drop, age-checked on read
 internal/model/     quotes, events, money, the FORCE_CLOSE envelope — copied from trading
-internal/broker/    the transport seam; Kafka is the only adapter (docs/adr/0003)
+internal/broker/    the seam; kafka/ and pulsar/ behind it, MQ_KIND picks one (docs/adr/0006)
 internal/repo/      Postgres, read-only: the two gateway views, in two queries
 internal/config/    environment reading; nothing guessable has a default
 internal/debug/     /healthz, /metrics, /debug/pprof on one port
@@ -86,13 +89,22 @@ go run ./cmd/riskd
 `readonly-role.sql` creates the `fxts_risk` role and its grants; it has to run after
 trading has applied its schema at least once, because the views are trading's.
 
+For `MQ_KIND=pulsar`, start trading's `--profile pulsar` stack instead — it publishes
+the broker on `127.0.0.1:6650` and its admin API on `127.0.0.1:8082`, which is what
+`PULSAR_URL` and `PULSAR_ADMIN_URL` point at. Trading has to have run at least once
+first: Pulsar creates a topic when something first produces to it, and this service
+refuses to produce the topics it is waiting for.
+
 Startup is a gate, not a readiness report (`docs/adr/0005`). The broker must answer,
 the three topics must already exist, the database must answer, the role must hold its
 grants, and the first snapshot must load. Failing any of those exits with a message an
 operator can act on, rather than starting a process that looks healthy while deciding
-nothing.
+nothing. On Pulsar the topics are checked through the admin API rather than by
+subscribing, because a subscribe would create the very topic the gate is asking about
+(`docs/adr/0006`).
 
-On `PORT` (8082 by default; `8081` is trading's):
+On `PORT` (8083 by default; `8081` is trading's and `8082` is trading's Pulsar admin
+API, which this process has to reach under `MQ_KIND=pulsar`):
 
 | Path            | What                                        |
 | --------------- | ------------------------------------------- |
@@ -114,18 +126,25 @@ service wrote one line per `SYNC_INTERVAL` rather than one per batch
 ## Tests
 
 ```bash
-go test ./...                        # unit: the loop against fakes, money, the price cache, the view
+go test ./...                        # unit: the loop against fakes, money, the price cache, the view, both adapters
 go vet ./...
 INTEGRATION=1 go test -tags integration ./...   # needs the stack: real Postgres + Kafka
 ```
 
 The unit tests cover what a fake can decide: the boundary at Level exactly `0.5`, a
 missing or stale price deciding nothing, an account whose balance is unknown deciding
-nothing, one burst per pass, offsets committed only after a publish, a claim retried
-under the same `close_id` with a fresh `command_id`, attempts exhausted, a permanent
-refusal dropping the position, a reconcile replacing the view without losing live
-claims, a quote queue that drops the oldest rather than blocking, and a summary line a
-price feed cannot force.
+nothing, one burst per pass, nothing acknowledged until a publish succeeds (Kafka
+commits, Pulsar acks, both only after it), a claim retried under the same `close_id`
+with a fresh `command_id`, attempts exhausted, a permanent refusal dropping the
+position, a reconcile replacing the view without losing live claims, a quote queue that
+drops the oldest rather than blocking, and a summary line a price feed cannot force.
+
+The Pulsar adapter is tested against a fake broker admin API rather than a broker: a
+bare name asked about as `persistent://public/default/…`, the gate refusing an admin it
+cannot reach without calling any topic missing, a subscription the broker never named
+being absent from lag rather than zero, one `Job` per message acknowledged only by
+`Commit`, a failed handler nacking so the broker resends, a failed receive reconciling
+once and carrying on, and a producer rebuilt only when the client gave up on it.
 
 The integration tests cover what only real infrastructure answers: that a `FORCE_CLOSE`
 survives a broker with its key and header intact, that a group resumes from committed
@@ -133,13 +152,16 @@ offsets rather than replaying close deltas, that the `fxts_risk` role can read t
 views and nothing else, and — in `internal/risk` — the whole loop: an open position read
 from the view, a close published the way the engine publishes it, trading's answer on
 `fx.trades`, and the book afterwards agreeing with the event. That last test really
-closes a position, so it only runs when `INTEGRATION=1` says so.
+closes a position, so it only runs when `INTEGRATION=1` says so. They run against Kafka;
+the Pulsar path has no integration test yet, which `docs/adr/0006` records as the
+outstanding gap.
 
 ## What is deliberately not here
 
 One stop-out threshold and no margin-call warning; no partial closes; no user or owner
 anywhere — a `FORCE_CLOSE` names an `account_id` and no owner (`docs/adr/0002`); no
-Pulsar adapter (`docs/adr/0003`); no second instance, no leader election, no sharding
-(`docs/adr/0004`); no database of its own; no per-account or per-symbol metric labels;
-no bound on the price cache, because the book is bounded by trading rather than by a
-number someone has to keep correct. `docs/ARCHITECTURE.md` has the reasons.
+integration test for the Pulsar path (`docs/adr/0006`); no second instance, no leader
+election, no sharding (`docs/adr/0004`); no database of its own; no per-account or
+per-symbol metric labels; no bound on the price cache, because the book is bounded by
+trading rather than by a number someone has to keep correct. `docs/ARCHITECTURE.md` has
+the reasons.

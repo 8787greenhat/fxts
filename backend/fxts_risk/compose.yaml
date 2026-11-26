@@ -4,15 +4,18 @@
 #   podman compose up -d --build
 #
 # The broker and Postgres it needs are not here. They are the stack in
-# `../fxts_trading` — `podman compose --profile kafka up -d` there — because this
-# service is a consumer of trading's topics and trading's database, not a second
-# copy of either. The read-only role has to exist before this starts:
+# `../fxts_trading` — `podman compose --profile kafka up -d` there, or
+# `--profile pulsar` when this service's MQ_KIND is pulsar — because this service is
+# a consumer of trading's topics and trading's database, not a second copy of either.
+# The read-only role has to exist before this starts:
 #
 #   psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 #
 # startup fails with an actionable message rather than starting a process that
 # decides nothing (docs/adr/0005), so `podman compose logs -f fxts-risk` says which
-# prerequisite is missing.
+# prerequisite is missing. On the pulsar profile that includes trading having run at
+# least once: Pulsar creates a topic when something first produces to it, and this
+# service refuses to produce the topics it is waiting for.
 services:
   risk:
     build: .
@@ -24,10 +27,12 @@ services:
     # 127.0.0.1:9092 and Postgres on 127.0.0.1:5433 of the host, and on a bridge
     # network this container's 127.0.0.1 is itself — so the .env that works on the
     # host would fail inside the container, and the two ways of running one service
-    # would need two configs. With host networking, .env is the same file either way.
-    # The cost is that this container shares the host's ports, so PORT=8082 must not
-    # collide; trading's Pulsar profile maps its admin API there, so move the port if
-    # that profile is running.
+    # would need two configs. With host networking, .env is the same file either way,
+    # including the Pulsar endpoints trading's `--profile pulsar` publishes on
+    # 127.0.0.1:6650 and 127.0.0.1:8082.
+    # The cost is that this container shares the host's ports, so PORT must not
+    # collide: the default 8083 stays clear of trading's 8081 and of the Pulsar admin
+    # API on 8082, which this process has to reach when MQ_KIND is pulsar.
     network_mode: host
 
     # The same file `go run ./cmd/riskd` is given on the host. config.Read fails on a

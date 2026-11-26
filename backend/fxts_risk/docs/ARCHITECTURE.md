@@ -1,7 +1,7 @@
 # Architecture
 
 How the pieces fit, and why they are shaped that way. `GLOSSARY.md` is the vocabulary,
-`docs/adr/` is the reasoning behind the five decisions that could have gone otherwise,
+`docs/adr/` is the reasoning behind the six decisions that could have gone otherwise,
 and `fxts_trading`'s `docs/MESSAGES.md` is the wire contract this service reads rather
 than redefines.
 
@@ -37,21 +37,23 @@ One pass is:
    rather than a scan of the book.
 4. **Plan** the closes for accounts at or below the level, skipping anything already
    claimed inside its window.
-5. **Publish** at most one burst. A publish failure leaves the request's offsets
-   uncommitted, so Kafka redelivers the same records and the same decision is made
-   again from the same state.
-6. **Answer** every request that fed the pass, committing only now.
+5. **Publish** at most one burst. A publish failure leaves the batch unanswered —
+   Kafka's offsets stay uncommitted, Pulsar nacks the message — so the broker
+   redelivers the same records and the same decision is made again from the same state.
+6. **Answer** every request that fed the pass, committing or acknowledging only now.
 
 A reconcile replaces the view wholesale and then re-decides every account, which is
 what catches an event this process never saw and a position that opened while the
-consumer was rebalancing. Partition revocation triggers one immediately for the same
-reason: this service's state comes from the snapshot plus events, not from partition
-ownership, so losing a partition must not lose the accounts that came through it.
+consumer was rebalancing. A consumer losing what it was receiving — Kafka's partitions
+being revoked, Pulsar's `Receive` failing against a broker the client is reconnecting
+to — triggers one immediately for the same reason: this service's state comes from the
+snapshot plus events, not from partition ownership, so losing a partition must not lose
+the accounts that came through it.
 
 ## Money
 
 Everything is `shopspring/decimal`, and nothing is ever a float
-(`docs/adr/0006` in `fxts_trading`): the comparison that ends a position's life must
+(`fxts_trading`'s `docs/adr/0006`): the comparison that ends a position's life must
 not depend on binary rounding. Division is `DivRound(used, 10)`, the precision the
 money columns store, because an exact quotient of two decimals can be non-terminating
 and a Level that cannot divide would otherwise be a Level nobody can compare.
@@ -120,7 +122,10 @@ a usable price is:
 The quote queue is bounded and drops the oldest entry when full, because a superseded
 price is worthless and the quote path must never block. The event queue is bounded too
 but blocks, because a dropped event is a balance that never moved; backpressure there
-shows up as consumer lag, which is what `fxts_risk_consumer_lag` exists to show.
+shows up as consumer lag, which is what `fxts_risk_consumer_lag` exists to show. On
+Pulsar the same bound is the consumer's receiver queue, so the messages that cannot be
+read stay on the broker and the metric reads the subscription's backlog from the admin
+API — one meaning for the metric on both transports (docs/adr/0006).
 
 ## The close plan
 
@@ -156,10 +161,11 @@ every close refused while nothing else on this dashboard looks broken.
 
 ## Reliability
 
-- **At-least-once, absorbed by ids.** Offsets commit after the publish is acknowledged.
-  A crash replays records; replaying an event changes nothing because `command_id` is
-  deduplicated last-wins, and a re-sent `FORCE_CLOSE` carries the `close_id` trading
-  deduplicates on.
+- **At-least-once, absorbed by ids.** Nothing is acknowledged before the publish is:
+  Kafka's offsets commit, Pulsar's message is acked, both only after the burst is
+  out. A crash replays records; replaying an event changes nothing because
+  `command_id` is deduplicated last-wins, and a re-sent `FORCE_CLOSE` carries the
+  `close_id` trading deduplicates on.
 - **A failed database read keeps the view.** That is not caution: a Postgres outage
   must not stop the price feed from deciding accounts this process already knows about,
   and the retry keeps asking. The gap is bounded by `SYNC_INTERVAL`, because the next
@@ -167,7 +173,9 @@ every close refused while nothing else on this dashboard looks broken.
   a service that started with an empty view would decide nothing while its `/metrics`
   looked fine.
 - **Startup is a gate** (`docs/adr/0005`): broker reachable, three topics existing,
-  database answering, grants present, first snapshot loaded. There is no readiness
+  database answering, grants present, first snapshot loaded. On Pulsar the topics are
+  asked of the admin API rather than found by subscribing, because a subscribe or a send
+  would create the topic it is checking for (`docs/adr/0006`). There is no readiness
   endpoint because every one of those is a reason not to start, and `/healthz` answers
   `ok` whenever the process is running.
 - **Shutdown stops emitting first.** A SIGTERM stops queueing closes before it stops the
@@ -203,21 +211,27 @@ operator came to read.
 ## Conventions borrowed from `fxts_trading`
 
 The broker seam, the model package, the quote parsing rules, the log line shape, the
-config-reading rules and the debug server are copies rather than imports: Go's `internal/`
-packages cannot cross module boundaries, and a shared module would couple two services'
-releases (`docs/adr/0003`). Copying the parser matters more than copying the seam — two
-parsers that disagree about what a valid quote or a valid event is means this service
-prices something trading would refuse. That includes the quirks: a message with the
-producer's `qoutes` typo parses to an empty batch and is dropped rather than guessed at,
-because a batch that names no symbol decides no account.
+config-reading rules and the debug server are copies rather than imports: Go's
+`internal/` packages cannot cross module boundaries, and a shared module would couple
+two services' releases (`docs/adr/0003`). ADR-0006 kept that seam and added a second
+adapter behind it. Copying the parser matters more than copying the seam — two parsers
+that disagree about what a valid quote or a valid event is means this service prices
+something trading would refuse. That includes the quirks: a message with the producer's
+`qoutes` typo parses to an empty batch and is dropped rather than guessed at, because a
+batch that names no symbol decides no account.
 
 ## Where this diverges, and why
 
-- **Kafka only.** Trading has both Kafka and Pulsar compiled in and `MQ_KIND` picks one.
-  A risk engine has one transport requirement — offsets that commit after the decision —
-  and building a second adapter before a second broker exists would be two seams to keep
-  in step (`docs/adr/0003`). `MQ_KIND` still has to say `kafka`, and anything else is a
-  startup error rather than a default.
+- **Two adapters behind the seam, and the facts Pulsar's client cannot give come from
+  its admin API.** Trading compiles both transports and lets `MQ_KIND` pick one, and so
+  does this service. The transport requirement it was said to have was never
+  Kafka-specific: it is a cursor that moves only after the decision was published, and
+  Pulsar acknowledges a message on exactly that condition. What diverges from trading is
+  that this adapter also asks the broker's HTTP admin API two things the Go client has no
+  way to answer — whether a topic already exists, and how many messages a subscription
+  still owes — because a startup gate and `fxts_risk_consumer_lag` have no other source
+  on Pulsar (`docs/adr/0006`). A subscribe would have answered the first question by
+  creating the topic, which is the failure the gate exists to catch.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
   command on `fx.orders`, which is what makes trading's re-decision the real check
   (`docs/adr/0001`).
@@ -228,6 +242,9 @@ because a batch that names no symbol decides no account.
 - **The trade group starts at the committed offset, the quote group at the start.**
   Prices are absolute and last-wins makes a replay harmless; replaying close deltas
   would credit the same balance twice against a snapshot that already contains them.
+  On Pulsar those are the subscription's `Latest` and `Earliest` initial positions for
+  the same reason, and a cursor that survives the broker restarting is why a
+  `non-persistent://` topic is refused rather than mapped (docs/adr/0006).
 
 ## What is deliberately not here
 
@@ -252,6 +269,13 @@ because a batch that names no symbol decides no account.
 - **No bound on the price cache or the account view.** Both are bounded by trading's book.
   A cap here would evict a position this engine is watching, and an evicted account stops
   being decided without anything saying so.
+- **No integration test for the Pulsar adapter.** Its unit tests drive it against a fake
+  admin API and a fake consumer, which is enough to pin every decision this adapter
+  makes: the ack that waits for the publish, the reconcile on a failed receive, a lag
+  number absent rather than zero when the broker cannot say. What they cannot pin is the
+  client's own behaviour against a real broker, and no test here runs one: the
+  integration stack is trading's Kafka profile, and trading's Pulsar profile has never
+  been run either (`docs/adr/0006`).
 - **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
 - **No market data ingestion, no order routing, no database of its own.** It reads,
   decides, and asks.

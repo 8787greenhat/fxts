@@ -1,6 +1,7 @@
-// Package broker is the transport seam. Only Kafka is implemented here, so
+// Package broker is the transport seam. Kafka and Pulsar sit behind it, so
 // nothing above this package knows about offsets, partitions as objects,
-// subscription types or acknowledgment models.
+// subscription types or acknowledgment models, and `MQ_KIND` picks which one
+// the process talks to.
 //
 // The seam is deliberately batch-shaped and commit-oriented: a Consumer hands
 // the service a Job of messages and the Job's Commit function is called only
@@ -11,8 +12,8 @@
 //
 // The shape is copied from fxts_trading's internal/broker rather than imported:
 // Go's internal/ packages cannot cross module boundaries, and a shared module
-// would couple two services' releases. See
-// docs/adr/0003-the-broker-seam-is-copied-and-kafka-is-the-only-adapter.md.
+// would couple two services' releases. See docs/adr/0003, whose seam docs/adr/0006
+// kept and gave a second adapter.
 package broker
 
 import (
@@ -32,7 +33,10 @@ type Message struct {
 	ID any
 }
 
-// Job is a run of messages from one partition, delivered in arrival order.
+// Job is a run of messages delivered in arrival order. On Kafka that is one
+// partition's poll; Pulsar hands one message per Job and names no partition,
+// because a Shared or Key_Shared subscription decides what a key routes to and
+// that is not something the service reasons about.
 type Job struct {
 	Topic     string
 	Partition int32
@@ -47,18 +51,20 @@ type Job struct {
 // Handler processes a Job and owns its acknowledgment: it calls Job.Commit once
 // the Job's work is finished, and does not commit work it could not finish.
 //
-// Blocking inside a Handler is how backpressure reaches the broker. The partition
-// stops being polled and lag grows rather than memory. Lag growing is the
-// intended failure mode — it is also what fxts_risk_consumer_lag exists to show.
+// Blocking inside a Handler is how backpressure reaches the broker. Kafka stops
+// polling that partition and Pulsar stops being asked for more, so lag grows
+// rather than memory. Lag growing is the intended failure mode — it is also what
+// fxts_risk_consumer_lag exists to show.
 type Handler func(ctx context.Context, job Job) error
 
 // Consumer delivers Jobs for its topics until ctx is cancelled.
 type Consumer interface {
 	Start(ctx context.Context, handler Handler) error
 	Close() error
-	// Lag reports records behind the high watermark, summed per topic. A dead or
-	// stalled consumer shows here before it shows anywhere else, because the
-	// account view goes stale quietly.
+	// Lag reports what this instance has not consumed yet, summed per topic:
+	// records behind the high watermark on Kafka, the subscription's backlog on
+	// Pulsar. A dead or stalled consumer shows here before it shows anywhere else,
+	// because the account view goes stale quietly.
 	Lag() map[string]int64
 }
 

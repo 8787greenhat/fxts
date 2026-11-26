@@ -60,6 +60,13 @@ Balance, Quota, Margin, Amount, Order, Close, Realized PnL, Quote, Command, Even
 Source, Idempotency key, Replay, Redelivery, Broadcast. This service borrows the
 words and the arithmetic, and invents neither.
 
+Two of them have one meaning and two mechanisms now, because both adapters sit behind
+one seam: a **Redelivery** is Kafka's records whose offset commit never landed or
+Pulsar's message that was nacked, and **Broadcast** is Kafka's per-instance consumer
+group or Pulsar's subscription name only this instance uses. `Job.Commit` is the seam's
+word for answering either, and it is what the engine calls after the publish succeeds —
+no transport acknowledges anything before that.
+
 ## Deliberately not in this vocabulary
 
 **User**, **owner**, **ownership** — this service acts on `account_id` and never

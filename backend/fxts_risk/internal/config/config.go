@@ -17,22 +17,36 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// BrokerKafka is the only MQ_KIND this service accepts. A Pulsar adapter is not
-// compiled in here; see docs/adr/0003-the-broker-seam-is-copied-and-kafka-is-the-only-adapter.md.
-const BrokerKafka = "kafka"
+// BrokerKafka and BrokerPulsar are the two MQ_KIND values this service accepts.
+// Both adapters are compiled in and the environment picks one, as in trading;
+// docs/adr/0006 is why there are two.
+const (
+	BrokerKafka  = "kafka"
+	BrokerPulsar = "pulsar"
+)
 
 var (
-	// BrokerKind is "kafka"; anything else is refused at startup.
+	// BrokerKind is "kafka" or "pulsar"; there is no default, because a typo that
+	// silently picked the other transport is a process reading prices from
+	// somewhere nobody meant.
 	BrokerKind string
 
 	KafkaBrokers []string
+	// PulsarURL is the pulsar:// endpoint.
+	PulsarURL string
+	// PulsarAdminURL is the broker's HTTP admin endpoint. It is required rather
+	// than derived: the gate needs it to ask whether the topics exist, and the
+	// consumers need it to ask how far behind their subscriptions are — neither of
+	// which the pulsar:// protocol can answer.
+	PulsarAdminURL string
 
 	TopicOrders string
 	TopicQuotes string
 	TopicTrades string
 
 	// GroupTrades is shared: partition ownership splits fx.trades across
-	// instances, and only one instance is meant to run (docs/adr/0004).
+	// instances on Kafka, and a shared subscription name does the same on Pulsar.
+	// Only one instance is meant to run (docs/adr/0004).
 	GroupTrades string
 	// GroupQuotes is per-instance so this process receives every quote batch.
 	// A shared group would hand each instance a sixth of the prices.
@@ -79,18 +93,32 @@ var (
 func Load() error {
 	kind := strings.ToLower(strings.TrimSpace(os.Getenv("MQ_KIND")))
 	if kind == "" {
-		return fmt.Errorf("config: MQ_KIND is not set (expected %q)", BrokerKafka)
+		return fmt.Errorf("config: MQ_KIND is not set (expected %q or %q)", BrokerKafka, BrokerPulsar)
 	}
-	if kind != BrokerKafka {
-		return fmt.Errorf("config: MQ_KIND must be %q, got %q", BrokerKafka, kind)
+	if kind != BrokerKafka && kind != BrokerPulsar {
+		return fmt.Errorf("config: MQ_KIND must be %q or %q, got %q", BrokerKafka, BrokerPulsar, kind)
 	}
 
 	brokers, err := csvFromEnv("KAFKA_BROKERS")
 	if err != nil {
 		return err
 	}
-	if len(brokers) == 0 {
+	if kind == BrokerKafka && len(brokers) == 0 {
 		return fmt.Errorf("config: KAFKA_BROKERS is not set")
+	}
+
+	pulsarURL := os.Getenv("PULSAR_URL")
+	pulsarAdmin := os.Getenv("PULSAR_ADMIN_URL")
+	if kind == BrokerPulsar {
+		if pulsarURL == "" {
+			return fmt.Errorf("config: PULSAR_URL is not set")
+		}
+		// Not derivable from PULSAR_URL and not optional: the startup gate asks
+		// whether the topics already exist and the consumers ask how far behind
+		// their subscriptions are, and pulsar:// answers neither (docs/adr/0006).
+		if pulsarAdmin == "" {
+			return fmt.Errorf("config: PULSAR_ADMIN_URL is not set")
+		}
 	}
 
 	dsn := os.Getenv("TRADING_DATABASE_URL")
@@ -139,6 +167,12 @@ func Load() error {
 
 	BrokerKind = kind
 	KafkaBrokers = brokers
+	PulsarURL = pulsarURL
+	PulsarAdminURL = pulsarAdmin
+	// Topic names are bare, which on Pulsar means the default tenant and
+	// namespace — trading's dev stack. A cluster that names them fully
+	// (`persistent://fx/trading/fx.orders`) is spelled fully here as well, and the
+	// gate says which name it asked the broker about.
 	TopicOrders = stringFromEnv("TOPIC_ORDERS", "fx.orders")
 	TopicQuotes = stringFromEnv("TOPIC_QUOTES", "fx.quotes")
 	TopicTrades = stringFromEnv("TOPIC_TRADES", "fx.trades")
@@ -154,11 +188,15 @@ func Load() error {
 	ClosePendingTTL = pendingTTL
 	InstanceID = instanceID()
 	Host = stringFromEnv("HOST", "0.0.0.0")
-	// 8082: trading's operational port is 8081, and this is the family's only other
-	// process with one. Trading's Pulsar profile publishes its admin API on 8082,
-	// which is a reason this service speaks Kafka only — see docs/adr/0003 — rather
-	// than a reason to move the port.
-	Port = stringFromEnv("PORT", "8082")
+	// 8083: trading's operational port is 8081 and the gateway's is 8080, so this
+	// service is the family's third process with a port. It cannot be 8082 —
+	// trading's Pulsar profile maps the broker's admin API to the host's 8082
+	// (fxts_trading/compose.yaml), and PULSAR_ADMIN_URL for that stack is
+	// `http://localhost:8082`, so a Pulsar-configured riskd would collide with the
+	// admin it has to reach. The port a process serves is not the port a transport
+	// answers on, and taking the free one means one default works under both broker
+	// profiles.
+	Port = stringFromEnv("PORT", "8083")
 	return nil
 }
 

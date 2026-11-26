@@ -1,6 +1,9 @@
 # 3. The broker seam is copied, and Kafka is the only adapter built
 
-Status: accepted
+Status: superseded by [ADR-0006](0006-pulsar-is-the-second-adapter-and-its-facts-come-from-the-admin-api.md).
+The copied seam stands; what is superseded is "Kafka only". The transport requirement
+this ADR read as Kafka-specific is really a cursor that moves only after the decision
+was published, and Pulsar acknowledges a message on exactly that condition.
 
 ## Context
 
