@@ -91,11 +91,14 @@ trading has applied its schema at least once, because the views are trading's.
 
 For `MQ_KIND=pulsar`, start trading's `--profile pulsar` stack instead — it publishes
 the broker on `127.0.0.1:6650` and its admin API on `127.0.0.1:8082`, which is what
-`PULSAR_URL` and `PULSAR_ADMIN_URL` point at. Trading has to have run at least once
-first: Pulsar creates a topic when something first produces to it, and this service
-refuses to produce the topics it is waiting for. `fx.quotes` needs a producer too —
-trading's `cmd/loadgen`, or any feed of quote batches — because nothing else writes that
-topic, and with no price for a symbol every account holding it reads `Unpriced`.
+`PULSAR_URL` and `PULSAR_ADMIN_URL` point at. That profile's own one-shot creates the
+topics at the contract's partition counts and disables auto-creation on the namespace, so
+the three topics this service waits for exist by the time the broker reads healthy —
+which is the order the gate needs, because this service refuses to produce them and a
+broker with auto-creation on would answer a publish by making a one-partition topic.
+`fx.quotes` needs a producer too — trading's `cmd/loadgen`, or any feed of quote batches —
+because nothing else writes that topic, and with no price for a symbol every account
+holding it reads `Unpriced`.
 
 A stopped process is not a lost cursor: subscriptions survive the restart, so a stack
 that ran while this service was down shows a lag that drains from where it stopped

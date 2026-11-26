@@ -67,10 +67,14 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
   which this adapter refuses to guess.
 - `Key_Shared` ordering is best-effort across a rebalance, so trading's transaction —
   not the subscription — is still what decides whether a close happens.
-- Pulsar creates a topic the first time a client produces to it or subscribes to it, and
-  trading's standalone stack leaves auto-creation on. The gate is therefore the only
-  thing between a typo in `TOPIC_*` and a consumer watching an empty topic, and nothing
-  here produces or subscribes before it passes. A bare name means
+- Nothing here produces or subscribes before the gate passes, so the gate is the only
+  thing between a typo in `TOPIC_*` and a consumer watching an empty topic. Pulsar used
+  to answer that question by creating the topic: auto-creation is a broker and namespace
+  setting rather than anything a client can set, so disabling it is trading's stack's job
+  (`docs/DEPLOYING.md`), and its `pulsar-topics` one-shot also creates the topics at the
+  contract's counts. A topic auto-created on the way would have been the non-partitioned
+  kind, which is a topic this service cannot tell apart from a correctly created one until
+  throughput or ordering is what matters. A bare name means
   `persistent://public/default/…`, where trading's topics live; `non-persistent://` is
   refused outright, because the cursor that makes "ack after the publish" mean anything
   has to survive the broker restarting.
@@ -83,11 +87,15 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
 - Both adapters now run against a real broker. `internal/broker/pulsar` has an
   integration suite behind the same build tag as the Kafka one, and
   `internal/risk`'s whole-loop test follows `MQ_KIND`, so a liquidation is proved
-  through trading on either transport. Running it proved three things the fake admin API
+  through trading on either transport. Running it proved four things the fake admin API
   had guessed wrong, and they are what the adapter now reads: existence comes from a
   topic's `/partitions` endpoint — `/metadata` answers 404 for a topic that exists —
-  a `deleted: true` topic does not exist, and a partitioned topic's `/stats` 404s at its
-  own name, so lag is the sum of its `…-partition-N` stats.
+  a `deleted: true` topic does not exist, a partitioned topic's `/stats` 404s at its own
+  name so lag is the sum of its `…-partition-N` stats, and that creating a topic is not
+  among its endpoints — `PUT …/partitions/N` answers 404 on Pulsar 5 and `/admin/v3`
+  serves no topic paths, so nothing this service can do conjures the topic its gate is
+  waiting for. Deletion is a REST call (`DELETE …/partitions` answers 204); creation only
+  exists in `pulsar-admin`, which is trading's stack's job.
 - A test that subscribes has to undo it through the admin API. The client refuses to
   unsubscribe a `Shared` or `Key_Shared` cursor — it belongs to the subscription, not to
   the consumer asking — so `DropSubscription` deletes it, retrying while the broker says

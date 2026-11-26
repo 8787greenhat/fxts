@@ -14,9 +14,10 @@ process stay up while it decides nothing.
 `/healthz` answers `200 ok` whenever the process is running, and nothing else. What
 would have been readiness checks became startup requirements instead: trading's
 Postgres must answer a ping, and `fx.orders`, `fx.quotes` and `fx.trades` must already
-exist — auto-creation is off on the Kafka producer, and Pulsar's broker cannot be told
-to turn it off from a client at all, so the gate asks the admin API before anything
-subscribes and a missing topic is fatal rather than conjured into being (ADR-0006).
+exist — auto-creation is off on the Kafka producer, and Pulsar's auto-creation is a
+broker and namespace setting no client can change, so it is trading's stack that turns it
+off and creates those topics — and the gate asks the admin API before anything subscribes,
+so a missing topic is fatal rather than conjured into being (ADR-0006).
 Anything else a future reader might want here lives in `/metrics` and the log, not in
 the health response.
 
