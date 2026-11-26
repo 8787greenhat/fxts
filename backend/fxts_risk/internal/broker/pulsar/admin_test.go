@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -13,6 +15,11 @@ import (
 // test says, and records the paths it was asked about: which endpoint was asked is
 // half of what these tests are checking, because subscribing and producing both
 // create a topic and the gate must not do either.
+//
+// The shapes here are copied from what a real broker answers — `partitions` and
+// `deleted` on `/partitions`, `subscriptions` on a partition's `stats` — because an
+// endpoint invented here is exactly the mistake that let the gate report every real
+// topic as missing.
 func adminServer(t *testing.T, byPath map[string]string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +35,18 @@ func adminServer(t *testing.T, byPath map[string]string) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// plainTopicAdmin is a broker that holds topic as an unpartitioned topic — the shape
+// trading's dev stack auto-creates — and reports this subscription's backlog at
+// whatever the test says. It saves every consumer test from spelling the endpoints
+// twice: a backlog read is a partition count and one stats call.
+func plainTopicAdmin(t *testing.T, stats string) *httptest.Server {
+	t.Helper()
+	return adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":0,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.trades/stats":      stats,
+	})
 }
 
 func TestHealthyAcceptsWhatPulsarAnswers(t *testing.T) {
@@ -66,14 +85,18 @@ func TestHealthyReportsWhatTheAdminAnswered(t *testing.T) {
 	require.ErrorContains(t, newAdmin(url).healthy(context.Background()), "not reachable")
 }
 
-// The gate asks for metadata, which is the one read that cannot create a topic.
-// Subscribing and producing both conjure one when the namespace allows
-// auto-creation, and Pulsar standalone's does.
-func TestExistsAsksForMetadataOnly(t *testing.T) {
+// The gate asks for a topic's partition metadata, which is the one read that cannot
+// create a topic. Subscribing and producing both conjure one when the namespace
+// allows auto-creation, and Pulsar standalone's does.
+//
+// `/partitions` is the endpoint a real broker answers this on. There is no
+// `/metadata` endpoint: it answers 404 for a topic that exists, which is how a
+// gate written against it fails to start against a working broker.
+func TestExistsAsksForThePartitionsEndpoint(t *testing.T) {
 	var asked []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, r.URL.Path)
-		_, _ = w.Write([]byte(`{"broker":"127.0.0.1:8080"}`))
+		_, _ = w.Write([]byte(`{"partitions":6,"deleted":false}`))
 	}))
 	defer srv.Close()
 
@@ -81,13 +104,41 @@ func TestExistsAsksForMetadataOnly(t *testing.T) {
 	ok, err := newAdmin(srv.URL).exists(context.Background(), name)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, []string{"/admin/v2/persistent/public/default/fx.quotes/metadata"}, asked,
+	require.Equal(t, []string{"/admin/v2/persistent/public/default/fx.quotes/partitions"}, asked,
 		"a metadata read is the only request that cannot create the topic")
+}
+
+// One endpoint answers for both shapes a topic can have: trading's dev topics are
+// auto-created as plain ones, and its documented cluster creates partitioned ones.
+func TestExistsAnswersForBothTopicShapes(t *testing.T) {
+	srv := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.quotes/partitions": `{"partitions":0,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":6,"deleted":false}`,
+	})
+
+	for _, topic := range []string{"fx.quotes", "fx.trades"} {
+		ok, err := newAdmin(srv.URL).exists(context.Background(), TopicName{
+			Tenant: "public", Namespace: "default", Name: topic,
+		})
+		require.NoError(t, err)
+		require.True(t, ok, topic+" exists whichever shape the broker holds it in")
+	}
+
+	// A deleted topic still has metadata, so a 200 alone is not evidence that
+	// anything can publish to it.
+	gone := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.orders/partitions": `{"partitions":6,"deleted":true}`,
+	})
+	ok, err := newAdmin(gone.URL).exists(context.Background(), TopicName{
+		Tenant: "public", Namespace: "default", Name: "fx.orders",
+	})
+	require.NoError(t, err)
+	require.False(t, ok, "metadata for a topic that was deleted is not a topic")
 }
 
 func TestExistsDistinguishesMissingFromCannotTell(t *testing.T) {
 	srv := adminServer(t, map[string]string{
-		"/admin/v2/persistent/public/default/fx.trades/metadata": `{"broker":"127.0.0.1:8080"}`,
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":6,"deleted":false}`,
 	})
 
 	ok, err := newAdmin(srv.URL).exists(context.Background(), TopicName{
@@ -119,15 +170,40 @@ func TestExistsDistinguishesMissingFromCannotTell(t *testing.T) {
 
 // The backlog is what fxts_risk_consumer_lag means on Pulsar: messages this
 // subscription has not acknowledged, which is the analogue of records behind a high
-// watermark.
+// watermark. A plain topic answers at its own name.
 func TestBacklogReadsTheSubscriptionsBacklog(t *testing.T) {
 	srv := adminServer(t, map[string]string{
-		"/admin/v2/persistent/public/default/fx.trades/stats": `{
+		"/admin/v2/persistent/public/default/fx.quotes/partitions": `{"partitions":0,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.quotes/stats": `{
 			"msgBacklogNoDelayed": 0,
 			"subscriptions": {
-				"fxts-risk-trades": {"msgBacklog": 7, "type": "Key_Shared"},
+				"fxts-risk-quotes-omarchy": {"msgBacklog": 7, "type": "Shared"},
 				"someone-elses-group": {"msgBacklog": 99}
 			}
+		}`,
+	})
+
+	lag, ok, err := newAdmin(srv.URL).backlog(context.Background(),
+		TopicName{Tenant: "public", Namespace: "default", Name: "fx.quotes"}, "fxts-risk-quotes-omarchy")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int64(7), lag, "another subscription's backlog is not this instance's lag")
+}
+
+// A partitioned topic's stats endpoint at the topic's own name answers 404 — the
+// broker serves stats per partition and nothing else — so the total is the sum of
+// the partitions it reports.
+func TestBacklogSumsThePartitionsTheBrokerServes(t *testing.T) {
+	srv := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":3,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-0/stats": `{
+			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 3, "type": "Key_Shared"}}
+		}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-1/stats": `{
+			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 4}}
+		}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-2/stats": `{
+			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 0}}
 		}`,
 	})
 
@@ -135,50 +211,23 @@ func TestBacklogReadsTheSubscriptionsBacklog(t *testing.T) {
 		TopicName{Tenant: "public", Namespace: "default", Name: "fx.trades"}, "fxts-risk-trades")
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, int64(7), lag, "another subscription's backlog is not this instance's lag")
+	require.Equal(t, int64(7), lag)
 }
 
-// A partitioned topic's stats call answers one entry per partition, and brokers
-// differ in whether they also fill the aggregate. Reading the aggregate when it is
-// there and summing the partitions when it is not is what makes the metric the same
-// number either way.
-func TestBacklogSumsPartitionsWhenTheBrokerDoesNot(t *testing.T) {
-	partitioned := adminServer(t, map[string]string{
-		"/admin/v2/persistent/public/default/fx.trades/stats": `{
-			"subscriptions": {},
-			"topics": {
-				"persistent://public/default/fx.trades-partition-0": {
-					"subscriptions": {"fxts-risk-trades": {"msgBacklog": 3}}
-				},
-				"persistent://public/default/fx.trades-partition-1": {
-					"subscriptions": {"fxts-risk-trades": {"msgBacklog": 4}}
-				}
-			}
+// A partition that has gone is a finding, not a zero to add to the sum: half a
+// topic's backlog measured is a lag reading better than the truth.
+func TestBacklogOfAPartitionThatVanishedIsAnError(t *testing.T) {
+	srv := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":3,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-0/stats": `{
+			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 3}}
 		}`,
 	})
 
-	lag, ok, err := newAdmin(partitioned.URL).backlog(context.Background(),
+	_, _, err := newAdmin(srv.URL).backlog(context.Background(),
 		TopicName{Tenant: "public", Namespace: "default", Name: "fx.trades"}, "fxts-risk-trades")
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, int64(7), lag)
-
-	aggregate := adminServer(t, map[string]string{
-		"/admin/v2/persistent/public/default/fx.trades/stats": `{
-			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 7}},
-			"topics": {
-				"persistent://public/default/fx.trades-partition-0": {
-					"subscriptions": {"fxts-risk-trades": {"msgBacklog": 7}}
-				}
-			}
-		}`,
-	})
-
-	lag, ok, err = newAdmin(aggregate.URL).backlog(context.Background(),
-		TopicName{Tenant: "public", Namespace: "default", Name: "fx.trades"}, "fxts-risk-trades")
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, int64(7), lag, "the aggregate is read as the total, not added to the partitions")
+	require.ErrorContains(t, err, "fx.trades-partition-1")
+	require.ErrorContains(t, err, "no longer exists")
 }
 
 // A subscription the broker has never named is not a consumer that has caught up.
@@ -186,6 +235,7 @@ func TestBacklogSumsPartitionsWhenTheBrokerDoesNot(t *testing.T) {
 // the one metric that exists to catch exactly that.
 func TestBacklogAbsentIsNotBacklogZero(t *testing.T) {
 	srv := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":0,"deleted":false}`,
 		"/admin/v2/persistent/public/default/fx.trades/stats": `{
 			"subscriptions": {"another-group": {"msgBacklog": 5}}
 		}`,
@@ -198,6 +248,7 @@ func TestBacklogAbsentIsNotBacklogZero(t *testing.T) {
 	require.Zero(t, lag)
 
 	zero := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":0,"deleted":false}`,
 		"/admin/v2/persistent/public/default/fx.trades/stats": `{
 			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 0}}
 		}`,
@@ -208,6 +259,26 @@ func TestBacklogAbsentIsNotBacklogZero(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok, "a subscription the broker named at zero is a measurement")
 	require.Zero(t, lag)
+}
+
+// A subscription named on some partitions and not others is still a measurement:
+// the partitions that never had a message of this account's may name nobody yet.
+func TestBacklogNamedOnSomePartitionsIsStillMeasured(t *testing.T) {
+	srv := adminServer(t, map[string]string{
+		"/admin/v2/persistent/public/default/fx.trades/partitions": `{"partitions":2,"deleted":false}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-0/stats": `{
+			"subscriptions": {"fxts-risk-trades": {"msgBacklog": 2}}
+		}`,
+		"/admin/v2/persistent/public/default/fx.trades-partition-1/stats": `{
+			"subscriptions": {}
+		}`,
+	})
+
+	lag, ok, err := newAdmin(srv.URL).backlog(context.Background(),
+		TopicName{Tenant: "public", Namespace: "default", Name: "fx.trades"}, "fxts-risk-trades")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int64(2), lag)
 }
 
 // A topic that existed at the gate and is gone now is a finding, and it is reported
@@ -229,5 +300,125 @@ func TestBacklogOfAnUnreadableBodyIsAnError(t *testing.T) {
 
 	_, _, err := newAdmin(srv.URL).backlog(context.Background(),
 		TopicName{Tenant: "public", Namespace: "default", Name: "fx.trades"}, "fxts-risk-trades")
-	require.ErrorContains(t, err, "topic stats")
+	require.ErrorContains(t, err, "topic metadata")
+}
+
+// dropServer answers a subscription deletion the way a broker does, and counts the
+// attempts: whether the caller retried is as much of the contract as what it was
+// asked to delete.
+type dropServer struct {
+	mu       sync.Mutex
+	attempts int
+	// replies is consumed one per request, and the last one repeats: a broker that
+	// keeps refusing keeps refusing.
+	replies []int
+	asked   []string
+}
+
+func (d *dropServer) handler(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.attempts++
+	d.asked = append(d.asked, r.Method+" "+r.URL.Path)
+
+	reply := d.replies[len(d.replies)-1]
+	if d.attempts < len(d.replies) {
+		reply = d.replies[d.attempts-1]
+	}
+	if reply == http.StatusPreconditionFailed {
+		// Pulsar's own reason for a consumer that has not finished leaving.
+		w.WriteHeader(reply)
+		_, _ = w.Write([]byte(`{"reason":"Subscription has active connected consumers"}`))
+		return
+	}
+	w.WriteHeader(reply)
+}
+
+func (d *dropServer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.attempts
+}
+
+func (d *dropServer) paths() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.asked...)
+}
+
+func newDropServer(t *testing.T, replies ...int) (*httptest.Server, *dropServer) {
+	t.Helper()
+	d := &dropServer{replies: replies}
+	srv := httptest.NewServer(http.HandlerFunc(d.handler))
+	t.Cleanup(srv.Close)
+	return srv, d
+}
+
+// A subscription is removed on the whole topic, which is what the admin API accepts
+// and what covers every partition of a partitioned topic in one request: deleting a
+// cursor a test created is how it leaves no backlog behind in someone else's topic.
+func TestDropSubscriptionDeletesTheWholeTopic(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusNoContent)
+
+	require.NoError(t, DropSubscription(context.Background(), srv.URL, "fx.trades", "fxts-risk-test"))
+	require.Equal(t, []string{"DELETE /admin/v2/persistent/public/default/fx.trades/subscription/fxts-risk-test"}, d.paths())
+	require.Equal(t, 1, d.count(), "a broker that said gone needs no second asking")
+}
+
+// 404 means there is nothing left to remove. It is a success rather than an error
+// because whoever shares this subscription may have removed it first — a test with
+// two consumers of one subscription deletes it once, not once per consumer.
+func TestDropSubscriptionAcceptsABrokerThatDoesNotKnowIt(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusNotFound)
+	require.NoError(t, DropSubscription(context.Background(), srv.URL, "fx.trades", "fxts-risk-test"))
+	require.Equal(t, 1, d.count())
+}
+
+// A consumer's Close is asynchronous from the broker's side of the connection, so the
+// first deletion can arrive while the cursor still has a consumer on it. Waiting that
+// out is what keeps a test's cleanup from leaving a subscription behind because it
+// asked once, too early.
+func TestDropSubscriptionWaitsForAConsumerToLeave(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusPreconditionFailed, http.StatusPreconditionFailed, http.StatusNoContent)
+
+	require.NoError(t, DropSubscription(context.Background(), srv.URL, "fx.trades", "fxts-risk-test"))
+	require.Equal(t, 3, d.count(), "a refusal that clears is worth asking again")
+}
+
+// A refusal that never clears is an error rather than a loop: the deadline in ctx is
+// what bounds it, and the broker's reason travels so the caller can see that it was a
+// consumer that would not leave rather than a broker that would not answer.
+func TestDropSubscriptionGivesUpOnAConsumerThatStays(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusPreconditionFailed)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	err := DropSubscription(ctx, srv.URL, "fx.trades", "fxts-risk-test")
+	require.ErrorContains(t, err, "active connected consumers")
+	require.ErrorContains(t, err, "deadline exceeded")
+	require.Greater(t, d.count(), 1, "it asked again before it gave up")
+}
+
+// A refusal this function cannot wait out — a broker declining on permissions — is
+// reported once rather than retried until a deadline happens to run out.
+func TestDropSubscriptionReportsARefusalItCannotWaitOut(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusForbidden)
+
+	err := DropSubscription(context.Background(), srv.URL, "fx.trades", "fxts-risk-test")
+	require.ErrorContains(t, err, "403")
+	require.Equal(t, 1, d.count())
+}
+
+// A topic name this service would refuse to subscribe to is refused here too, before
+// anything is asked of the broker: the deletion is of a subscription on a topic this
+// adapter would never have used.
+func TestDropSubscriptionRefusesATopicItCannotName(t *testing.T) {
+	srv, d := newDropServer(t, http.StatusNoContent)
+
+	require.ErrorContains(t,
+		DropSubscription(context.Background(), srv.URL, "non-persistent://public/default/fx.quotes", "fxts-risk-test"),
+		"not a persistent topic")
+	require.Zero(t, d.count())
 }

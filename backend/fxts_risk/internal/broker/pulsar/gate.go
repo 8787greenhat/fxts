@@ -19,9 +19,10 @@ import (
 // two are different ports on a different protocol, and guessing one from the
 // other is the kind of default config.go refuses.
 //
-// Partition counts are deliberately not checked, as on Kafka: the topics are
-// trading's to create, and the contract says what they carry rather than how they
-// are spread.
+// Partition counts are read, but only to ask the broker the right question — a
+// partitioned topic answers about its partitions and nothing at its own name. They
+// are not checked against anything: the topics are trading's to create, and the
+// contract says what they carry rather than how they are spread.
 func Gate(ctx context.Context, adminURL string, topics []string) error {
 	a := newAdmin(adminURL)
 	if err := a.healthy(ctx); err != nil {
@@ -33,7 +34,7 @@ func Gate(ctx context.Context, adminURL string, topics []string) error {
 		// A topic name this service cannot parse is a misconfiguration, and it is
 		// reported as itself rather than as a topic the broker happens to be
 		// missing.
-		name, err := parseTopic(t)
+		name, err := ParseTopic(t)
 		if err != nil {
 			return err
 		}

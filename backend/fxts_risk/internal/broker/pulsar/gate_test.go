@@ -19,6 +19,9 @@ type gateServer struct {
 	mu     sync.Mutex
 	asked  []string
 	exists map[string]bool
+	// dead marks a topic whose metadata exists but says it was deleted: Pulsar keeps
+	// the metadata, so only the flag distinguishes it from a topic to publish to.
+	dead map[string]bool
 	// unwell makes the health endpoint fail, which stands in for a broker answering
 	// the Pulsar protocol but not its admin API.
 	unwell bool
@@ -27,9 +30,9 @@ type gateServer struct {
 
 func newGateServer(t *testing.T, existing ...string) *gateServer {
 	t.Helper()
-	g := &gateServer{exists: map[string]bool{}}
+	g := &gateServer{exists: map[string]bool{}, dead: map[string]bool{}}
 	for _, topic := range existing {
-		g.exists["/admin/v2/persistent/public/default/"+topic+"/metadata"] = true
+		g.exists["/admin/v2/persistent/public/default/"+topic+"/partitions"] = true
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +50,16 @@ func newGateServer(t *testing.T, existing ...string) *gateServer {
 			return
 		}
 		if g.exists[r.URL.Path] {
-			_, _ = w.Write([]byte(`{"broker":"127.0.0.1:8080"}`))
+			g.mu.Lock()
+			deleted := g.dead[r.URL.Path]
+			g.mu.Unlock()
+			if deleted {
+				_, _ = w.Write([]byte(`{"partitions":6,"deleted":true}`))
+				return
+			}
+			// Partitioned, as trading's documented cluster creates its topics. A
+			// gate written against the wrong endpoint answers 404 for exactly these.
+			_, _ = w.Write([]byte(`{"partitions":6,"deleted":false}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -67,6 +79,14 @@ func (g *gateServer) paths() []string {
 	return append([]string(nil), g.asked...)
 }
 
+// markDeleted says the broker still holds metadata for topic but reports it
+// deleted, which is the answer that must not read as a topic to consume.
+func (g *gateServer) markDeleted(topic string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.dead["/admin/v2/persistent/public/default/"+topic+"/partitions"] = true
+}
+
 // Topics are trading's to create. The gate asks each by its full name — the bare
 // TOPIC_* names are not what the admin API answers — and refuses to start without
 // all three.
@@ -77,10 +97,22 @@ func TestGatePassesWhenEveryTopicExists(t *testing.T) {
 		[]string{"fx.orders", "fx.quotes", "fx.trades"}))
 	require.Equal(t, []string{
 		"/admin/v2/brokers/health",
-		"/admin/v2/persistent/public/default/fx.orders/metadata",
-		"/admin/v2/persistent/public/default/fx.quotes/metadata",
-		"/admin/v2/persistent/public/default/fx.trades/metadata",
+		"/admin/v2/persistent/public/default/fx.orders/partitions",
+		"/admin/v2/persistent/public/default/fx.quotes/partitions",
+		"/admin/v2/persistent/public/default/fx.trades/partitions",
 	}, g.paths(), "a health check and three metadata reads, and no subscribe")
+}
+
+// A deleted topic keeps its metadata, so the broker answers 200 about it. Treating
+// that as existence would start an engine watching a topic nobody can publish to —
+// a book full of Unpriced accounts reported as healthy.
+func TestGateRefusesADeletedTopic(t *testing.T) {
+	g := newGateServer(t, "fx.orders", "fx.quotes", "fx.trades")
+	g.markDeleted("fx.quotes")
+
+	err := Gate(context.Background(), g.url(), []string{"fx.orders", "fx.quotes", "fx.trades"})
+	require.ErrorContains(t, err, "persistent://public/default/fx.quotes")
+	require.NotContains(t, err.Error(), "fx.orders")
 }
 
 // One missing topic names all of them: an operator who has not created the topics

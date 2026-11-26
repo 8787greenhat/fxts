@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -155,14 +156,12 @@ func (f *fakeConsumer) nackedMessages() []pulsar.Message {
 // the loop, not in the subscribe.
 func testConsumer(t *testing.T, handle consumerHandle) *Consumer {
 	t.Helper()
-	name, err := parseTopic("fx.trades")
+	name, err := ParseTopic("fx.trades")
 	require.NoError(t, err)
 
 	return &Consumer{
-		consumer: handle,
-		admin: newAdmin(adminServer(t, map[string]string{
-			"/admin/v2/persistent/public/default/fx.trades/stats": `{"subscriptions":{"fxts-risk-trades":{"msgBacklog":0}}}`,
-		}).URL),
+		consumer:     handle,
+		admin:        newAdmin(plainTopicAdmin(t, `{"subscriptions":{"fxts-risk-trades":{"msgBacklog":0}}}`).URL),
 		topic:        "fx.trades",
 		name:         name,
 		subscription: "fxts-risk-trades",
@@ -299,8 +298,11 @@ func TestCloseEndsTheLoopWithoutReconciling(t *testing.T) {
 	require.Equal(t, 1, handle.closes)
 
 	// Close is safe to call again: main.go defers it and an errgroup may already
-	// have ended the loop.
+	// have ended the loop. The handle is closed once, which is what makes the
+	// second call a no-op rather than a second close of a connection the broker has
+	// already been told about.
 	require.NoError(t, c.Close())
+	require.Equal(t, 1, handle.closes)
 }
 
 // The two subscriptions differ in two settings. Quotes need one cursor over the
@@ -387,9 +389,7 @@ func TestLagStartsEmpty(t *testing.T) {
 // fxts_risk_consumer_lag means on Pulsar.
 func TestLagIsTheSubscriptionsBacklog(t *testing.T) {
 	c := testConsumer(t, newFakeConsumer(nil))
-	c.admin = newAdmin(adminServer(t, map[string]string{
-		"/admin/v2/persistent/public/default/fx.trades/stats": `{"subscriptions":{"fxts-risk-trades":{"msgBacklog":12}}}`,
-	}).URL)
+	c.admin = newAdmin(plainTopicAdmin(t, `{"subscriptions":{"fxts-risk-trades":{"msgBacklog":12}}}`).URL)
 
 	c.observeLag(context.Background())
 	require.Equal(t, map[string]int64{"fx.trades": 12}, c.Lag())
@@ -400,11 +400,16 @@ func TestLagIsTheSubscriptionsBacklog(t *testing.T) {
 func TestAPollThatCannotAnswerKeepsTheLastNumber(t *testing.T) {
 	answers := 0
 	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		answers++
-		if answers == 1 {
+		if answers <= 2 {
+			// A backlog read is two requests: the partition count, then the stats.
+			if strings.HasSuffix(r.URL.Path, "/partitions") {
+				_, _ = w.Write([]byte(`{"partitions":0,"deleted":false}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"subscriptions":{"fxts-risk-trades":{"msgBacklog":4}}}`))
 			return
 		}

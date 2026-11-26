@@ -202,7 +202,7 @@ func consumerOptions(o ConsumerOptions) pulsar.ConsumerOptions {
 // yet. Nothing is received until Start, so a subscription that exists before the
 // decision loop is running holds its backlog on the broker rather than in here.
 func NewConsumer(o ConsumerOptions) (*Consumer, error) {
-	name, err := parseTopic(o.Topic)
+	name, err := ParseTopic(o.Topic)
 	if err != nil {
 		return nil, err
 	}
@@ -366,12 +366,18 @@ func message(topic string, msg pulsar.Message) broker.Message {
 }
 
 func (c *Consumer) Close() error {
-	// Set before closing so a Receive already in flight can tell a shutdown from a
-	// broker failure and return instead of retrying against a closed consumer.
-	c.closed.Store(true)
+	// Closing once, and reporting success the second time: cmd/riskd closes a
+	// consumer on an error path and again on the way out, and Kafka's client treats
+	// that as a no-op. A Pulsar consumer asked twice would be closing a connection
+	// the broker has already been told about, so the flag that already distinguishes
+	// a shutdown from a broker failure decides this too.
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	c.consumer.Close()
 	if c.client != nil {
 		c.client.Close()
+		c.client = nil
 	}
 	return nil
 }

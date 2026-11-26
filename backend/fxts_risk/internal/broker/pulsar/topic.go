@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -32,14 +33,18 @@ type TopicName struct {
 	Name string
 }
 
-// parseTopic expands a configured topic name.
+// ParseTopic expands a configured topic name.
+//
+// It is exported because the expansion is not only this package's business: whoever
+// removes a subscription through the admin API has to ask for the same topic the
+// adapter subscribed to, and a bare configured name is not what the broker answers on.
 //
 // Anything with a scheme other than `persistent://` is refused rather than
 // converted. A non-persistent topic's cursor does not survive the broker
 // restarting, and this service's whole acknowledgment model — ack after the
 // decision, redelivery otherwise — depends on the cursor being there when the
 // process comes back.
-func parseTopic(topic string) (TopicName, error) {
+func ParseTopic(topic string) (TopicName, error) {
 	rest, full := strings.CutPrefix(topic, "persistent://")
 	if !full && strings.Contains(topic, "://") {
 		return TopicName{}, fmt.Errorf("pulsar: topic %q is not a persistent topic: "+
@@ -69,9 +74,16 @@ func (t TopicName) String() string {
 	return "persistent://" + t.Tenant + "/" + t.Namespace + "/" + t.Name
 }
 
-// adminPath is where the broker's HTTP admin API serves this topic. Each segment
+// partition names one partition of this topic. The broker's admin API serves a
+// partitioned topic's stats only under these names, so reading the whole topic's
+// backlog means reading these.
+func (t TopicName) partition(i int) TopicName {
+	return TopicName{Tenant: t.Tenant, Namespace: t.Namespace, Name: t.Name + "-partition-" + strconv.Itoa(i)}
+}
+
+// AdminPath is where the broker's HTTP admin API serves this topic. Each segment
 // is escaped because a namespace name is chosen by whoever created it.
-func (t TopicName) adminPath() string {
+func (t TopicName) AdminPath() string {
 	return "/admin/v2/persistent/" +
 		url.PathEscape(t.Tenant) + "/" +
 		url.PathEscape(t.Namespace) + "/" +
