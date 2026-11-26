@@ -135,12 +135,15 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 		})
 	}()
 
-	deadline := time.After(15 * time.Second)
+	// 25s, not 15: the round trip exceeded 15s once in a `go test -race ./...` run in
+	// which the other integration packages were competing for the same CPU, and a
+	// broker slower than this is not passing a test that waits 15s anyway.
+	deadline := time.After(25 * time.Second)
 	found := false
 	for !found {
 		select {
 		case <-deadline:
-			t.Fatalf("no message for command_id %s on %s within 15s", commandID, topic)
+			t.Fatalf("no message for command_id %s on %s within 25s", commandID, topic)
 		case m := <-got:
 			var cmd wireCommand
 			if err := json.Unmarshal(m.Value, &cmd); err != nil {
