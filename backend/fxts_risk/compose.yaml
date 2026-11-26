@@ -1,0 +1,49 @@
+# The risk engine on its own, run from this directory:
+#
+#   cp .env.example .env
+#   podman compose up -d --build
+#
+# The broker and Postgres it needs are not here. They are the stack in
+# `../fxts_trading` — `podman compose --profile kafka up -d` there — because this
+# service is a consumer of trading's topics and trading's database, not a second
+# copy of either. The read-only role has to exist before this starts:
+#
+#   psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+#
+# startup fails with an actionable message rather than starting a process that
+# decides nothing (docs/adr/0005), so `podman compose logs -f fxts-risk` says which
+# prerequisite is missing.
+services:
+  risk:
+    build: .
+    image: fxts-risk:local
+    container_name: fxts-risk
+    restart: unless-stopped
+
+    # Host networking, not a bridge. Trading's stack publishes Kafka on
+    # 127.0.0.1:9092 and Postgres on 127.0.0.1:5433 of the host, and on a bridge
+    # network this container's 127.0.0.1 is itself — so the .env that works on the
+    # host would fail inside the container, and the two ways of running one service
+    # would need two configs. With host networking, .env is the same file either way.
+    # The cost is that this container shares the host's ports, so PORT=8082 must not
+    # collide; trading's Pulsar profile maps its admin API there, so move the port if
+    # that profile is running.
+    network_mode: host
+
+    # The same file `go run ./cmd/riskd` is given on the host. config.Read fails on a
+    # missing or malformed value rather than defaulting it, so a typo here is a
+    # startup message instead of a silently wrong stop-out level.
+    env_file: .env
+
+    # Nothing is written by this process and nothing is read from disk: the view is
+    # rebuilt from a snapshot plus events, so there is no volume to keep.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
