@@ -1,0 +1,185 @@
+//go:build integration
+
+package repo
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/stretchr/testify/require"
+
+	"fxts_risk/internal/model"
+)
+
+// These tests need a real PostgreSQL, because the thing they assert is what
+// PostgreSQL grants: which views this role may read, and that it may not reach
+// anything else. A fake answers whatever the code asks it, so it can never notice a
+// grant that is too wide.
+//
+// They run against the dev stack, as the role this service actually connects as:
+//
+//	podman compose up -d postgres              # in fxts_trading
+//	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+//	INTEGRATION=1 go test -tags integration ./internal/repo -race
+const defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
+
+func testDatabaseURL(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("INTEGRATION") != "1" {
+		t.Skip("set INTEGRATION=1 to run against a real PostgreSQL")
+	}
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		return defaultTestDatabaseURL
+	}
+	return url
+}
+
+func openTestDB(t *testing.T) *DB {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	db, err := Open(ctx, testDatabaseURL(t), 2)
+	require.NoError(t, err)
+	t.Cleanup(db.Close)
+
+	require.NoError(t, db.Ping(ctx))
+	return db
+}
+
+// The two views are the whole read contract, so the grant is checked by asking the
+// database what this role can SELECT rather than by trying to read and hoping.
+// gateway_closes is the view trading hands to the gateway and not to this service:
+// a close's post-state arrives on fx.trades, and reading closes would be a second
+// path to the same fact.
+func TestTheRoleCanReadTheTwoViewsAndNothingElse(t *testing.T) {
+	db := openTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	require.NoError(t, db.CheckViews(ctx, []string{"gateway_accounts", "gateway_orders"}))
+
+	err := db.CheckViews(ctx, []string{"gateway_accounts", "gateway_orders", "gateway_closes"})
+	require.Error(t, err, "SELECT on gateway_closes would be a grant wider than the contract")
+	require.Contains(t, err.Error(), "gateway_closes")
+
+	rows, err := db.pool.Query(ctx, `
+		SELECT DISTINCT table_name FROM information_schema.table_privileges
+		WHERE grantee = CURRENT_USER AND privilege_type = 'SELECT' AND table_schema = 'public'
+		ORDER BY table_name`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+
+	require.Equal(t, []string{"gateway_accounts", "gateway_orders"}, names,
+		"the role reaches exactly the two views: no base tables, no closes, no writes")
+}
+
+// A snapshot is the whole book in two statements, and the shape the engine decides
+// from has to hold against the real rows: every position belongs to an account the
+// snapshot also returned, only OPEN orders appear, and quota still equals balance
+// minus the margin locked by those orders.
+func TestSnapshotMatchesTheViews(t *testing.T) {
+	db := openTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	snap, err := db.Snapshot(ctx)
+	require.NoError(t, err)
+
+	byAccount := make(map[uuid.UUID]AccountRow, len(snap.Accounts))
+	for _, a := range snap.Accounts {
+		require.NotEqual(t, uuid.Nil(), a.AccountID, "an account row with no id is not an account")
+		require.NotContains(t, []string{"PENDING", "PROVISIONING"}, a.Status,
+			"the view is only what a caller can act on")
+		byAccount[a.AccountID] = a
+	}
+
+	margin := map[uuid.UUID]model.Money{}
+	for _, o := range snap.Orders {
+		_, ok := byAccount[o.AccountID]
+		require.True(t, ok, "order %s belongs to account %s, which the snapshot did not return",
+			o.OrderID, o.AccountID)
+
+		require.Contains(t, []string{"BUY", "SELL"}, o.Side, "a side the evaluator cannot price")
+		require.Positive(t, o.Amount, "a zero-amount position is not a position")
+		require.True(t, o.Quote.IsPositive(), "a position priced at zero would be priced at nothing")
+		require.False(t, o.Margin.IsNegative(), "margin locked out of the balance cannot be negative")
+
+		margin[o.AccountID] = margin[o.AccountID].Add(o.Margin)
+	}
+
+	for id, a := range byAccount {
+		expected := a.Balance.Sub(margin[id])
+		require.True(t, expected.Equal(a.Quota),
+			"account %s: quota %s is not balance %s minus margin %s — trading's derived column disagrees with its rows",
+			id, model.Text(a.Quota), model.Text(a.Balance), model.Text(margin[id]))
+	}
+}
+
+// The view is a read, not a write path: this service's effect on the world is a
+// FORCE_CLOSE on fx.orders, and trading executes it. Anything this role can write
+// would be a decision made outside that contract.
+//
+// The check is the privilege list rather than a try-and-see, because a write can be
+// refused for a reason that is not the grant: a view refuses an INSERT as
+// "not updatable" before the grant matters at all. Asking which privileges exist
+// answers the question that is actually being asked.
+func TestTheRoleHoldsNoWritePrivilegeAnywhere(t *testing.T) {
+	db := openTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rows, err := db.pool.Query(ctx, `
+		SELECT table_name, privilege_type FROM information_schema.table_privileges
+		WHERE grantee = CURRENT_USER AND table_schema = 'public'
+		  AND privilege_type <> 'SELECT'
+		ORDER BY table_name, privilege_type`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var held []string
+	for rows.Next() {
+		var table, privilege string
+		require.NoError(t, rows.Scan(&table, &privilege))
+		held = append(held, table+" "+privilege)
+	}
+	require.NoError(t, rows.Err())
+
+	require.Empty(t, held,
+		"this role holds INSERT/UPDATE/DELETE/TRUNCATE somewhere: %v — every effect belongs on fx.orders", held)
+
+	// Belt and braces: a write attempt is refused, whatever the reason it names.
+	for _, stmt := range []string{
+		"UPDATE gateway_accounts SET balance = 0",
+		"DELETE FROM gateway_orders",
+	} {
+		_, err := db.pool.Exec(ctx, stmt)
+		require.Error(t, err, "%q must not be possible for this role", stmt)
+	}
+}
+
+// The gateway's own database is never opened: reading a second copy of the book
+// would mean deciding a liquidation against balances that moved somewhere else.
+// Nothing in this package holds a second DSN, and the pool it builds is the only
+// place a DSN can reach, so this checks the one configuration that exists.
+func TestOnlyOneDatabaseIsReached(t *testing.T) {
+	db := openTestDB(t)
+
+	cfg := db.pool.Config()
+	require.NotNil(t, cfg.ConnConfig, "one pool, built from one URL: a second pool would be a second database")
+	require.Contains(t, cfg.ConnConfig.Database, "fxts_trading",
+		"the database this service reads is trading's, not the gateway's")
+	require.Equal(t, int32(2), cfg.MaxConns, "the pool ceiling is the one the caller asked for")
+}
