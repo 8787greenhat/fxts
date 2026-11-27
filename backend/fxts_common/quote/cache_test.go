@@ -167,6 +167,37 @@ func TestHeldCountsSymbolsWhoseFeedStopped(t *testing.T) {
 		"the symbol whose feed stopped is the one a caller cannot price with")
 }
 
+// Entries is what a snapshot answers from: every symbol held, each with the
+// timestamp that says how old it is. The symbol whose feed stopped is here as well
+// — filtering by age is the caller's rule, and this is the list it filters.
+func TestEntriesReturnsEverySymbolHeld(t *testing.T) {
+	c := NewCache()
+	now := time.Unix(1_700_000_000, 0)
+	require.Empty(t, c.Entries(), "a cache that has seen nothing has nothing to answer with")
+
+	_, _ = c.Apply(batch(now, euusd("1.08512", "1.08500"), usdjpy("153.400", "153.380")), time.Second, now)
+	// USDJPY moves again; EURUSD goes quiet, so its entry keeps the older stamp.
+	_, _ = c.Apply(batch(now.Add(time.Minute), usdjpy("153.410", "153.390")), time.Second, now.Add(time.Minute))
+
+	entries := c.Entries()
+	require.Len(t, entries, 2, "one entry per symbol held, not one per batch")
+
+	ages := map[string]time.Duration{}
+	texts := map[string]string{}
+	for _, q := range entries {
+		ages[q.Symbol] = now.Add(time.Minute).Sub(time.Unix(0, q.Timestamp))
+		texts[q.Symbol] = q.AskText
+	}
+	require.Equal(t, time.Minute, ages["EURUSD"], "the quiet symbol is returned, and says how old it is")
+	require.Zero(t, ages["USDJPY"])
+	require.Equal(t, "1.08512", texts["EURUSD"], "the snapshot forwards what the producer wrote, not a rounding of it")
+
+	// The slice is the caller's to reorder: a stream that sorts symbols for a frame
+	// must not be arranging the map the next merge reads.
+	entries[0], entries[1] = entries[1], entries[0]
+	require.Len(t, c.Entries(), 2)
+}
+
 // OldestAge is the earliest warning a feed has gone quiet: it climbs while every
 // price is still usable, so an alert on it fires before anything is refused.
 func TestOldestAgeReportsTheStalestQuoteHeld(t *testing.T) {

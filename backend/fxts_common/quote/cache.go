@@ -10,7 +10,8 @@
 // and deliberately not the other one. How old is too old depends on what the price
 // is for, so a caller that wants freshness compares the timestamp it got against
 // its own deadline. Held and OldestAge are here because feed health is the same
-// question whoever is reading it.
+// question whoever is reading it, and Entries is here because a stream that opens
+// answers with every symbol at once rather than with the one it was asked about.
 package quote
 
 import (
@@ -80,6 +81,26 @@ func (c *Cache) Get(symbol string) (wire.Quote, bool) {
 // has stopped updating is counted here and refused by a freshness check, and the
 // gap between those two numbers is what says a feed has gone quiet.
 func (c *Cache) Held() int { return len(*c.ptr.Load()) }
+
+// Entries returns what the cache holds, one per symbol, in no particular order.
+//
+// It exists because a service that answers a snapshot needs every symbol at once,
+// rather than one lookup per symbol a caller happens to ask about: fxts_gateway's
+// quote stream sends a connection the prices it holds the moment it opens, and
+// which symbols those are is the cache's fact, not the connection's.
+//
+// Freshness is still the caller's question — a stale symbol comes back too, with
+// the timestamp that says how stale it is. The slice is a copy of the map's
+// contents, so a caller may sort or filter it without touching what the next
+// merge replaces.
+func (c *Cache) Entries() []wire.Quote {
+	current := *c.ptr.Load()
+	out := make([]wire.Quote, 0, len(current))
+	for _, q := range current {
+		out = append(out, q)
+	}
+	return out
+}
 
 // OldestAge is the age of the stalest quote held, zero when nothing is held. It
 // climbs before any caller runs out of usable price, so it is the number to alert
