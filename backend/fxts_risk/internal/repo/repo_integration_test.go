@@ -4,14 +4,15 @@ package repo
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/stretchr/testify/require"
+	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts_common/itest"
+	"github.com/kurotail/fxts_common/wire"
 
-	"fxts_risk/internal/model"
+	"github.com/stretchr/testify/require"
 )
 
 // These tests need a real PostgreSQL, because the thing they assert is what
@@ -24,18 +25,16 @@ import (
 //	podman compose up -d postgres              # in fxts_trading
 //	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 //	INTEGRATION=1 go test -tags integration ./internal/repo -race
+//
+// The dev stack's DSN for this service's own read-only role. itest carries the broker
+// endpoints but not this one: no other repository's tests read trading's database as
+// fxts_risk, so the name belongs here.
 const defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
 
 func testDatabaseURL(t *testing.T) string {
 	t.Helper()
-	if os.Getenv("INTEGRATION") != "1" {
-		t.Skip("set INTEGRATION=1 to run against a real PostgreSQL")
-	}
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		return defaultTestDatabaseURL
-	}
-	return url
+	itest.Require(t)
+	return env.String("TEST_DATABASE_URL", defaultTestDatabaseURL)
 }
 
 func openTestDB(t *testing.T) *DB {
@@ -106,7 +105,7 @@ func TestSnapshotMatchesTheViews(t *testing.T) {
 		byAccount[a.AccountID] = a
 	}
 
-	margin := map[uuid.UUID]model.Money{}
+	margin := map[uuid.UUID]wire.Money{}
 	for _, o := range snap.Orders {
 		_, ok := byAccount[o.AccountID]
 		require.True(t, ok, "order %s belongs to account %s, which the snapshot did not return",
@@ -124,7 +123,7 @@ func TestSnapshotMatchesTheViews(t *testing.T) {
 		expected := a.Balance.Sub(margin[id])
 		require.True(t, expected.Equal(a.Quota),
 			"account %s: quota %s is not balance %s minus margin %s — trading's derived column disagrees with its rows",
-			id, model.Text(a.Quota), model.Text(a.Balance), model.Text(margin[id]))
+			id, wire.Text(a.Quota), wire.Text(a.Balance), wire.Text(margin[id]))
 	}
 }
 

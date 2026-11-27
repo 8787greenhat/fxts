@@ -18,27 +18,22 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/repo"
-)
+	"github.com/kurotail/fxts_common/wire"
 
-// Side names for the two order sides, mirroring trading's CHECK constraint on
-// orders.side. They live here because a Position is what carries them.
-const (
-	SideBuy  = "BUY"
-	SideSell = "SELL"
+	"fxts_risk/internal/repo"
 )
 
 // Position is one open position as this process holds it. There are no partial
 // closes in this family, so a row is a whole position and an order_id is the
-// position's identity.
+// position's identity. Side carries wire.SideBuy or wire.SideSell — the sides the
+// contract defines and the database's CHECK mirrors, read straight from the view.
 type Position struct {
 	OrderID uuid.UUID
 	Symbol  string
 	Side    string
 	Amount  int64
-	Quote   model.Money
-	Margin  model.Money
+	Quote   wire.Money
+	Margin  wire.Money
 }
 
 // Account is one account's money state plus what it holds.
@@ -51,19 +46,19 @@ type Position struct {
 type Account struct {
 	ID      uuid.UUID
 	Known   bool
-	Balance model.Money
+	Balance wire.Money
 	// Quota is what the database said at the last reconcile, or nil between
 	// event-learned updates. It never decides anything — Margin Level is
 	// Equity over Used Margin — it is what the invariant check compares against.
-	Quota     model.Money
+	Quota     wire.Money
 	Status    string
 	Positions map[uuid.UUID]Position
 }
 
 // UsedMargin is the margin locked by everything this account holds. Zero means
 // there is nothing to divide by, so there is no Margin Level and no Stop-out.
-func (a *Account) UsedMargin() model.Money {
-	total := model.Zero
+func (a *Account) UsedMargin() wire.Money {
+	total := wire.Zero
 	for _, p := range a.Positions {
 		total = total.Add(p.Margin)
 	}
@@ -75,8 +70,8 @@ func (a *Account) UsedMargin() model.Money {
 // write path, and a mismatch is trading's business to notice.
 type Drift struct {
 	Account  uuid.UUID
-	Expected model.Money
-	Actual   model.Money
+	Expected wire.Money
+	Actual   wire.Money
 }
 
 // View is the account view plus the index and bookkeeping the engine needs.
@@ -122,7 +117,7 @@ type Pending struct {
 	Exhausted bool
 	// Refused is the code of the last refusal, so a retry is a decision rather
 	// than a guess about whether trading will answer differently.
-	Refused model.Code
+	Refused wire.Code
 }
 
 func New() *View {
@@ -282,7 +277,7 @@ func (v *View) Applied(commandID uuid.UUID, at int64) bool {
 // supplying the absolute Balance the event carries. An account that arrived from
 // a place first is upgraded here, which is what turns an Unknown account back
 // into a decidable one.
-func (v *View) AddAccount(id uuid.UUID, balance, quota model.Money, status string) {
+func (v *View) AddAccount(id uuid.UUID, balance, quota wire.Money, status string) {
 	a, ok := v.accounts[id]
 	if !ok {
 		a = &Account{ID: id, Positions: make(map[uuid.UUID]Position)}
@@ -323,7 +318,7 @@ func (v *View) AddPosition(accountID uuid.UUID, p Position) {
 // The change is a delta, not a post-state, and it is applied rather than
 // assigned: trading omits balance_after on a replay, so an absolute read would be
 // a value we did not read.
-func (v *View) ClosePosition(accountID, orderID uuid.UUID, change model.Money) {
+func (v *View) ClosePosition(accountID, orderID uuid.UUID, change wire.Money) {
 	a, ok := v.accounts[accountID]
 	if !ok {
 		return
@@ -337,7 +332,7 @@ func (v *View) ClosePosition(accountID, orderID uuid.UUID, change model.Money) {
 	v.Release(orderID)
 	if a.Known {
 		a.Balance = a.Balance.Add(change)
-		a.Quota = model.Zero // the reconcile re-reads it; until then it is unknown
+		a.Quota = wire.Zero // the reconcile re-reads it; until then it is unknown
 	}
 }
 
@@ -400,9 +395,9 @@ func (v *View) ForgetAccount(id uuid.UUID) {
 // Balance is the account's Balance, and whether this process knows it. Callers
 // that decide must not use the returned zero when Known is false — that is the
 // whole content of the Unknown account rule.
-func (a *Account) BalanceOrZero() (model.Money, bool) {
+func (a *Account) BalanceOrZero() (wire.Money, bool) {
 	if !a.Known {
-		return model.Zero, false
+		return wire.Zero, false
 	}
 	return a.Balance, true
 }

@@ -9,9 +9,10 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/broker"
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/quote"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/state"
 
@@ -185,7 +186,7 @@ func (h *harness) closes() []sent {
 }
 
 // refusal builds a REJECTED event for a close the engine published.
-func (h *harness) refusal(commandID, accountID, orderID string, code model.Code) broker.Message {
+func (h *harness) refusal(commandID, accountID, orderID string, code wire.Code) broker.Message {
 	return broker.Message{
 		Topic: "fx.trades",
 		Key:   accountID,
@@ -239,7 +240,7 @@ func breachedSnapshot(accountID uuid.UUID, orders ...uuid.UUID) repo.Snapshot {
 	for _, id := range orders {
 		snap.Orders = append(snap.Orders, repo.OrderRow{
 			OrderID: id, AccountID: accountID,
-			Symbol: "EURUSD", Side: state.SideBuy, Amount: 10000,
+			Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 			Quote:  decimal.RequireFromString("1.1000000000"),
 			Margin: margin,
 		})
@@ -266,8 +267,8 @@ func TestBreachPublishesOneBurstThenCommits(t *testing.T) {
 	for _, c := range closes {
 		require.Equal(t, 1, c.SchemaVersion)
 		require.Equal(t, "FORCE_CLOSE", c.CommandType)
-		require.Equal(t, model.SourceRiskEngine, c.Source, "trading honors a force close only from this source")
-		require.Equal(t, model.NoUser.String(), c.Payload.UserID,
+		require.Equal(t, wire.SourceRiskEngine, c.Source, "trading honors a force close only from this source")
+		require.Equal(t, wire.UserUnknown.String(), c.Payload.UserID,
 			"this service has no idea who owns an account, and trading records nothing from this field")
 		require.Equal(t, acctA.String(), c.Payload.AccountID)
 		require.NotEqual(t, uuid.Nil().String(), c.Payload.CloseID)
@@ -280,7 +281,7 @@ func TestBreachPublishesOneBurstThenCommits(t *testing.T) {
 	for _, m := range h.prod.batches[0] {
 		require.Equal(t, "fx.orders", m.Topic)
 		require.Equal(t, acctA.String(), m.Key, "the key is the account_id, which keeps one account ordered")
-		require.Equal(t, model.SourceRiskEngine, m.Headers["source"])
+		require.Equal(t, wire.SourceRiskEngine, m.Headers["source"])
 	}
 
 	require.Equal(t, 2, h.view.PendingCount())
@@ -348,7 +349,7 @@ func TestRetriableRefusalRetriesTheSameCloseID(t *testing.T) {
 	require.NoError(t, err)
 	first := h.closes()[0]
 
-	for _, code := range []model.Code{model.CodeQuoteStale, model.CodeNoQuote, model.CodeInternal} {
+	for _, code := range []wire.Code{wire.CodeQuoteStale, wire.CodeNoQuote, wire.CodeInternal} {
 		published := h.closes()
 		last := published[len(published)-1]
 		committed, err := h.tradePass(h.refusal(last.CommandID, acctA.String(), order1.String(), code))
@@ -370,16 +371,16 @@ func TestRetriableRefusalRetriesTheSameCloseID(t *testing.T) {
 	p, ok := h.view.PendingFor(order1)
 	require.True(t, ok)
 	require.Equal(t, 3, p.Attempts, "a retriable refusal consumes an attempt")
-	require.Equal(t, model.CodeInternal, p.Refused)
+	require.Equal(t, wire.CodeInternal, p.Refused)
 }
 
 // Trading answering a code that cannot answer a force close means the two services
 // disagree about something structural. Neither retrying forever nor dropping the
 // position is honest, so the claim is held for one window and the reconcile decides.
 func TestPermanentRefusalDropsThePosition(t *testing.T) {
-	for _, code := range []model.Code{
-		model.CodeOrderNotOpen, model.CodeOrderConflict,
-		model.CodeAccountNotFound, model.CodeAccountDeleted,
+	for _, code := range []wire.Code{
+		wire.CodeOrderNotOpen, wire.CodeOrderConflict,
+		wire.CodeAccountNotFound, wire.CodeAccountDeleted,
 	} {
 		t.Run(string(code), func(t *testing.T) {
 			h := newHarness(t, breachedSnapshot(acctA, order1))
@@ -417,7 +418,7 @@ func TestUnexpectedRefusalHoldsTheClaimRatherThanRetrying(t *testing.T) {
 	require.NoError(t, err)
 	first := h.closes()[0]
 
-	_, err = h.tradePass(h.refusal(first.CommandID, acctA.String(), order1.String(), model.CodeValidation))
+	_, err = h.tradePass(h.refusal(first.CommandID, acctA.String(), order1.String(), wire.CodeValidation))
 	require.NoError(t, err)
 
 	h.clock.advance(1 * time.Second)
@@ -452,7 +453,7 @@ func TestAttemptsExhaustedThenAFreshCloseID(t *testing.T) {
 		// process has already applied, and deduplicating it is correct.
 		published := h.closes()
 		last := published[len(published)-1]
-		_, err = h.tradePass(h.refusal(last.CommandID, acctA.String(), order1.String(), model.CodeQuoteStale))
+		_, err = h.tradePass(h.refusal(last.CommandID, acctA.String(), order1.String(), wire.CodeQuoteStale))
 		require.NoError(t, err)
 		h.clock.advance(300 * time.Millisecond)
 		_, err = h.quotePass(h.quote("EURUSD", "1.055", "1.0549"))
@@ -462,7 +463,7 @@ func TestAttemptsExhaustedThenAFreshCloseID(t *testing.T) {
 
 	// The third refusal exhausts the attempts, and the next pass holds: the
 	// position is not abandoned, only waited on.
-	_, err = h.tradePass(h.refusal(h.closes()[2].CommandID, acctA.String(), order1.String(), model.CodeQuoteStale))
+	_, err = h.tradePass(h.refusal(h.closes()[2].CommandID, acctA.String(), order1.String(), wire.CodeQuoteStale))
 	require.NoError(t, err)
 	h.clock.advance(1 * time.Second)
 	_, err = h.quotePass(h.quote("EURUSD", "1.055", "1.0549"))
@@ -597,7 +598,7 @@ func TestReconcileReplacesTheViewAndReDecidesEverything(t *testing.T) {
 	// A position this process learned from an event that the database does not
 	// have: a place that was never durable, or an account an operator deleted.
 	h.view.AddPosition(acctB, state.Position{
-		OrderID: order2, Symbol: "EURUSD", Side: state.SideBuy, Amount: 10000,
+		OrderID: order2, Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 		Quote: decimal.RequireFromString("1.1"), Margin: decimal.RequireFromString("1100"),
 	})
 	require.Equal(t, 2, h.view.Count())
@@ -650,7 +651,7 @@ func TestReconcileReportsDriftWithoutActingOnIt(t *testing.T) {
 		}},
 		Orders: []repo.OrderRow{
 			{
-				OrderID: order1, AccountID: acctA, Symbol: "EURUSD", Side: state.SideBuy,
+				OrderID: order1, AccountID: acctA, Symbol: "EURUSD", Side: wire.SideBuy,
 				Amount: 10000, Quote: decimal.RequireFromString("1.1"),
 				Margin: decimal.RequireFromString("550"),
 			},
@@ -755,7 +756,7 @@ func TestQuoteBurstCoalescesAndLastWins(t *testing.T) {
 	require.Len(t, h.prod.batches, 1, "one pass, one evaluation, one burst")
 	require.Len(t, h.closes(), 1, "the newer price decided, not the older one")
 
-	q, ok := h.cache.Get("EURUSD", time.Second, h.clock.now())
+	q, ok := h.cache.Get("EURUSD")
 	require.True(t, ok)
 	require.Equal(t, "1.0550", q.Ask.StringFixed(4))
 }

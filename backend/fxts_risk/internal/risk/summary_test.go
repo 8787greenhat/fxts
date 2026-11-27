@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"fxts_risk/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
 
 	"github.com/stretchr/testify/require"
 )

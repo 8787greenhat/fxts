@@ -15,8 +15,9 @@ import (
 	"sort"
 	"time"
 
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/quote"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/state"
 )
 
@@ -38,9 +39,9 @@ const (
 // Verdict is one account's answer to "should anything of yours be closed?".
 type Verdict struct {
 	Account *state.Account
-	Level   model.Money
-	Equity  model.Money
-	Used    model.Money
+	Level   wire.Money
+	Equity  wire.Money
+	Used    wire.Money
 	// Breach is Level <= StopoutLevel, and meaningful only when Cause is empty:
 	// an Undecided account has no Level at all.
 	Breach bool
@@ -56,11 +57,11 @@ type Verdict struct {
 // (internal/repo/batch.go:556) rather than re-deriving it — pricing a close at the
 // other side of the book would make this engine's Level disagree with the credit
 // trading actually posts.
-func ClosePrice(side string, q model.Quote) model.Money {
-	if side == state.SideSell {
-		return q.Bid
+func ClosePrice(side string, q wire.Quote) wire.Money {
+	if side == wire.SideSell {
+		return q.Bid.Money
 	}
-	return q.Ask
+	return q.Ask.Money
 }
 
 // UnrealizedPnL is what a position would gain or lose if it closed now: the move
@@ -70,12 +71,12 @@ func ClosePrice(side string, q model.Quote) model.Money {
 // The margin is deliberately absent. It sits in quota, not in balance, so it is
 // neither part of Equity nor part of a PnL — that is the difference between Equity
 // and Quota, and getting it wrong would double-count the locked margin.
-func UnrealizedPnL(p state.Position, q model.Quote) model.Money {
+func UnrealizedPnL(p state.Position, q wire.Quote) wire.Money {
 	move := ClosePrice(p.Side, q).Sub(p.Quote)
-	if p.Side == state.SideSell {
+	if p.Side == wire.SideSell {
 		move = move.Neg()
 	}
-	return move.Mul(model.FromInt(p.Amount))
+	return move.Mul(wire.FromInt(p.Amount))
 }
 
 // Evaluate decides one account against the prices this process holds.
@@ -83,7 +84,7 @@ func UnrealizedPnL(p state.Position, q model.Quote) model.Money {
 // Division is DivRound at ten decimal places, the precision the money columns
 // store: an exact quotient of two decimals can be non-terminating, and a Level
 // that cannot divide would otherwise be a Level nobody can compare.
-func Evaluate(a *state.Account, cache *quote.Cache, maxAge time.Duration, stopout model.Money, now time.Time) Verdict {
+func Evaluate(a *state.Account, cache *quote.Cache, maxAge time.Duration, stopout wire.Money, now time.Time) Verdict {
 	v := Verdict{Account: a}
 
 	if !a.Known {
@@ -105,8 +106,8 @@ func Evaluate(a *state.Account, cache *quote.Cache, maxAge time.Duration, stopou
 	equity := a.Balance
 	missing := make([]string, 0, len(a.Positions))
 	for _, p := range sortedPositions(a) {
-		q, ok := cache.Get(p.Symbol, maxAge, now)
-		if !ok {
+		q, ok := cache.Get(p.Symbol)
+		if !ok || tooOld(q, maxAge, now) {
 			missing = append(missing, p.Symbol)
 			continue
 		}
@@ -126,6 +127,21 @@ func Evaluate(a *state.Account, cache *quote.Cache, maxAge time.Duration, stopou
 	v.Level = equity.DivRound(used, 10)
 	v.Breach = !v.Level.GreaterThan(stopout)
 	return v
+}
+
+// tooOld says a price this process is holding is too old to price a position with.
+//
+// The cache deliberately does not answer this: it returns the newest quote it has,
+// and how old is too old depends on what the price is for. Here the answer is
+// absolute — an out-of-date price makes the account Undecided, the same as having no
+// price at all, because deciding a liquidation against a price nobody can vouch for
+// closes a position on a number that may already be wrong. A maxAge of zero turns
+// the rule off, which is what a test that wants every held quote usable asks for.
+func tooOld(q wire.Quote, maxAge time.Duration, now time.Time) bool {
+	if maxAge <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, q.Timestamp)) > maxAge
 }
 
 // sortedPositions returns an account's positions in order_id order.

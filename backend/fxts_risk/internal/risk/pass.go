@@ -7,11 +7,20 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/logger"
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/quote"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
+
+	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/state"
 )
+
+// quoteMaxSkew is how far ahead of this process's own clock a quote may be
+// stamped and still be believed. It stays here rather than in the shared cache
+// because the cache takes the limit as a parameter — how far ahead is tolerable
+// depends on what the price decides, and for a risk engine an unrecoverable future
+// stamp is a price that can never be replaced, which is why one entry is dropped
+// instead of the batch it arrived in.
+const quoteMaxSkew = 5 * time.Second
 
 // pass is one evaluation: apply what arrived, decide the accounts it could have
 // moved, publish at most one burst, then answer every request that fed it.
@@ -22,30 +31,31 @@ import (
 func (e *Engine) pass(ctx context.Context, quoteReqs, tradeReqs []*request) {
 	start := e.now()
 
-	var batches []model.QuoteBatch
+	var batches []wire.QuoteBatch
 	for _, req := range quoteReqs {
 		for _, m := range req.job.Msgs {
-			b, err := model.ParseQuoteBatch(m.Value)
+			b, err := wire.ParseQuoteBatch(m.Value)
 			if err != nil {
 				// A malformed batch is the producer's mistake. Dropping it is
 				// the same thing trading does with one, and the next batch
-				// carries the same symbols.
+				// carries the same symbols. The contract refuses a batch with no
+				// usable quote in it, so a batch that parses here always carries
+				// at least one price.
+				metrics.DecodeFailures.Inc()
 				logger.L.Warn("quote batch refused", "topic", req.job.Topic,
 					"partition", req.job.Partition, "err", err)
-				continue
-			}
-			if len(b.Quotes) == 0 {
 				continue
 			}
 			batches = append(batches, b)
 		}
 	}
 
-	var events []model.Event
+	var events []wire.Event
 	for _, req := range tradeReqs {
 		for _, m := range req.job.Msgs {
-			evn, err := model.ParseEvent(m.Value)
+			evn, err := wire.ParseEvent(m.Value)
 			if err != nil {
+				metrics.DecodeFailures.Inc()
 				logger.L.Warn("event refused", "topic", req.job.Topic,
 					"partition", req.job.Partition, "err", err)
 				continue
@@ -104,8 +114,8 @@ var errStopping = errors.New("risk: shutting down, closes not published")
 // applyQuotes merges batches last-wins per symbol and installs them. Merging
 // before applying is what makes one burst decide once: applying three batches for
 // EURUSD in turn would rebuild the cache map three times to reach one price.
-func (e *Engine) applyQuotes(batches []model.QuoteBatch, now time.Time) (symbols []string, applied, discarded int) {
-	merged := make(map[string]model.Quote)
+func (e *Engine) applyQuotes(batches []wire.QuoteBatch, now time.Time) (symbols []string, applied, discarded int) {
+	merged := make(map[string]wire.Quote)
 	var newest int64
 	future := 0
 	for _, b := range batches {
@@ -114,7 +124,7 @@ func (e *Engine) applyQuotes(batches []model.QuoteBatch, now time.Time) (symbols
 			// than per batch: one producer with a broken clock must not be able to
 			// discard the valid prices in the same message, and an unreplacable
 			// quote would be a price that never moves.
-			if time.Unix(0, q.Timestamp).Sub(now) > quote.MaxSkew {
+			if time.Unix(0, q.Timestamp).Sub(now) > quoteMaxSkew {
 				future++
 				continue
 			}
@@ -129,15 +139,15 @@ func (e *Engine) applyQuotes(batches []model.QuoteBatch, now time.Time) (symbols
 	}
 	if future > 0 {
 		logger.L.Warn("quote entries stamped ahead of this process, dropped",
-			"entries", future, "skew_limit", quote.MaxSkew)
+			"entries", future, "skew_limit", quoteMaxSkew)
 	}
 	if len(merged) == 0 {
 		return nil, 0, 0
 	}
 
-	batch := model.QuoteBatch{
+	batch := wire.QuoteBatch{
 		Timestamp: newest,
-		Quotes:    make([]model.Quote, 0, len(merged)),
+		Quotes:    make([]wire.Quote, 0, len(merged)),
 	}
 	symbols = make([]string, 0, len(merged))
 	for _, q := range merged {
@@ -145,7 +155,7 @@ func (e *Engine) applyQuotes(batches []model.QuoteBatch, now time.Time) (symbols
 		symbols = append(symbols, q.Symbol)
 	}
 
-	applied, discarded, _ = e.cache.Apply(batch, now)
+	applied, discarded = e.cache.Apply(batch, quoteMaxSkew, now)
 	if discarded > 0 {
 		logger.L.Debug("quote entries discarded as not newer", "discarded", discarded)
 	}
@@ -154,19 +164,14 @@ func (e *Engine) applyQuotes(batches []model.QuoteBatch, now time.Time) (symbols
 }
 
 // applyEvents applies fx.trades events and returns the accounts they moved.
-func (e *Engine) applyEvents(events []model.Event) []*state.Account {
+func (e *Engine) applyEvents(events []wire.Event) []*state.Account {
 	touched := make(map[uuid.UUID]*state.Account)
 	for _, evn := range events {
-		if evn.AccountID == "" {
+		id, ok := evn.Account()
+		if !ok {
 			// Trading omits account_id when it could not read the payload at
 			// all. There is no account to move, and the zero UUID would name
 			// one that exists.
-			continue
-		}
-		id, err := uuid.Parse(evn.AccountID)
-		if err != nil {
-			logger.L.Warn("event account_id is not a uuid",
-				"account_id", evn.AccountID, "command_id", evn.CommandID)
 			continue
 		}
 		if !e.view.Applied(evn.CommandID, evn.Timestamp) {
@@ -175,41 +180,45 @@ func (e *Engine) applyEvents(events []model.Event) []*state.Account {
 			continue
 		}
 
-		switch evn.CommandType {
-		case model.CommandPlaceOrder:
-			if evn.Status != model.StatusOK {
+		switch wire.CommandType(evn.CommandType) {
+		case wire.PlaceOrder:
+			if evn.Status != wire.StatusOK {
 				continue
 			}
-			d, err := evn.PlaceData()
+			d, err := evn.PlaceOrderData()
 			if err != nil {
+				metrics.DecodeFailures.Inc()
 				logger.L.Warn("PLACE_ORDER event data refused", "err", err)
 				continue
 			}
 			orderID, err := uuid.Parse(d.OrderID)
 			if err != nil {
+				metrics.DecodeFailures.Inc()
 				logger.L.Warn("PLACE_ORDER event order_id is not a uuid", "err", err)
 				continue
 			}
 			e.view.AddPosition(id, state.Position{
 				OrderID: orderID, Symbol: d.Symbol, Side: d.Side,
-				Amount: d.Amount, Quote: d.OrderQuote, Margin: d.Margin,
+				Amount: d.Amount, Quote: d.OrderQuote.Money, Margin: d.Margin.Money,
 			})
 			touched[id] = e.view.AccountOrNil(id)
 
-		case model.CommandCloseOrder, model.CommandForceClose:
-			if evn.Status == model.StatusOK {
+		case wire.CloseOrder, wire.ForceClose:
+			if evn.Status == wire.StatusOK {
 				d, err := evn.CloseData()
 				if err != nil {
+					metrics.DecodeFailures.Inc()
 					logger.L.Warn("close event data refused", "err", err)
 					continue
 				}
 				orderID, err := uuid.Parse(d.OrderID)
 				if err != nil {
+					metrics.DecodeFailures.Inc()
 					logger.L.Warn("close event order_id is not a uuid",
 						"order_id", d.OrderID, "command_id", evn.CommandID)
 					continue
 				}
-				e.view.ClosePosition(id, orderID, d.BalanceChange)
+				e.view.ClosePosition(id, orderID, d.BalanceChange.Money)
 				delete(e.byCommand, evn.CommandID)
 				touched[id] = e.view.AccountOrNil(id)
 				continue
@@ -218,20 +227,21 @@ func (e *Engine) applyEvents(events []model.Event) []*state.Account {
 			// never published is somebody else's close being refused.
 			e.refusal(evn, id)
 
-		case model.CommandCreateAccount, model.CommandUpdateBalance:
-			if evn.Status != model.StatusOK {
+		case wire.CreateAccount, wire.UpdateBalance:
+			if evn.Status != wire.StatusOK {
 				continue
 			}
 			d, err := evn.AccountData()
 			if err != nil {
+				metrics.DecodeFailures.Inc()
 				logger.L.Warn("account event data refused", "err", err)
 				continue
 			}
-			e.view.AddAccount(id, d.BalanceAfter, d.QuotaAfter, "")
+			e.view.AddAccount(id, d.BalanceAfter.Money, d.QuotaAfter.Money, "")
 			touched[id] = e.view.AccountOrNil(id)
 
-		case model.CommandDeleteAccount:
-			if evn.Status != model.StatusOK {
+		case wire.DeleteAccount:
+			if evn.Status != wire.StatusOK {
 				continue
 			}
 			// The positions went with it, and the claim with them.

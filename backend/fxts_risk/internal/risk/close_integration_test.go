@@ -4,7 +4,6 @@ package risk
 
 import (
 	"context"
-	"os"
 	"sort"
 	"testing"
 	"time"
@@ -13,10 +12,13 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
-	"fxts_risk/internal/broker"
-	"fxts_risk/internal/broker/kafka"
-	"fxts_risk/internal/broker/pulsar"
-	"fxts_risk/internal/model"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts_common/itest"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/repo"
 )
 
@@ -37,12 +39,11 @@ import (
 // transport. It defaults to kafka because that is the profile trading's plain
 // `compose up` runs. A test that always talked Kafka would instead read a topic nobody
 // is consuming while a trading on Pulsar never saw the command at all.
-const (
-	defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
-	defaultTestBrokers     = "127.0.0.1:9092"
-	defaultTestPulsarURL   = "pulsar://127.0.0.1:6650"
-	defaultTestPulsarAdmin = "http://127.0.0.1:8082"
-)
+//
+// The endpoints and topic names come from fxts_common's itest, which defaults to the
+// ports trading's compose publishes. The DSN does not: this service reads trading's
+// database as its own read-only role, and no other repository's test needs that name.
+const defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
 
 // transport is the broker-specific part of this loop: how the topics are checked, how
 // a command is published, and how the answer is read back. The assertions after it are
@@ -67,17 +68,15 @@ type transport struct {
 
 func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp transport) {
 	t.Helper()
-	if os.Getenv("INTEGRATION") != "1" {
-		t.Skip("set INTEGRATION=1 to run against a live stack; this test closes a real position")
-	}
+	itest.Require(t)
 
-	dbURL = envOr("TEST_DATABASE_URL", defaultTestDatabaseURL)
-	tradesTopic = envOr("TOPIC_TRADES", "fx.trades")
-	ordersTopic = envOr("TOPIC_ORDERS", "fx.orders")
+	dbURL = env.String("TEST_DATABASE_URL", defaultTestDatabaseURL)
+	tradesTopic = itest.Topic(t, "TOPIC_TRADES", wire.TopicTrades)
+	ordersTopic = itest.Topic(t, "TOPIC_ORDERS", wire.TopicOrders)
 
-	switch kind := envOr("MQ_KIND", "kafka"); kind {
+	switch kind := env.String("MQ_KIND", "kafka"); kind {
 	case "kafka":
-		brokers := splitBrokers(envOr("KAFKA_BROKERS", defaultTestBrokers))
+		brokers := itest.Brokers(t)
 		tp = transport{
 			kind: "kafka",
 			gate: func(ctx context.Context, topics []string) (*broker.Topics, error) {
@@ -99,8 +98,7 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 		}
 
 	case "pulsar":
-		url := envOr("PULSAR_URL", defaultTestPulsarURL)
-		adminURL := envOr("PULSAR_ADMIN_URL", defaultTestPulsarAdmin)
+		url, adminURL := itest.Pulsar(t)
 		tp = transport{
 			kind: "pulsar",
 			gate: func(ctx context.Context, topics []string) (*broker.Topics, error) {
@@ -146,33 +144,6 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 	return dbURL, tradesTopic, ordersTopic, tp
 }
 
-func envOr(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func splitBrokers(s string) []string {
-	out := []string{}
-	for len(s) > 0 {
-		i := -1
-		for j := 0; j < len(s); j++ {
-			if s[j] == ',' {
-				i = j
-				break
-			}
-		}
-		if i < 0 {
-			out = append(out, s)
-			return out
-		}
-		out = append(out, s[:i])
-		s = s[i+1:]
-	}
-	return out
-}
-
 // openOrders sorts a snapshot's positions by order_id, so a test run picks the same
 // position whenever the database has not changed underneath it.
 func openOrders(snap repo.Snapshot) []repo.OrderRow {
@@ -184,7 +155,7 @@ func openOrders(snap repo.Snapshot) []repo.OrderRow {
 func TestForceCloseEndToEnd(t *testing.T) {
 	dbURL, tradesTopic, ordersTopic, tp := requireStack(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := itest.Deadline(t, 2*time.Minute)
 	defer cancel()
 
 	verified, err := tp.gate(ctx, []string{ordersTopic, tradesTopic})
@@ -208,11 +179,11 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	// The answer is what proves the loop, so the reader joins before the command is
 	// sent: a cursor starting at the end of the topic cannot see a reply that arrived
 	// before it subscribed.
-	answers := make(chan model.Event, 32)
+	answers := make(chan wire.Event, 32)
 	// A throwaway cursor, named for this run: this test is not the service's trade
 	// consumer, and on Pulsar a subscription name is the broker's, so a name reused
 	// across runs would inherit where an earlier run stopped.
-	cons, err := tp.newReader(ctx, tradesTopic, "fxts-risk-e2e-"+uuid.NewV7().String(), verified)
+	cons, err := tp.newReader(ctx, tradesTopic, itest.Name("fxts-risk-e2e"), verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cons.Close()) }()
 
@@ -221,7 +192,7 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	go func() {
 		_ = cons.Start(runCtx, func(_ context.Context, job broker.Job) error {
 			for _, m := range job.Msgs {
-				evn, err := model.ParseEvent(m.Value)
+				evn, err := wire.ParseEvent(m.Value)
 				if err != nil {
 					continue
 				}
@@ -240,27 +211,21 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	// Give the reader time to join and reach the end of the topic before producing.
 	time.Sleep(2 * time.Second)
 
-	commandID := uuid.NewV7()
-	closeID := uuid.NewV7()
-	value := model.ClosePayload{
-		CommandID: commandID, AccountID: target.AccountID, CloseID: closeID, OrderID: target.OrderID,
-	}.Marshal()
+	// Built by the same function the engine builds its burst with, so what this test
+	// sends is what the service sends — hand-rolled JSON here would prove the engine
+	// against a message it never produces.
+	commandID, msg, err := closeCommand(ordersTopic, target.AccountID, target.OrderID, uuid.NewV7())
+	require.NoError(t, err)
 
 	prod, err := tp.newProducer(verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 
-	msg := broker.Message{
-		Topic:   ordersTopic,
-		Key:     target.AccountID.String(),
-		Value:   value,
-		Headers: map[string]string{"source": model.SourceRiskEngine},
-	}
 	require.NoError(t, prod.Produce(ctx, []broker.Message{msg}))
 	t.Logf("asking trading to close order %s (%s %s) on account %s",
 		target.OrderID, target.Side, target.Symbol, target.AccountID)
 
-	var answer model.Event
+	var answer wire.Event
 	deadline := time.After(30 * time.Second)
 	for answer.CommandID != commandID {
 		select {
@@ -274,14 +239,16 @@ func TestForceCloseEndToEnd(t *testing.T) {
 		}
 	}
 
-	require.Equal(t, model.CommandForceClose, answer.CommandType,
+	require.Equal(t, wire.ForceClose, answer.CommandType,
 		"trading answers the command that was sent, under the name it was sent as")
-	require.Equal(t, model.SourceRiskEngine, answer.Source,
+	require.Equal(t, wire.SourceRiskEngine, answer.Source,
 		"the source is what records why the position was closed")
-	require.NotEqual(t, uuid.Nil().String(), answer.AccountID,
-		"an OK event names the account it moved")
+	closed, ok := answer.Account()
+	require.True(t, ok, "an OK event names the account it moved")
+	require.Equal(t, target.AccountID, closed,
+		"the event moved the account the command named")
 
-	if answer.Status != model.StatusOK {
+	if answer.Status != wire.StatusOK {
 		t.Fatalf("trading refused with %s: %s", answer.Code(), answer.Error)
 	}
 
@@ -291,7 +258,7 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	require.Equal(t, target.Symbol, data.Symbol)
 	require.True(t, data.CloseQuote.IsPositive(), "a close is priced, never at zero")
 
-	change := data.BalanceChange
+	change := data.BalanceChange.Money
 	if !change.IsZero() {
 		require.True(t, change.Equal(decimal.RequireFromString(change.String())),
 			"the delta survives as the exact decimal trading wrote")

@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"fxts_risk/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
+
 	"fxts_risk/internal/repo"
 )
 

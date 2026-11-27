@@ -20,8 +20,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"fxts_risk/internal/model"
+	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // ReadTimeout bounds one snapshot read. It is generous compared to the query's
@@ -103,8 +103,8 @@ func viewList(views []string) string {
 // the invariant check on reconcile.
 type AccountRow struct {
 	AccountID uuid.UUID
-	Balance   model.Money
-	Quota     model.Money
+	Balance   wire.Money
+	Quota     wire.Money
 	Status    string
 }
 
@@ -116,8 +116,8 @@ type OrderRow struct {
 	Symbol    string
 	Side      string
 	Amount    int64
-	Quote     model.Money
-	Margin    model.Money
+	Quote     wire.Money
+	Margin    wire.Money
 }
 
 // Snapshot is the whole book at one instant: every account regardless of status,
@@ -160,18 +160,18 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 			accounts.Close()
 			return snap, fmt.Errorf("repo: scan account: %w", err)
 		}
-		b, err := model.FromNumeric(balance)
+		b, err := wire.FromNumeric(balance)
 		if err != nil {
 			accounts.Close()
-			return snap, fmt.Errorf("repo: account %s balance: %w", uuidOf(id), err)
+			return snap, fmt.Errorf("repo: account %s balance: %w", idOf(id), err)
 		}
-		q, err := model.FromNumeric(quota)
+		q, err := wire.FromNumeric(quota)
 		if err != nil {
 			accounts.Close()
-			return snap, fmt.Errorf("repo: account %s quota: %w", uuidOf(id), err)
+			return snap, fmt.Errorf("repo: account %s quota: %w", idOf(id), err)
 		}
 		snap.Accounts = append(snap.Accounts, AccountRow{
-			AccountID: uuidOf(id), Balance: b, Quota: q, Status: status,
+			AccountID: idOf(id), Balance: b, Quota: q, Status: status,
 		})
 	}
 	accounts.Close()
@@ -200,18 +200,18 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 			orders.Close()
 			return snap, fmt.Errorf("repo: scan order: %w", err)
 		}
-		q, err := model.FromNumeric(quote)
+		q, err := wire.FromNumeric(quote)
 		if err != nil {
 			orders.Close()
-			return snap, fmt.Errorf("repo: order %s quote: %w", uuidOf(orderID), err)
+			return snap, fmt.Errorf("repo: order %s quote: %w", idOf(orderID), err)
 		}
-		m, err := model.FromNumeric(margin)
+		m, err := wire.FromNumeric(margin)
 		if err != nil {
 			orders.Close()
-			return snap, fmt.Errorf("repo: order %s margin: %w", uuidOf(orderID), err)
+			return snap, fmt.Errorf("repo: order %s margin: %w", idOf(orderID), err)
 		}
 		snap.Orders = append(snap.Orders, OrderRow{
-			OrderID: uuidOf(orderID), AccountID: uuidOf(accountID),
+			OrderID: idOf(orderID), AccountID: idOf(accountID),
 			Symbol: symbol, Side: side, Amount: amount, Quote: q, Margin: m,
 		})
 	}
@@ -226,6 +226,7 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 	return snap, nil
 }
 
-// uuidOf reads an id back. Every id column read here is NOT NULL, so there is no
-// NULL case to handle.
-func uuidOf(u pgtype.UUID) uuid.UUID { return uuid.UUID(u.Bytes) }
+// idOf reads an id back. Every id column selected here is NOT NULL, so a NULL is
+// a view that contradicts its own schema, which pguuid says loudly rather than
+// turning into the zero id of an account nobody owns.
+func idOf(v pgtype.UUID) uuid.UUID { return pguuid.MustFrom(v) }

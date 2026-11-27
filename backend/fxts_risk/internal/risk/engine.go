@@ -22,9 +22,10 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/broker"
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/quote"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/state"
 )
@@ -33,7 +34,7 @@ import (
 // a test can decide what a breach is and when a quote goes stale.
 type Config struct {
 	// StopoutLevel is the Margin Level at or below which positions are closed.
-	StopoutLevel model.Money
+	StopoutLevel wire.Money
 	// QuoteMaxAge is how old a held price may be and still decide.
 	QuoteMaxAge time.Duration
 	// SyncInterval is how often the view is reconciled and re-decided whole.
@@ -83,7 +84,7 @@ type Engine struct {
 
 	// logged is the last Level reported per breached account, so a breach that
 	// persists across passes is not written again.
-	logged map[uuid.UUID]model.Money
+	logged map[uuid.UUID]wire.Money
 
 	// lastSummary is when the last INFO pass line was written. A pass with
 	// nothing to say stays quiet, so this is what proves the loop is still
@@ -153,7 +154,7 @@ func New(cfg Config, view *state.View, cache *quote.Cache, prod broker.Producer,
 		snapshots: make(chan snapshotResult, 1),
 		trigger:   make(chan struct{}, 1),
 		byCommand: make(map[uuid.UUID]uuid.UUID),
-		logged:    make(map[uuid.UUID]model.Money),
+		logged:    make(map[uuid.UUID]wire.Money),
 	}
 	e.stats.Store(&Stats{})
 	return e

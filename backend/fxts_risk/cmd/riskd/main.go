@@ -2,12 +2,14 @@
 // open positions from fx.quotes, and publishes FORCE_CLOSE to fx.orders for
 // accounts at or below the stop-out level.
 //
-// Startup is a gate, not a readiness report (docs/adr/0005). The broker must be
-// reachable, the three topics must already exist, the database must answer, the
-// role must have its grants, and the first snapshot must load. Each of those is a
-// thing this process cannot do without, so failing one exits with a message an
-// operator can act on rather than starting a process that looks healthy while
-// watching nothing.
+// Startup is a gate (docs/adr/0005). The broker must be reachable, the three topics
+// must already exist, the database must answer, the role must have its grants, and
+// the first snapshot must load. Each of those is a thing this process cannot do
+// without, so failing one exits with a message an operator can act on rather than
+// starting a process that looks healthy while watching nothing. What changed since
+// that decision is that there is also a readiness signal: /readyz answers once the
+// gate has been passed and this process is watching the book (docs/adr/0008), which
+// reports the fact the gate enforces rather than weakening it.
 package main
 
 import (
@@ -16,19 +18,21 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	runtimedebug "runtime/debug" // aliased: internal/debug is the package this process serves
+	runtimedebug "runtime/debug" // aliased: debug is fxts_common's operational package
 	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
-	"fxts_risk/internal/broker"
-	"fxts_risk/internal/broker/kafka"
-	"fxts_risk/internal/broker/pulsar"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts_common/debug"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/quote"
+
 	"fxts_risk/internal/config"
-	"fxts_risk/internal/debug"
-	"fxts_risk/internal/logger"
-	"fxts_risk/internal/quote"
+	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/risk"
 	"fxts_risk/internal/state"
@@ -85,33 +89,33 @@ func (c *consumers) lag() map[string]int64 {
 // consumers are built with, so nothing in this process can touch a name that was
 // not checked here.
 func brokerGate(ctx context.Context, topics []string) (*broker.Topics, error) {
-	switch config.BrokerKind {
-	case config.BrokerKafka:
-		return kafka.Gate(ctx, config.KafkaBrokers, topics)
-	case config.BrokerPulsar:
-		return pulsar.Gate(ctx, config.PulsarAdminURL, topics)
+	switch {
+	case config.Platform.IsKafka():
+		return kafka.Gate(ctx, config.Platform.KafkaBrokers, topics)
+	case config.Platform.IsPulsar():
+		return pulsar.Gate(ctx, config.Platform.PulsarAdminURL, topics)
 	}
-	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
 }
 
 // newProducer connects the broker this process publishes FORCE_CLOSE to. It can
 // publish only to what the gate verified.
 func newProducer(verified *broker.Topics) (broker.Producer, error) {
-	switch config.BrokerKind {
-	case config.BrokerKafka:
-		p, err := kafka.NewProducer(config.KafkaBrokers, verified)
+	switch {
+	case config.Platform.IsKafka():
+		p, err := kafka.NewProducer(config.Platform.KafkaBrokers, verified)
 		if err != nil {
 			return nil, fmt.Errorf("riskd: producer: %w", err)
 		}
 		return p, nil
-	case config.BrokerPulsar:
-		p, err := pulsar.NewProducer(config.PulsarURL, verified)
+	case config.Platform.IsPulsar():
+		p, err := pulsar.NewProducer(config.Platform.PulsarURL, verified)
 		if err != nil {
 			return nil, fmt.Errorf("riskd: producer: %w", err)
 		}
 		return p, nil
 	}
-	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
 }
 
 // newConsumers builds the two subscriptions for the transport MQ_KIND names. The
@@ -120,10 +124,10 @@ func newProducer(verified *broker.Topics) (broker.Producer, error) {
 // read whole by this instance, and fx.trades is read once. Both subscribe only
 // what the gate verified.
 func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, error) {
-	switch config.BrokerKind {
-	case config.BrokerKafka:
+	switch {
+	case config.Platform.IsKafka():
 		quotes, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers:  config.KafkaBrokers,
+			Brokers:  config.Platform.KafkaBrokers,
 			Group:    config.GroupQuotes,
 			Topics:   []string{config.TopicQuotes},
 			Verified: verified,
@@ -136,7 +140,7 @@ func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, err
 			return nil, fmt.Errorf("riskd: quote consumer: %w", err)
 		}
 		trades, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers:  config.KafkaBrokers,
+			Brokers:  config.Platform.KafkaBrokers,
 			Group:    config.GroupTrades,
 			Topics:   []string{config.TopicTrades},
 			Verified: verified,
@@ -154,10 +158,10 @@ func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, err
 		}
 		return &consumers{quotes: quotes, trades: trades}, nil
 
-	case config.BrokerPulsar:
+	case config.Platform.IsPulsar():
 		quotes, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
-			URL:      config.PulsarURL,
-			AdminURL: config.PulsarAdminURL,
+			URL:      config.Platform.PulsarURL,
+			AdminURL: config.Platform.PulsarAdminURL,
 			Topic:    config.TopicQuotes,
 			Verified: verified,
 			// A subscription name only this instance uses is how broadcast works on
@@ -171,8 +175,8 @@ func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, err
 			return nil, fmt.Errorf("riskd: quote consumer: %w", err)
 		}
 		trades, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
-			URL:          config.PulsarURL,
-			AdminURL:     config.PulsarAdminURL,
+			URL:          config.Platform.PulsarURL,
+			AdminURL:     config.Platform.PulsarAdminURL,
 			Topic:        config.TopicTrades,
 			Verified:     verified,
 			Subscription: config.GroupTrades,
@@ -190,7 +194,7 @@ func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, err
 		}
 		return &consumers{quotes: quotes, trades: trades}, nil
 	}
-	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
 }
 
 func main() {
@@ -246,7 +250,7 @@ func run() error {
 	}
 	drift := view.Replace(snap)
 	if len(drift) > 0 {
-		debug.StateDrift.Add(float64(len(drift)))
+		metrics.StateDrift.Add(float64(len(drift)))
 		logger.L.Warn("quota does not match balance minus used margin at startup",
 			"accounts", len(drift))
 	}
@@ -279,14 +283,20 @@ func run() error {
 	// not leave a process liquidating accounts on its way out.
 	context.AfterFunc(ctx, engine.StopQueued)
 
-	srv := debug.New(config.Host, config.Port)
-	go debug.Observe(ctx, 5*time.Second, func() { engine.ObserveMetrics(engine.Now()) })
+	srv := debug.New(config.Platform.Host, config.Platform.DebugPort, metrics.Registry)
+	go debug.Observe(ctx, metricsInterval, func() { engine.ObserveMetrics(engine.Now()) })
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return srv.Serve(gctx, 3*time.Second) })
 	g.Go(func() error { return engine.Run(gctx) })
 	g.Go(func() error { return cons.quotes.Start(gctx, engine.QuoteHandler) })
 	g.Go(func() error { return cons.trades.Start(gctx, engine.TradeHandler) })
+
+	// Ready is set once everything this process needs is running: the gate has
+	// verified the topics, the view holds the first snapshot, and the consumers and
+	// the loop have been started. /healthz answers for a process that is running;
+	// this says the process is watching the book (docs/adr/0008).
+	debug.SetReady(true)
 
 	err = g.Wait()
 	if errors.Is(err, context.Canceled) {
@@ -297,6 +307,11 @@ func run() error {
 	}
 	return err
 }
+
+// metricsInterval is how often the gauges that nothing else reports are refreshed:
+// queue depth, pending closes, consumer lag. The pass itself sets what a pass
+// knows; this is what keeps those numbers moving when no pass is happening.
+const metricsInterval = 5 * time.Second
 
 // pingDatabase retries the first ping so a database container still coming up is a
 // wait rather than a crash. It gives up with the last error, which names the URL's

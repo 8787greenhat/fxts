@@ -6,10 +6,11 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/broker"
-	"fxts_risk/internal/debug"
-	"fxts_risk/internal/logger"
-	"fxts_risk/internal/model"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
+
+	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/state"
 )
 
@@ -59,26 +60,20 @@ func (e *Engine) plan(verdicts []Verdict, now time.Time) []Planned {
 			if !ok {
 				continue
 			}
-			commandID := uuid.NewV7()
+			id, msg, err := closeCommand(e.cfg.TopicOrders, v.Account.ID, p.OrderID, pend.CloseID)
+			if err != nil {
+				// Four UUIDs and a known source cannot fail to encode. If it ever
+				// did, releasing the claim is the honest answer: nothing was asked
+				// for, so the position is left to be decided again rather than held
+				// claimed against a command that was never sent.
+				e.view.Release(p.OrderID)
+				logger.L.Error("force close could not be encoded, position left for the next pass",
+					"account_id", v.Account.ID, "order_id", p.OrderID, "err", err)
+				continue
+			}
 			out = append(out, Planned{
-				Account:   v.Account.ID,
-				Order:     p.OrderID,
-				CloseID:   pend.CloseID,
-				CommandID: commandID,
-				Message: broker.Message{
-					Topic: e.cfg.TopicOrders,
-					Key:   accountKey(v.Account.ID),
-					Value: model.ClosePayload{
-						CommandID: commandID,
-						AccountID: v.Account.ID,
-						CloseID:   pend.CloseID,
-						OrderID:   p.OrderID,
-					}.Marshal(),
-					// The source is in the envelope, which is what trading honors.
-					// The header is here so a consumer of fx.orders can filter this
-					// service's commands without decoding the payload.
-					Headers: map[string]string{"source": model.SourceRiskEngine},
-				},
+				Account: v.Account.ID, Order: p.OrderID, CloseID: pend.CloseID,
+				CommandID: id, Message: msg,
 			})
 			orders = append(orders, p.OrderID)
 		}
@@ -86,6 +81,39 @@ func (e *Engine) plan(verdicts []Verdict, now time.Time) []Planned {
 		e.reportBreach(v, orders, now)
 	}
 	return out
+}
+
+// closeCommand builds one FORCE_CLOSE message on the contract's own envelope: the
+// payload that names the position it ends, with no owner claimed (fxts_common's
+// wire.UserUnknown — this service never reads the gateway's binding), stamped now
+// rather than when the breach was first seen so a retry is aged by trading against
+// the attempt and not against the pass that noticed it.
+//
+// The command_id it returns is the one in the envelope: trading answers on
+// command_id, which is how a later refusal finds the position this asked to close.
+// The source header is not authorization — trading honors the envelope's source —
+// it is there so a consumer of fx.orders can filter this service's commands without
+// decoding a payload.
+func closeCommand(topic string, accountID, orderID, closeID uuid.UUID) (uuid.UUID, broker.Message, error) {
+	cmd, err := wire.NewCommand(wire.ForceClose, wire.SourceRiskEngine, wire.CloseOrderPayload{
+		UserID:    wire.UserUnknown,
+		AccountID: accountID,
+		CloseID:   closeID,
+		OrderID:   orderID,
+	})
+	if err != nil {
+		return uuid.UUID{}, broker.Message{}, err
+	}
+	value, err := cmd.Marshal()
+	if err != nil {
+		return uuid.UUID{}, broker.Message{}, err
+	}
+	return cmd.CommandID, broker.Message{
+		Topic:   topic,
+		Key:     accountKey(accountID),
+		Value:   value,
+		Headers: map[string]string{"source": wire.SourceRiskEngine},
+	}, nil
 }
 
 // claim returns the close request to use for an order, or false when this pass must
@@ -112,7 +140,7 @@ func (e *Engine) claim(accountID, orderID uuid.UUID, now time.Time) (*state.Pend
 	if p.Attempts >= e.cfg.CloseMaxAttempts {
 		p.Exhausted = true
 		p.Next = now.Add(e.cfg.ClosePendingTTL)
-		debug.CloseAttemptsExhausted.Inc()
+		metrics.CloseAttemptsExhausted.Inc()
 		logger.L.Warn("close attempts exhausted, holding before a fresh close_id",
 			"account_id", accountID, "order_id", orderID, "close_id", p.CloseID,
 			"attempts", p.Attempts, "last_refusal", string(p.Refused),
@@ -168,7 +196,7 @@ func (e *Engine) publish(ctx context.Context, planned []Planned, now time.Time) 
 		// The claims keep their attempt counts untouched: nothing was sent, so
 		// nothing was tried. The offsets stay uncommitted and the same decision
 		// is made again from the same state.
-		debug.SyncFailures.Inc()
+		metrics.SyncFailures.Inc()
 		logger.L.Error("close burst not published, records left uncommitted",
 			"closes", len(planned), "err", err)
 		return err
@@ -185,7 +213,7 @@ func (e *Engine) publish(ctx context.Context, planned []Planned, now time.Time) 
 		p.Next = now.Add(e.cfg.ClosePendingTTL)
 		e.byCommand[pl.CommandID] = pl.Order
 	}
-	debug.ClosePublished.Add(float64(len(planned)))
+	metrics.ClosePublished.Add(float64(len(planned)))
 	logger.L.Info("close burst published", "closes", len(planned), "topic", e.cfg.TopicOrders)
 	return nil
 }
@@ -196,7 +224,7 @@ func (e *Engine) publish(ctx context.Context, planned []Planned, now time.Time) 
 // pass retries the same close_id promptly. A permanent one means trading knows
 // something about that order this process does not — it is closed, or its account
 // is gone — so the position leaves the view instead of being asked for forever.
-func (e *Engine) refusal(evn model.Event, accountID uuid.UUID) {
+func (e *Engine) refusal(evn wire.Event, accountID uuid.UUID) {
 	orderID, ok := e.byCommand[evn.CommandID]
 	if !ok {
 		// Not our command. Trading answers everybody's closes on the same topic.
@@ -205,7 +233,7 @@ func (e *Engine) refusal(evn model.Event, accountID uuid.UUID) {
 	delete(e.byCommand, evn.CommandID)
 
 	code := evn.Code()
-	debug.ObserveRefusal(code)
+	metrics.ObserveRefusal(code)
 	if code.ClockFault() {
 		// The counter says the number; this line says which order and which two
 		// clocks to compare, which is what makes it actionable.
@@ -230,8 +258,8 @@ func (e *Engine) refusal(evn model.Event, accountID uuid.UUID) {
 			"code", string(code), "account_id", accountID, "order_id", orderID,
 			"close_id", p.CloseID, "attempts", p.Attempts, "err", evn.Error)
 
-	case code == model.CodeOrderNotOpen || code == model.CodeOrderConflict ||
-		code == model.CodeAccountNotFound || code == model.CodeAccountDeleted:
+	case code == wire.CodeOrderNotOpen || code == wire.CodeOrderConflict ||
+		code == wire.CodeAccountNotFound || code == wire.CodeAccountDeleted:
 		// Trading is right about this order and we are not. Keeping it would mean
 		// deciding a stop-out against a position that is already gone.
 		e.view.DropPosition(accountID, orderID)
@@ -294,12 +322,12 @@ func (e *Engine) report(verdicts []Verdict, planned []Planned, publishErr error,
 		reason = "nothing moved"
 	}
 
-	debug.AccountsCached.Set(float64(e.view.Count()))
-	debug.AccountsEvaluated.Set(float64(evaluated))
-	debug.AccountsUnpriced.Set(float64(unpriced))
-	debug.AccountsBelowThreshold.Set(float64(below))
-	debug.ClosePending.Set(float64(e.view.PendingCount()))
-	debug.EvaluateDuration.Observe(took.Seconds())
+	metrics.AccountsCached.Set(float64(e.view.Count()))
+	metrics.AccountsEvaluated.Set(float64(evaluated))
+	metrics.AccountsUnpriced.Set(float64(unpriced))
+	metrics.AccountsBelowThreshold.Set(float64(below))
+	metrics.ClosePending.Set(float64(e.view.PendingCount()))
+	metrics.EvaluateDuration.Observe(took.Seconds())
 
 	e.stats.Store(&Stats{
 		Accounts:        e.view.Count(),

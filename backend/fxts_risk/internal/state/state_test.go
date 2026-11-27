@@ -5,6 +5,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/repo"
 
 	"github.com/shopspring/decimal"
@@ -41,8 +43,8 @@ func TestReplaceInstallsTheBook(t *testing.T) {
 			{AccountID: acct2, Balance: money("200"), Quota: money("200"), Status: "DELETED"},
 		},
 		Orders: []repo.OrderRow{
-			position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("550")),
-			position(acct1, orderB, "GBPUSD", SideSell, 5000, money("1.3"), money("650")),
+			position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("550")),
+			position(acct1, orderB, "GBPUSD", wire.SideSell, 5000, money("1.3"), money("650")),
 		},
 	})
 	require.Empty(t, drift, "quota 450 is balance 1650 minus margin 1200")
@@ -78,7 +80,7 @@ func TestReplaceReportsDriftWithoutRepairingIt(t *testing.T) {
 			// quota says 900 where balance minus the locked margin says 450.
 			{AccountID: acct1, Balance: money("1000"), Quota: money("900"), Status: "ACTIVE"},
 		},
-		Orders: []repo.OrderRow{position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("550"))},
+		Orders: []repo.OrderRow{position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("550"))},
 	})
 	require.Len(t, drift, 1, "the account with nothing open satisfies the invariant")
 	require.Equal(t, acct1, drift[0].Account, "sorted by account_id")
@@ -100,8 +102,8 @@ func TestReplaceRemovesGoneRowsAndKeepsLiveClaims(t *testing.T) {
 	v.Replace(repo.Snapshot{
 		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("1000"), Quota: money("0"), Status: "ACTIVE"}},
 		Orders: []repo.OrderRow{
-			position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
-			position(acct1, orderB, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderB, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
 		},
 	})
 	v.Claim(acct1, orderA, time.Now())
@@ -114,7 +116,7 @@ func TestReplaceRemovesGoneRowsAndKeepsLiveClaims(t *testing.T) {
 			{AccountID: acct1, Balance: money("1000"), Quota: money("500"), Status: "ACTIVE"},
 			{AccountID: acct2, Balance: money("10"), Quota: money("10"), Status: "ACTIVE"},
 		},
-		Orders: []repo.OrderRow{position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500"))},
+		Orders: []repo.OrderRow{position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500"))},
 	})
 
 	require.Equal(t, 2, v.Count())
@@ -139,7 +141,7 @@ func TestReplaceDropsAnOrphanOrder(t *testing.T) {
 	v := New()
 	v.Replace(repo.Snapshot{
 		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("1000"), Quota: money("1000"), Status: "ACTIVE"}},
-		Orders:   []repo.OrderRow{position(acct2, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500"))},
+		Orders:   []repo.OrderRow{position(acct2, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500"))},
 	})
 	require.Equal(t, 1, v.Count())
 	require.Empty(t, v.ForSymbols([]string{"EURUSD"}), "the index carries no account that cannot be decided")
@@ -166,7 +168,7 @@ func TestAppliedDeduplicatesAndLastWins(t *testing.T) {
 func TestAddPositionCreatesAnUnknownAccount(t *testing.T) {
 	v := New()
 	v.AddPosition(acct1, Position{
-		OrderID: orderA, Symbol: "EURUSD", Side: SideBuy, Amount: 10000,
+		OrderID: orderA, Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 		Quote: money("1.1"), Margin: money("550"),
 	})
 
@@ -189,7 +191,7 @@ func TestAddPositionCreatesAnUnknownAccount(t *testing.T) {
 	// A second place for the same order_id replaces the row rather than adding a
 	// position, so a redelivered event cannot double the book.
 	v.AddPosition(acct1, Position{
-		OrderID: orderA, Symbol: "EURUSD", Side: SideBuy, Amount: 20000,
+		OrderID: orderA, Symbol: "EURUSD", Side: wire.SideBuy, Amount: 20000,
 		Quote: money("1.2"), Margin: money("1100"),
 	})
 	a, _ = v.Account(acct1)
@@ -205,8 +207,8 @@ func TestClosePositionCreditsTheDeltaAndReleasesTheClaim(t *testing.T) {
 	v.Replace(repo.Snapshot{
 		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("1000"), Quota: money("0"), Status: "ACTIVE"}},
 		Orders: []repo.OrderRow{
-			position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
-			position(acct1, orderB, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderB, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
 		},
 	})
 	v.Claim(acct1, orderA, time.Now())
@@ -245,7 +247,7 @@ func TestClosePositionForAnUnknownOrderChangesNothing(t *testing.T) {
 func TestClosePositionOnAnUnknownAccountDoesNotCredit(t *testing.T) {
 	v := New()
 	v.AddPosition(acct1, Position{
-		OrderID: orderA, Symbol: "EURUSD", Side: SideBuy, Amount: 10000,
+		OrderID: orderA, Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 		Quote: money("1.1"), Margin: money("550"),
 	})
 	v.ClosePosition(acct1, orderA, money("500"))
@@ -263,7 +265,7 @@ func TestDropPositionForgetsTheOrderAndTheClaim(t *testing.T) {
 	v := New()
 	v.Replace(repo.Snapshot{
 		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("1000"), Quota: money("500"), Status: "ACTIVE"}},
-		Orders:   []repo.OrderRow{position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500"))},
+		Orders:   []repo.OrderRow{position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500"))},
 	})
 	v.Claim(acct1, orderA, time.Now())
 
@@ -285,8 +287,8 @@ func TestUnindexKeepsASymbolAnAccountStillHolds(t *testing.T) {
 	v.Replace(repo.Snapshot{
 		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("1000"), Quota: money("0"), Status: "ACTIVE"}},
 		Orders: []repo.OrderRow{
-			position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
-			position(acct1, orderB, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
+			position(acct1, orderB, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
 		},
 	})
 
@@ -307,8 +309,8 @@ func TestForgetAccountTakesItsPositionsAndClaims(t *testing.T) {
 			{AccountID: acct2, Balance: money("10"), Quota: money("10"), Status: "ACTIVE"},
 		},
 		Orders: []repo.OrderRow{
-			position(acct1, orderA, "EURUSD", SideBuy, 10000, money("1.1"), money("500")),
-			position(acct2, orderB, "EURUSD", SideBuy, 1000, money("1.1"), money("110")),
+			position(acct1, orderA, "EURUSD", wire.SideBuy, 10000, money("1.1"), money("500")),
+			position(acct2, orderB, "EURUSD", wire.SideBuy, 1000, money("1.1"), money("110")),
 		},
 	})
 	v.Claim(acct1, orderA, time.Now())

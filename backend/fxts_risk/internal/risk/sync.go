@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"time"
 
-	"fxts_risk/internal/debug"
-	"fxts_risk/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
+
+	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/state"
 )
 
@@ -28,7 +29,7 @@ const maxLoggedDrift = 20
 // missed and a position that opened while the consumer was rebalancing.
 func (e *Engine) applySnapshot(res snapshotResult) {
 	if res.err != nil {
-		debug.SyncFailures.Inc()
+		metrics.SyncFailures.Inc()
 		logger.L.Warn("reconcile failed, keeping the view from the last one",
 			"err", res.err, "accounts_held", e.view.Count())
 		return
@@ -37,7 +38,7 @@ func (e *Engine) applySnapshot(res snapshotResult) {
 	start := res.at
 	drift := e.view.Replace(res.snap)
 	if len(drift) > 0 {
-		debug.StateDrift.Add(float64(len(drift)))
+		metrics.StateDrift.Add(float64(len(drift)))
 		e.logDrift(drift)
 	}
 	logger.L.Info("reconcile",
@@ -83,13 +84,16 @@ func (e *Engine) logDrift(drift []state.Drift) {
 }
 
 // ObserveMetrics sets the gauges no pass writes: cache size and age, queue depth,
+// the closes this process is waiting on, the size of the view, and how far behind
+// each consumer is. A pass reports what a pass knows; this is what keeps the other
+// numbers moving when no pass is happening, so a quiet feed still shows up.
 func (e *Engine) ObserveMetrics(now time.Time) {
-	debug.QuoteSymbols.Set(float64(e.cache.Held()))
-	debug.QuoteAgeSeconds.Set(e.cache.OldestAge(now).Seconds())
-	debug.QueueDepth.Set(float64(len(e.quoteReqs)))
-	debug.ClosePending.Set(float64(e.view.PendingCount()))
-	debug.AccountsCached.Set(float64(e.view.Count()))
+	metrics.QuoteSymbols.Set(float64(e.cache.Held()))
+	metrics.QuoteAgeSeconds.Set(e.cache.OldestAge(now).Seconds())
+	metrics.QueueDepth.Set(float64(len(e.quoteReqs)))
+	metrics.ClosePending.Set(float64(e.view.PendingCount()))
+	metrics.AccountsCached.Set(float64(e.view.Count()))
 	for topic, lag := range e.Lag() {
-		debug.ConsumerLag.WithLabelValues(topic).Set(float64(lag))
+		metrics.ConsumerLag.WithLabelValues(topic).Set(float64(lag))
 	}
 }

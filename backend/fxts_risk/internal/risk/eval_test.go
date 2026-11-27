@@ -5,8 +5,9 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_risk/internal/model"
-	"fxts_risk/internal/quote"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_risk/internal/state"
 
 	"github.com/shopspring/decimal"
@@ -29,7 +30,7 @@ func TestEvaluateLevelBoundary(t *testing.T) {
 			Positions: map[uuid.UUID]state.Position{
 				uuid.MustParse("019e0000-0000-7000-8000-000000000001"): {
 					OrderID: uuid.MustParse("019e0000-0000-7000-8000-000000000001"),
-					Symbol:  "EURUSD", Side: state.SideBuy, Amount: 10000,
+					Symbol:  "EURUSD", Side: wire.SideBuy, Amount: 10000,
 					Quote:  decimal.RequireFromString("1.1000000000"),
 					Margin: decimal.RequireFromString("1100.0000000000"),
 				},
@@ -79,15 +80,15 @@ func TestEvaluateLevelBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := quote.NewCache()
 			now := time.Unix(1_700_000_000, 0)
-			cache.Apply(model.QuoteBatch{
+			cache.Apply(wire.QuoteBatch{
 				Timestamp: now.UnixNano(),
-				Quotes: []model.Quote{{
+				Quotes: []wire.Quote{{
 					Symbol:    "EURUSD",
-					Ask:       decimal.RequireFromString(tc.ask),
-					Bid:       decimal.RequireFromString(tc.ask).Sub(decimal.RequireFromString("0.0001")),
+					Ask:       wire.NewAmount(decimal.RequireFromString(tc.ask)),
+					Bid:       wire.NewAmount(decimal.RequireFromString(tc.ask).Sub(decimal.RequireFromString("0.0001"))),
 					Timestamp: now.UnixNano(),
 				}},
-			}, now)
+			}, quoteMaxSkew, now)
 
 			v := Evaluate(base(), cache, time.Second, half, now)
 			require.Empty(t, v.Cause, "expected a decision, got %s", v.Cause)
@@ -102,18 +103,18 @@ func TestEvaluateLevelBoundary(t *testing.T) {
 func TestEvaluateRejectsStaleQuote(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := quote.NewCache()
-	cache.Apply(model.QuoteBatch{
+	cache.Apply(wire.QuoteBatch{
 		Timestamp: now.Add(-2 * time.Second).UnixNano(),
-		Quotes: []model.Quote{{
+		Quotes: []wire.Quote{{
 			Symbol:    "EURUSD",
-			Ask:       decimal.RequireFromString("1.055"),
-			Bid:       decimal.RequireFromString("1.0549"),
+			Ask:       wire.NewAmount(decimal.RequireFromString("1.055")),
+			Bid:       wire.NewAmount(decimal.RequireFromString("1.0549")),
 			Timestamp: now.Add(-2 * time.Second).UnixNano(),
 		}},
-	}, now)
+	}, quoteMaxSkew, now)
 
 	a := account(state.Position{
-		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: state.SideBuy,
+		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: wire.SideBuy,
 		Amount: 10000, Quote: decimal.RequireFromString("1.1"),
 		Margin: decimal.RequireFromString("1100"),
 	})
@@ -131,25 +132,25 @@ func TestEvaluateRejectsStaleQuote(t *testing.T) {
 func TestEvaluateOneMissingSymbolDecidesNothing(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := quote.NewCache()
-	cache.Apply(model.QuoteBatch{
+	cache.Apply(wire.QuoteBatch{
 		Timestamp: now.UnixNano(),
-		Quotes: []model.Quote{{
-			Symbol: "EURUSD", Ask: decimal.RequireFromString("1.2"),
-			Bid: decimal.RequireFromString("1.199"), Timestamp: now.UnixNano(),
+		Quotes: []wire.Quote{{
+			Symbol: "EURUSD", Ask: wire.NewAmount(decimal.RequireFromString("1.2")),
+			Bid: wire.NewAmount(decimal.RequireFromString("1.199")), Timestamp: now.UnixNano(),
 		}},
-	}, now)
+	}, quoteMaxSkew, now)
 
 	a := &state.Account{
 		ID: uuid.NewV7(), Known: true, Balance: decimal.RequireFromString("1000"),
 		Positions: map[uuid.UUID]state.Position{
 			uuid.MustParse("019e0000-0000-7000-8000-000000000001"): {
 				OrderID: uuid.MustParse("019e0000-0000-7000-8000-000000000001"),
-				Symbol:  "EURUSD", Side: state.SideBuy, Amount: 1000,
+				Symbol:  "EURUSD", Side: wire.SideBuy, Amount: 1000,
 				Quote: decimal.RequireFromString("1.1"), Margin: decimal.RequireFromString("110"),
 			},
 			uuid.MustParse("019e0000-0000-7000-8000-000000000002"): {
 				OrderID: uuid.MustParse("019e0000-0000-7000-8000-000000000002"),
-				Symbol:  "GBPUSD", Side: state.SideBuy, Amount: 1000,
+				Symbol:  "GBPUSD", Side: wire.SideBuy, Amount: 1000,
 				Quote: decimal.RequireFromString("1.3"), Margin: decimal.RequireFromString("130"),
 			},
 		},
@@ -167,13 +168,13 @@ func TestEvaluateOneMissingSymbolDecidesNothing(t *testing.T) {
 func TestEvaluateUnknownAccountIsNotBreached(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := quote.NewCache()
-	cache.Apply(model.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []model.Quote{{
-		Symbol: "EURUSD", Ask: decimal.RequireFromString("0.001"),
-		Bid: decimal.RequireFromString("0.0009"), Timestamp: now.UnixNano(),
-	}}}, now)
+	cache.Apply(wire.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []wire.Quote{{
+		Symbol: "EURUSD", Ask: wire.NewAmount(decimal.RequireFromString("0.001")),
+		Bid: wire.NewAmount(decimal.RequireFromString("0.0009")), Timestamp: now.UnixNano(),
+	}}}, quoteMaxSkew, now)
 
 	a := account(state.Position{
-		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: state.SideBuy, Amount: 10000,
+		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 		Quote: decimal.RequireFromString("1.1"), Margin: decimal.RequireFromString("1100"),
 	})
 	a.Known = false
@@ -200,12 +201,12 @@ func TestEquityExcludesMargin(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := quote.NewCache()
 	flat := decimal.RequireFromString("1.1000000000")
-	cache.Apply(model.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []model.Quote{{
-		Symbol: "EURUSD", Ask: flat, Bid: flat, Timestamp: now.UnixNano(),
-	}}}, now)
+	cache.Apply(wire.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []wire.Quote{{
+		Symbol: "EURUSD", Ask: wire.NewAmount(flat), Bid: wire.NewAmount(flat), Timestamp: now.UnixNano(),
+	}}}, quoteMaxSkew, now)
 
 	a := account(state.Position{
-		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: state.SideBuy, Amount: 10000,
+		OrderID: uuid.NewV7(), Symbol: "EURUSD", Side: wire.SideBuy, Amount: 10000,
 		Quote: flat, Margin: decimal.RequireFromString("1100"),
 	})
 
@@ -220,20 +221,20 @@ func TestEquityExcludesMargin(t *testing.T) {
 // rule. Swapping them would make this engine's Level disagree with the credit
 // trading posts.
 func TestClosePriceUsesTheCorrectSideOfTheBook(t *testing.T) {
-	q := model.Quote{
+	q := wire.Quote{
 		Symbol: "EURUSD",
-		Ask:    decimal.RequireFromString("1.1010"),
-		Bid:    decimal.RequireFromString("1.1000"),
+		Ask:    wire.NewAmount(decimal.RequireFromString("1.1010")),
+		Bid:    wire.NewAmount(decimal.RequireFromString("1.1000")),
 	}
-	require.Equal(t, "1.1010", ClosePrice(state.SideBuy, q).StringFixed(4))
-	require.Equal(t, "1.1000", ClosePrice(state.SideSell, q).StringFixed(4))
+	require.Equal(t, "1.1010", ClosePrice(wire.SideBuy, q).StringFixed(4))
+	require.Equal(t, "1.1000", ClosePrice(wire.SideSell, q).StringFixed(4))
 }
 
 func TestUnrealizedPnL(t *testing.T) {
-	q := model.Quote{
+	q := wire.Quote{
 		Symbol: "EURUSD",
-		Ask:    decimal.RequireFromString("1.1010"),
-		Bid:    decimal.RequireFromString("1.1000"),
+		Ask:    wire.NewAmount(decimal.RequireFromString("1.1010")),
+		Bid:    wire.NewAmount(decimal.RequireFromString("1.1000")),
 	}
 
 	tests := []struct {
@@ -245,27 +246,27 @@ func TestUnrealizedPnL(t *testing.T) {
 	}{
 		{
 			name: "a long gains the move from entry to the ask",
-			side: state.SideBuy, amount: 10000, entry: "1.1000",
+			side: wire.SideBuy, amount: 10000, entry: "1.1000",
 			want: "10.0000000000",
 		},
 		{
 			name: "a long loses when the ask falls below entry",
-			side: state.SideBuy, amount: 10000, entry: "1.1050",
+			side: wire.SideBuy, amount: 10000, entry: "1.1050",
 			want: "-40.0000000000",
 		},
 		{
 			name: "a short is flat when the bid equals entry",
-			side: state.SideSell, amount: 10000, entry: "1.1000",
+			side: wire.SideSell, amount: 10000, entry: "1.1000",
 			want: "0.0000000000",
 		},
 		{
 			name: "a short loses when the bid rises above entry",
-			side: state.SideSell, amount: 10000, entry: "1.0900",
+			side: wire.SideSell, amount: 10000, entry: "1.0900",
 			want: "-100.0000000000",
 		},
 		{
 			name: "a short gains when the bid falls below entry",
-			side: state.SideSell, amount: 5000, entry: "1.1010",
+			side: wire.SideSell, amount: 5000, entry: "1.1010",
 			want: "5.0000000000",
 		},
 	}
@@ -287,16 +288,16 @@ func TestEvaluateDividesWithRounding(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cache := quote.NewCache()
 	flat := decimal.RequireFromString("1.0000000000")
-	cache.Apply(model.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []model.Quote{{
-		Symbol: "EURUSD", Ask: flat, Bid: flat, Timestamp: now.UnixNano(),
-	}}}, now)
+	cache.Apply(wire.QuoteBatch{Timestamp: now.UnixNano(), Quotes: []wire.Quote{{
+		Symbol: "EURUSD", Ask: wire.NewAmount(flat), Bid: wire.NewAmount(flat), Timestamp: now.UnixNano(),
+	}}}, quoteMaxSkew, now)
 
 	a := &state.Account{
 		ID: uuid.NewV7(), Known: true, Balance: decimal.RequireFromString("1"),
 		Positions: map[uuid.UUID]state.Position{
 			uuid.MustParse("019e0000-0000-7000-8000-000000000003"): {
 				OrderID: uuid.MustParse("019e0000-0000-7000-8000-000000000003"),
-				Symbol:  "EURUSD", Side: state.SideBuy, Amount: 1,
+				Symbol:  "EURUSD", Side: wire.SideBuy, Amount: 1,
 				Quote: flat, Margin: decimal.RequireFromString("3"),
 			},
 		},
