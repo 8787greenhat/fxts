@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -112,8 +113,12 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 
 	// A throwaway group reading from the start: its name is unique to this run, so
 	// replaying the topic finds the message without depending on when trading's own
-	// consumer happens to be subscribed.
+	// consumer happens to be subscribed. The dev stack's own traffic is in that
+	// replay, so the handler hands every record over rather than dropping when the
+	// buffer is full: the record this test wants is one of the ones a drop would
+	// discard, and a dropped record is a 25s wait for a message that arrived.
 	got := make(chan broker.Message, 64)
+	var scanned atomic.Int64
 	cons, err := NewConsumer(ConsumerOptions{
 		Brokers:      brokers,
 		Group:        "fxts-risk-close-roundtrip-" + commandID.String(),
@@ -131,9 +136,11 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 	go func() {
 		_ = cons.Start(runCtx, func(_ context.Context, job broker.Job) error {
 			for _, m := range job.Msgs {
+				scanned.Add(1)
 				select {
 				case got <- m:
-				default:
+				case <-runCtx.Done():
+					return nil
 				}
 			}
 			return job.Commit()
@@ -142,13 +149,23 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 
 	// 25s, not 15: the round trip exceeded 15s once in a `go test -race ./...` run in
 	// which the other integration packages were competing for the same CPU, and a
-	// broker slower than this is not passing a test that waits 15s anyway.
+	// broker slower than this is not passing a test that waits 15s anyway. Reading
+	// fx.orders from the start means replaying whatever the broker retains — about 1.3s
+	// of the 7k-odd messages it holds on the dev stack, measured — so the wait is a
+	// replay plus a group join, not one delivery.
 	deadline := time.After(25 * time.Second)
 	found := false
 	for !found {
 		select {
 		case <-deadline:
-			t.Fatalf("no message for command_id %s on %s within 25s", commandID, topic)
+			handed := scanned.Load()
+			cause := "the record this run produced was not among what it read, so the send did not " +
+				"land where this group was reading"
+			if handed == 0 {
+				cause = "nothing at all, so the group was never assigned the partition"
+			}
+			t.Fatalf("no message for command_id %s on %s within 25s: the consumer handed over "+
+				"%d records, and %s", commandID, topic, handed, cause)
 		case m := <-got:
 			var cmd wireCommand
 			if err := json.Unmarshal(m.Value, &cmd); err != nil {
