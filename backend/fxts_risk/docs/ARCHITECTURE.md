@@ -1,9 +1,9 @@
 # Architecture
 
 How the pieces fit, and why they are shaped that way. `GLOSSARY.md` is the vocabulary,
-`docs/adr/` is the reasoning behind the six decisions that could have gone otherwise,
-and `fxts_trading`'s `docs/MESSAGES.md` is the wire contract this service reads rather
-than redefines.
+`docs/adr/` is the reasoning behind the decisions that could have gone otherwise, and
+`fxts_common/docs/MESSAGES.md` is the wire contract this service reads rather than
+redefines.
 
 ## The shape
 
@@ -175,11 +175,12 @@ every close refused while nothing else on this dashboard looks broken.
 - **Startup is a gate** (`docs/adr/0005`): broker reachable, three topics existing,
   database answering, grants present, first snapshot loaded. On Pulsar the topics are
   asked of the admin API rather than found by subscribing, because a subscribe or a send
-  would create the topic it is checking for (`docs/adr/0006`). What the gate confirmed
+  would create the topic it is checking for (`docs/adr/0009`). What the gate confirmed
   becomes the topic set every producer and consumer in the process is built with, so a
   name nobody created is refused locally rather than offered to a broker that would
-  invent one. There is no readiness endpoint because every one of those is a reason not
-  to start, and `/healthz` answers `ok` whenever the process is running.
+  invent one. What the gate refused to start without is also reported: `/healthz` answers
+  `ok` whenever the process is running, and `/readyz` answers `ok` once that gate has
+  been passed and the book is being watched (`docs/adr/0008`).
 - **Shutdown stops emitting first.** A SIGTERM stops queueing closes before it stops the
   loop, so a process never liquidates accounts on its way out; a signal is an expected
   ending and exits zero, while a consumer or the debug server giving up exits non-zero.
@@ -210,33 +211,59 @@ process and trading. A breach is written once with its numbers rather than once 
 because an account below the level is a state and repeating it buries the number an
 operator came to read.
 
-## Conventions borrowed from `fxts_trading`
+## What this service shares, and what it keeps
 
-The broker seam, the model package, the quote parsing rules, the log line shape, the
-config-reading rules and the debug server are copies rather than imports: Go's
-`internal/` packages cannot cross module boundaries, and a shared module would couple
-two services' releases (`docs/adr/0003`). ADR-0006 kept that seam and added a second
-adapter behind it. Copying the parser matters more than copying the seam — two parsers
-that disagree about what a valid quote or a valid event is means this service prices
-something trading would refuse. That includes the quirks: a message with the producer's
-`qoutes` typo parses to an empty batch and is dropped rather than guessed at, because a
-batch that names no symbol decides no account.
+`github.com/kurotail/fxts_common` carries the plumbing three services had each written
+once, and it is imported rather than forked: `wire` for the message contract, `broker`
+with its `kafka` and `pulsar` implementations for the transport seam, `quote` for the
+price snapshot, `logger`, `debug` for `/healthz`, `/readyz`, `/metrics` and
+`/debug/pprof`, and `config` and `env` for the platform part of the environment
+(`docs/adr/0007`).
+
+What is shared is plumbing and contracts, never a framework: this process has its own
+`main`, nothing registers with anything, and there is no compose file, no `.env.example`
+and no script in the shared module — this service runs against trading's stack, which is
+described in `README.md`.
+
+Importing the parser is what mattered more than importing the seam. Two parsers that
+disagree about what a valid quote or a valid event is means this service prices something
+trading would refuse, so the parsing rules are now literally the same code — including
+the refusal of the original spec's `qoutes` spelling, which no decoder in this family
+accepts any more. What a refused batch costs this service is a metric and a warning line,
+not a dead-letter entry (`docs/adr/0010`).
+
+Three things are deliberately kept here rather than shared:
+
+- **The freshness rule.** The shared cache answers "what is the newest price I hold, and
+  how old is the stalest"; whether that is fresh enough to liquidate an account with is
+  this service's question, so `QUOTE_MAX_AGE` and the `tooOld` comparison are local and
+  the cache takes only the clock-skew limit as a parameter (`docs/adr/0007`).
+- **The stop-out vocabulary.** Margin Level, Equity, Used Margin, Unpriced and the close
+  claim exist nowhere else in this family, and trading holds no opinion about any of them.
+- **The claim and its attempts.** One `close_id` reused across retries with a fresh
+  `command_id` per attempt is this engine's contract with trading, not the wire's.
+
+No service dead-letters except trading, which owns `<topic>.dlq` for the topics it
+consumes. Two services writing to one dead-letter topic would make it ambiguous who wrote
+the entry, and this service's refusal of a message costs it nothing it cannot report in a
+counter (`docs/adr/0010`).
 
 ## Where this diverges, and why
 
-- **Two adapters behind the seam, and the facts Pulsar's client cannot give come from
+- **Two transports behind one seam, and the facts Pulsar's client cannot give come from
   its admin API.** Trading compiles both transports and lets `MQ_KIND` pick one, and so
-  does this service. The transport requirement it was said to have was never
-  Kafka-specific: it is a cursor that moves only after the decision was published, and
-  Pulsar acknowledges a message on exactly that condition. What diverges from trading is
-  that this adapter also asks the broker's HTTP admin API two things the Go client has no
-  way to answer — whether a topic already exists, and how many messages a subscription
-  still owes — because a startup gate and `fxts_risk_consumer_lag` have no other source
-  on Pulsar (`docs/adr/0006`). A subscribe would have answered the first question by
-  creating the topic, which is the failure the gate exists to catch. Running a real
-  broker is what settled which endpoints those two reads are: a topic's `/partitions`,
-  because `/metadata` answers 404 for a topic that exists, and the stats of each
-  `…-partition-N`, because a partitioned topic answers 404 at its own name.
+  does this service, through the same `broker` package (`fxts_common/docs/adr/0002`). The
+  transport requirement it was said to have was never Kafka-specific: it is a cursor that
+  moves only after the decision was published, and Pulsar acknowledges a message on
+  exactly that condition. What this service needs from that seam is the two reads the Go
+  client has no way to answer — whether a topic already exists, and how many messages a
+  subscription still owes — because a startup gate and `fxts_risk_consumer_lag` have no
+  other source on Pulsar, which is why `PULSAR_ADMIN_URL` is required wherever the kind
+  is Pulsar (`fxts_common/docs/adr/0009`, `docs/adr/0006`). A subscribe would have
+  answered the first question by creating the topic, which is the failure the gate exists
+  to catch. Running a real broker is what settled which endpoints those two reads are: a
+  topic's `/partitions`, because `/metadata` answers 404 for a topic that exists, and the
+  stats of each `…-partition-N`, because a partitioned topic answers 404 at its own name.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
   command on `fx.orders`, which is what makes trading's re-decision the real check
   (`docs/adr/0001`).
@@ -247,9 +274,9 @@ batch that names no symbol decides no account.
   allows it, and on Kafka whether a send creates a topic is a broker setting this
   service cannot read. So the gate's answer is kept as a set and carried into every
   producer and consumer, which refuses a name outside it before contacting the broker
-  (`docs/adr/0005`). What that rules out is a typo in `TOPIC_*` becoming a
-  one-partition topic nobody publishes to; learning a new topic name means creating it
-  in trading's stack and restarting.
+  (`fxts_common/docs/adr/0003`, `docs/adr/0009`). What that rules out is a typo in
+  `TOPIC_*` becoming a one-partition topic nobody publishes to; learning a new topic name
+  means creating it in trading's stack and restarting.
 - **The snapshot is two queries, no pagination.** The book is bounded by what trading
   holds, `orders_account_status` makes the open-only read cheap, and a partial snapshot
   would mean a risk view that is briefly incomplete — the torn state a wrong
@@ -259,17 +286,19 @@ batch that names no symbol decides no account.
   would credit the same balance twice against a snapshot that already contains them.
   On Pulsar those are the subscription's `Latest` and `Earliest` initial positions for
   the same reason, and a cursor that survives the broker restarting is why a
-  `non-persistent://` topic is refused rather than mapped (docs/adr/0006).
-- **Both adapters are tested against the broker they talk to.** The unit tests drive
-  each against a fake — a fake admin API for Pulsar, a fake consumer for both — because
-  those are the decisions this service makes. What a broker does with a message is the
-  integration suite's job: a close surviving with its key and header, an acknowledged
-  message not coming back and a nacked one coming back, `Key_Shared` giving one account
-  to one consumer, the backlog the admin reports being the lag the metric shows, and a
-  name nobody created being refused while the broker's topic list stays as it was. The
-  whole-loop test in `internal/risk` follows `MQ_KIND`, so one liquidation is proved
-  through trading on whichever transport is being run rather than on whichever the test
-  was written against.
+  `non-persistent://` topic is refused rather than mapped (`fxts_common/docs/adr/0002`).
+- **Both transports are tested against the broker they talk to.** The adapter's unit tests
+  drive it against a fake — a fake admin API for Pulsar, a fake consumer for both — and
+  they live with the adapter in `fxts_common/broker`, because that is the code making
+  those decisions. What a broker does with a message is the integration suite's job: a
+  close surviving with its key and header, an acknowledged message not coming back and a
+  nacked one coming back, `Key_Shared` giving one account to one consumer, the backlog the
+  admin reports being the lag the metric shows, and a name nobody created being refused
+  while the broker's topic list stays as it was. The whole-loop test in `internal/risk`
+  follows `MQ_KIND`, so one liquidation is proved through trading on whichever transport
+  is being run rather than on whichever the test was written against, and it asks
+  "may I run?" the same way every other integration test in this family does
+  (`fxts_common/itest`).
 
 ## What is deliberately not here
 
@@ -295,5 +324,11 @@ batch that names no symbol decides no account.
   A cap here would evict a position this engine is watching, and an evicted account stops
   being decided without anything saying so.
 - **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
+  The `user_id` a `FORCE_CLOSE` carries is the contract's named no-owner id,
+  `wire.UserUnknown`, and an event that arrives with a real one is skipped as something
+  that should not have reached this topic (`docs/adr/0002`).
+- **No dead-letter producer.** Trading owns `<topic>.dlq` for the topics it consumes. A
+  second writer would make an entry's author ambiguous, and this service cannot repair a
+  message it cannot parse any better than trading can.
 - **No market data ingestion, no order routing, no database of its own.** It reads,
   decides, and asks.

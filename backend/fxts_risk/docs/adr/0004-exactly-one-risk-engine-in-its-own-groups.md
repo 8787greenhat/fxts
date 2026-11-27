@@ -7,7 +7,7 @@ Status: accepted
 `fx.trades` is partitioned across the members of a consumer group, so two instances in
 one group would each hold half the events and half the accounts — a risk engine that
 silently stops watching half the book. `fx.quotes` is the opposite: broadcast, one
-subscription name per instance (trading ADR-0004).
+subscription name per instance (`fxts_trading/docs/adr/0004`).
 
 ## Decision
 

@@ -5,9 +5,16 @@ The copied seam stands; what is superseded is "Kafka only". The transport requir
 this ADR read as Kafka-specific is really a cursor that moves only after the decision
 was published, and Pulsar acknowledges a message on exactly that condition.
 
+Its other decision — that the seam is copied into this repository because Go's
+`internal/` rule forbids importing another service's — is superseded by
+[ADR-0007](0007-the-shared-module-carries-the-plumbing-and-keeps-the-freshness-rule.md):
+the seam is a package of `fxts_common` now, so it is imported rather than forked, and
+what it carries is this service's superset of the interface.
+
 ## Context
 
-`fxts_trading` talks to Kafka and Pulsar through `internal/broker`, a seam shaped for
+`fxts_trading` talks to Kafka and Pulsar through its broker seam — `internal/broker`
+then, `fxts_common/broker` now — shaped for
 batches and manual commits. Go's `internal/` rule means `fxts_risk` cannot import it,
 and the Pulsar path in that repository has never been run (`docs/ARCHITECTURE.md`), so
 there is nothing battle-tested to share.

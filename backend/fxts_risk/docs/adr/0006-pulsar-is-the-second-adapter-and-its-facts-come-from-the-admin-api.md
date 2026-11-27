@@ -3,6 +3,12 @@
 Status: accepted. Supersedes [ADR-0003](0003-the-broker-seam-is-copied-and-kafka-is-the-only-adapter.md)'s
 "Kafka is the only adapter"; the seam ADR-0003 copied is unchanged.
 
+Amended by [ADR-0007](0007-the-shared-module-carries-the-plumbing-and-keeps-the-freshness-rule.md):
+this adapter is now `fxts_common/broker/pulsar`, and its fake admin API and real-broker
+tests moved with it. `PULSAR_ADMIN_URL` is required of every service whose kind is
+Pulsar rather than of this one alone (`fxts_common/docs/adr/0009`, `docs/adr/0009`).
+Where the two facts come from is unchanged — this is what the shared adapter does.
+
 ## Context
 
 ADR-0003 built the Kafka adapter only, on the reasoning that a risk engine has one
@@ -21,7 +27,7 @@ so the startup gate and `fxts_risk_consumer_lag` have no client-side source.
 
 ## Decision
 
-Add `internal/broker/pulsar` against the same seam, with `MQ_KIND` selecting it as
+Add `internal/broker/pulsar`, now `fxts_common/broker/pulsar`, against the same seam, with `MQ_KIND` selecting it as
 trading does. `fx.trades` is a `Key_Shared` subscription keyed by `account_id`, so one
 account's close deltas reach one consumer in the order trading wrote them; `fx.quotes`
 is a subscription named after this instance, because the Go client has no `Broadcast`
@@ -35,7 +41,7 @@ The two facts the client cannot give come from the broker's HTTP admin API, over
 `net/http` and no dependency beyond the client itself: topic metadata for the gate, and
 the subscription's `msgBacklog` for lag, so `fxts_risk_consumer_lag` means "records this
 instance still has to work through" on both transports. `PULSAR_ADMIN_URL` is required
-rather than derived from `PULSAR_URL`, and the default `PORT` moves to 8083 because
+rather than derived from `PULSAR_URL`, and the default operational port moves to 8083 because
 trading's Pulsar profile maps that admin API onto the host's 8082.
 
 ## Considered Options
@@ -48,7 +54,7 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
   report itself caught up, which is the one thing that metric must not do.
 - **Derive the admin URL from `PULSAR_URL`** — rejected: the two are different ports on
   a different protocol, and `config` guesses about nothing else for the same reason.
-- **Keep `PORT` at 8082 and document an override for the Pulsar profile** — rejected:
+- **Keep the operational port at 8082 and document an override for the Pulsar profile** — rejected:
   the collision is with the admin URL this service must reach, so the default would
   collide on precisely the profile it is meant for. A kind-dependent default would make
   one variable decide two things.
@@ -93,7 +99,7 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
 - Two adapters now genuinely exist behind one seam and can drift, which is the cost
   ADR-0003 accepted. The difference is that the drift is now between two implementations
   rather than between one implementation and a promise in a document.
-- Both adapters now run against a real broker. `internal/broker/pulsar` has an
+- Both adapters now run against a real broker. `fxts_common/broker/pulsar` has an
   integration suite behind the same build tag as the Kafka one, and
   `internal/risk`'s whole-loop test follows `MQ_KIND`, so a liquidation is proved
   through trading on either transport. Running it proved four things the fake admin API

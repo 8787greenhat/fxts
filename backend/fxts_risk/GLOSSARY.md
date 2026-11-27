@@ -5,8 +5,10 @@ words for these meanings — not synonyms.
 
 This service decides when an account has lost too much of its collateral and says
 so with a `FORCE_CLOSE`. `fxts_trading` deliberately holds no opinion on that
-(`docs/adr/0010`, its `GLOSSARY.md`), so the four terms below are defined here and
-nowhere else in this family.
+(`fxts_trading/docs/adr/0005`, `fxts_trading/GLOSSARY.md`), so the terms below are
+defined here and nowhere else in this family. The words the wire defines — Command,
+Event, Status, Code, Money, Amount, Quote, Topic — are in `fxts_common/GLOSSARY.md`,
+and `fxts_common/docs/MESSAGES.md` is their source of truth.
 
 ## Language
 
@@ -42,6 +44,15 @@ One number for every account and symbol; there is no second warning threshold,
 because a warning no one acts on is a number with no consequence.
 _Avoid_: margin-call level, liquidation threshold
 
+**Advisory view**: what this process holds about trading's book — the last snapshot
+plus the events since it. It may be consulted and never decided with: trading
+re-checks its own quota guard when the `FORCE_CLOSE` arrives, so a view a fraction
+behind is refused and retried rather than overdrafting anything (`docs/adr/0001`,
+`docs/adr/0002`). The term is the family's and is defined in
+`fxts_common/GLOSSARY.md`. The old word for it here was *pre-check*, which described
+the thing this service must not do.
+_Avoid_: pre-check, local decision, cache (the price cache is an input, not the view)
+
 **Unpriced account**: an account holding a symbol this process has no fresh price
 for. It is not exempt and not assumed safe — it is undecided, and gets decided when
 a price arrives.
@@ -53,25 +64,38 @@ zero would close a freshly provisioned account on its first price.
 Undecided is one state with two causes: Unpriced and Unknown. Both are logged,
 neither is exempt, and both are decided as soon as what's missing arrives.
 
-## Borrowed from `fxts_trading`
+## Shared with the other two services
 
-These mean what that repository's `GLOSSARY.md` says they mean, unchanged: Account,
-Balance, Quota, Margin, Amount, Order, Close, Realized PnL, Quote, Command, Event,
-Source, Idempotency key, Replay, Redelivery, Broadcast. This service borrows the
-words and the arithmetic, and invents neither.
+The words the wire defines live in `fxts_common/GLOSSARY.md` and mean what it says
+there, unchanged: Command, Command Envelope, Event, Status, Code, Source, Money,
+Amount, Scale, Quote, Quote batch, Topic, Replay, Redelivery, Broadcast, Advisory
+view. `fxts_common/docs/MESSAGES.md` is their source of truth and `fxts_common/wire`
+is what enforces them — this service reads and writes them through that package, so
+it cannot drift from them by hand.
 
-Two of them have one meaning and two mechanisms now, because both adapters sit behind
-one seam: a **Redelivery** is Kafka's records whose offset commit never landed or
-Pulsar's message that was nacked, and **Broadcast** is Kafka's per-instance consumer
-group or Pulsar's subscription name only this instance uses. `Job.Commit` is the seam's
-word for answering either, and it is what the engine calls after the publish succeeds —
-no transport acknowledges anything before that.
+Money is `wire.Money`, fixed at `Scale` — 10 decimal places, which is what
+`numeric(38,10)` stores and what a status event publishes (`fxts_common/docs/adr/0005`).
+The size of an order is `int64` units and never an `Amount`.
+
+Two of the borrowed words have one meaning and two mechanisms, because both
+transports sit behind `fxts_common/broker`: a **Redelivery** is Kafka's records whose
+offset commit never landed or Pulsar's message that was nacked, and **Broadcast** is
+Kafka's per-instance consumer group or Pulsar's subscription name only this instance
+uses. `broker.Job.Commit` is the seam's word for answering either, and it is what the
+engine calls after the publish succeeds — no transport acknowledges anything before
+that.
+
+The book's own words — Account, Balance, Quota, Margin, Order, Close, Realized PnL —
+mean what `fxts_trading/GLOSSARY.md` says they mean. This service borrows the words
+and the arithmetic, and invents neither.
 
 ## Deliberately not in this vocabulary
 
 **User**, **owner**, **ownership** — this service acts on `account_id` and never
 asks who the account belongs to. `user_id` is a field the wire demands and nothing
-records, not a concept here.
+records: a `FORCE_CLOSE` carries `wire.UserUnknown`, the contract's named no-owner id
+(`docs/adr/0002`), and an event that arrives with a real one is skipped as something
+that should not have reached this topic.
 
 **Margin call** — there is one threshold and it ends in a close. Trading says the
 risk engine decides; this is that decision, with no earlier stage.

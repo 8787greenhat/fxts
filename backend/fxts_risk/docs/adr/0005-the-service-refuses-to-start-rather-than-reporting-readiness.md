@@ -1,6 +1,10 @@
 # 5. The service refuses to start rather than reporting readiness
 
-Status: accepted
+Status: accepted, amended by [ADR-0008](0008-readyz-reports-what-the-gate-refused-to-start-without.md).
+The gate stands exactly as written here. What is superseded is the second decision —
+that there would be no readiness endpoint. "Everything readiness would report here is a
+reason not to start" is true, and it still leaves a deployment unable to tell a risk
+process that has finished connecting from one that has been restarting for four minutes.
 
 ## Context
 

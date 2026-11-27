@@ -4,7 +4,8 @@ Status: accepted
 
 ## Context
 
-`fxts_trading` deleted its in-memory account cache (ADR-0005, superseded by ADR-0010)
+`fxts_trading` deleted its in-memory account cache (`fxts_trading/docs/adr/0005`,
+superseded by `fxts_trading/docs/adr/0010`)
 because a second decider there could accept margin that did not exist. A stop-out
 engine has the same shape of problem with the opposite danger: deciding a Margin
 Level needs Balance and the open orders of every account in front of a quote stream,
@@ -27,9 +28,9 @@ fetches then.
   order row and the quote inside the transaction and answers `ORDER_NOT_OPEN`,
   `QUOTE_STALE` or `NO_QUOTE` rather than acting on this service's arithmetic.
 - Nothing here can accept money that does not exist: this service only ever removes
-  positions, and it never writes to either database. Trading's ADR-0010 stays intact —
+  positions, and it never writes to either database. `fxts_trading/docs/adr/0010` stays intact —
   the deleted decider there was one that could approve an order.
-- `fx.trades` is at-least-once and can be missing (`docs/MESSAGES.md:356-369`), so
+- `fx.trades` is at-least-once and can be missing (`fxts_common/docs/MESSAGES.md`), so
   reconciliation is not optional. The `quota = balance − Σ margin` invariant is checked
   on each reconcile and counted as drift when it disagrees — that is how a lost event
   becomes visible instead of silently wrong.
