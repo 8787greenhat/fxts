@@ -1,11 +1,16 @@
-// Package quote holds the process-wide price snapshot that every account and
-// every worker reads.
+// Package quote holds the process-wide price snapshot a service prices from.
 //
 // Reads are lock-free: the map behind an atomic.Pointer is replaced wholesale by
 // the single quote consumer, which runs a few times per second. That is a
 // deliberate copy-on-write trade — a handful of symbols copied ~3 times/sec is
 // nothing, and it removes the one lock that every command path would otherwise
 // take thousands of times per second.
+//
+// The cache answers one question — what is the newest price we hold for a symbol —
+// and deliberately not the other one. How old is too old depends on what the price
+// is for, so a caller that wants freshness compares the timestamp it got against
+// its own deadline. Held and OldestAge are here because feed health is the same
+// question whoever is reading it.
 package quote
 
 import (
@@ -64,11 +69,30 @@ func (c *Cache) Apply(b wire.QuoteBatch, maxSkew time.Duration, now time.Time) (
 }
 
 // Get returns the newest quote for a symbol. Freshness is the caller's question,
-// not the cache's: an old quote is still the newest one we have.
+// not the cache's: an old quote is still the newest one we have, and two consumers
+// of one feed can reasonably disagree about how old is too old.
 func (c *Cache) Get(symbol string) (wire.Quote, bool) {
 	q, ok := (*c.ptr.Load())[symbol]
 	return q, ok
 }
 
-// Len reports how many symbols are priced.
-func (c *Cache) Len() int { return len(*c.ptr.Load()) }
+// Held reports how many symbols have a quote, fresh or not. A symbol whose feed
+// has stopped updating is counted here and refused by a freshness check, and the
+// gap between those two numbers is what says a feed has gone quiet.
+func (c *Cache) Held() int { return len(*c.ptr.Load()) }
+
+// OldestAge is the age of the stalest quote held, zero when nothing is held. It
+// climbs before any caller runs out of usable price, so it is the number to alert
+// on rather than the number of refusals.
+func (c *Cache) OldestAge(now time.Time) time.Duration {
+	var oldest int64
+	for _, q := range *c.ptr.Load() {
+		if oldest == 0 || q.Timestamp < oldest {
+			oldest = q.Timestamp
+		}
+	}
+	if oldest == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(0, oldest))
+}

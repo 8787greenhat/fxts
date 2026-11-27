@@ -39,6 +39,8 @@ type entry struct {
 
 func euusd(ask, bid string) entry { return entry{"EURUSD", ask, bid} }
 
+func usdjpy(ask, bid string) entry { return entry{"USDJPY", ask, bid} }
+
 // samePrice compares the value rather than its printed form: a decimal keeps the
 // scale it was parsed with, so "1.08500" and "1.085" print differently and are
 // still the same price.
@@ -99,11 +101,11 @@ func TestApplyMergesWithoutLosingOtherSymbols(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 
 	_, _ = c.Apply(batch(now, euusd("1.08512", "1.08500"), entry{"GBPUSD", "0.78010", "0.77998"}), time.Second, now)
-	require.Equal(t, 2, c.Len())
+	require.Equal(t, 2, c.Held())
 
 	applied, _ := c.Apply(batch(now.Add(time.Millisecond), entry{"GBPUSD", "0.78020", "0.78008"}), time.Second, now)
 	require.Equal(t, 1, applied)
-	require.Equal(t, 2, c.Len())
+	require.Equal(t, 2, c.Held())
 
 	q, _ := c.Get("EURUSD")
 	samePrice(t, q.Ask, "1.08512")
@@ -116,7 +118,7 @@ func TestApplyRefusesAMessageFromTheFuture(t *testing.T) {
 	applied, discarded := c.Apply(batch(now.Add(2*time.Second), euusd("1.08512", "1.08500")), time.Second, now)
 	require.Equal(t, 0, applied)
 	require.Equal(t, 1, discarded)
-	require.Equal(t, 0, c.Len(),
+	require.Equal(t, 0, c.Held(),
 		"a producer with a broken clock must not be able to pin a price that never goes stale")
 
 	// A little ahead is normal between machines and is still a price we should hold.
@@ -132,7 +134,57 @@ func TestApplyOfAnEmptyMessageChangesNothing(t *testing.T) {
 	applied, discarded := c.Apply(wire.QuoteBatch{Timestamp: now.UnixNano()}, time.Second, now)
 	require.Equal(t, 0, applied)
 	require.Equal(t, 0, discarded)
-	require.Equal(t, 1, c.Len())
+	require.Equal(t, 1, c.Held())
+}
+
+// Held counts a symbol whose feed has gone quiet; that is the whole point of
+// having it beside a freshness check — the gap between the two numbers is what
+// says the feed stopped rather than the price moved away.
+func TestHeldCountsSymbolsWhoseFeedStopped(t *testing.T) {
+	c := NewCache()
+	now := time.Unix(1_700_000_000, 0)
+
+	applied, _ := c.Apply(batch(now, euusd("1.08512", "1.08500"), usdjpy("153.400", "153.380")), time.Second, now)
+	require.Equal(t, 2, applied)
+
+	// The feed moves for one symbol only; the other keeps its old price.
+	applied, discarded := c.Apply(batch(now.Add(time.Minute), euusd("1.08515", "1.08503")), time.Second, now.Add(time.Minute))
+	require.Equal(t, 1, applied)
+	require.Equal(t, 0, discarded)
+
+	require.Equal(t, 2, c.Held(), "a price nobody has refreshed is still a price held")
+
+	// What a caller with a ten-second deadline sees: EURUSD is inside it, USDJPY
+	// is not. That comparison is the caller's, from the timestamp Get hands back.
+	maxAge := 10 * time.Second
+	age := func(symbol string, at time.Time) time.Duration {
+		q, ok := c.Get(symbol)
+		require.True(t, ok, symbol)
+		return at.Sub(time.Unix(0, q.Timestamp))
+	}
+	require.LessOrEqual(t, age("EURUSD", now.Add(time.Minute)), maxAge)
+	require.Greater(t, age("USDJPY", now.Add(time.Minute)), maxAge,
+		"the symbol whose feed stopped is the one a caller cannot price with")
+}
+
+// OldestAge is the earliest warning a feed has gone quiet: it climbs while every
+// price is still usable, so an alert on it fires before anything is refused.
+func TestOldestAgeReportsTheStalestQuoteHeld(t *testing.T) {
+	c := NewCache()
+	now := time.Unix(1_700_000_000, 0)
+
+	require.Zero(t, c.OldestAge(now), "nothing held has no age")
+
+	_, _ = c.Apply(batch(now, euusd("1.08512", "1.08500")), time.Second, now)
+	_, _ = c.Apply(batch(now.Add(30*time.Second), usdjpy("153.400", "153.380")), time.Second, now.Add(30*time.Second))
+
+	require.Equal(t, 60*time.Second, c.OldestAge(now.Add(time.Minute)),
+		"the EURUSD quote is a minute old, and that is the oldest thing held")
+
+	// A newer batch for the quiet symbol moves the number down: the gauge says
+	// something about the feed, not about how long the process has been running.
+	_, _ = c.Apply(batch(now.Add(time.Minute), euusd("1.08515", "1.08503")), time.Second, now.Add(time.Minute))
+	require.Equal(t, 30*time.Second, c.OldestAge(now.Add(time.Minute)))
 }
 
 func TestAnOldQuoteIsStillTheNewestOneWeHave(t *testing.T) {
@@ -177,7 +229,7 @@ func TestReadersNeverSeeAPartialSnapshot(t *testing.T) {
 					// stop the test, and a torn snapshot is exactly what this checks.
 					assert.Contains(t, valid, q.Ask.StringFixed(5))
 				}
-				_ = c.Len()
+				_ = c.Held()
 			}
 		}()
 	}

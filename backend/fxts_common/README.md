@@ -31,7 +31,7 @@ did not believe it sent.
 | `httpx` | HTTP server lifecycle, and a JSON body decoder that refuses what it cannot name. |
 | `debug` | The operational port: `/healthz`, `/readyz`, `/metrics`, pprof. |
 | `metrics` | The naming convention (`fxts_<service>_<metric>`) and the registry each service declares its numbers in. |
-| `quote` | A last-wins price cache with freshness and clock-skew rules. |
+| `quote` | A last-wins price cache: clock-skew rules on the way in, feed-health questions on the way out. |
 | `pguuid` | `uuid.UUID` ⇄ `pgtype.UUID`, including NULL both ways. |
 | `itest` | The gate and the endpoints an integration test needs (`INTEGRATION=1`, `-tags integration`). |
 
