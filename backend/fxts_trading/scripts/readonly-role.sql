@@ -14,9 +14,13 @@
 -- Both read the three gateway_* views that internal/repo/schema.sql creates at
 -- startup, so run this AFTER trading has started at least once against the database:
 --
---   podman compose up -d postgres
---   cd fxts_trading && go run ./cmd/server      # applies the schema, then exit
+--   podman compose --profile kafka up -d        # postgres + redpanda + topics
+--   cd fxts_trading && go run ./cmd/tradingd    # applies schema.sql at startup; stop it once the views exist
 --   psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+--
+-- tradingd is the only binary that applies the schema, and it needs its broker to
+-- start: config refuses to run without MQ_KIND and the endpoints it names, so a
+-- database alone is not enough to reach the point where the views exist.
 --
 -- Replace the passwords before running, or set them afterwards with
 -- `ALTER ROLE fxts_gateway WITH LOGIN PASSWORD '...'`. Each reader's own
@@ -58,7 +62,7 @@ GRANT USAGE ON SCHEMA public TO fxts_risk;
 
 GRANT SELECT ON gateway_accounts, gateway_orders TO fxts_risk;
 
--- What each role can reach, for a human checking the setup by eye. Exactly six rows
+-- What each role can reach, for a human checking the setup by eye. Exactly five rows
 -- is the whole read contract: three for the gateway, two for the risk engine, and no
 -- base table anywhere.
 SELECT grantee, table_name, privilege_type

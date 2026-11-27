@@ -128,13 +128,23 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
 psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 ```
 
-To see what the roles can reach — six rows, three per reader, no base table:
+To see what the roles can reach. The script ends with that query, and a run of it on
+2026-11-28 answered five rows — three for the gateway, two for the risk engine, and no
+base table anywhere:
 
-```sql
-SELECT grantee, table_name FROM information_schema.table_privileges
- WHERE grantee IN ('fxts_gateway', 'fxts_risk') AND table_schema = 'public'
- ORDER BY grantee, table_name;
 ```
+   grantee    |    table_name    | privilege_type
+--------------+------------------+----------------
+ fxts_gateway | gateway_accounts | SELECT
+ fxts_gateway | gateway_closes   | SELECT
+ fxts_gateway | gateway_orders   | SELECT
+ fxts_risk    | gateway_accounts | SELECT
+ fxts_risk    | gateway_orders   | SELECT
+```
+
+`gateway_closes` as the gateway's third row is the entire difference between the two
+readers (`docs/adr/0013`), and no row naming `accounts`, `orders` or `closes` is the
+point of the whole check.
 
 ## The invariant
 
