@@ -111,12 +111,14 @@ add the `go.sum` entries they need.
 
 ## Releasing
 
-Tags are the only release mechanism, and they are pushed before anything
-depends on them: `v0.1.0` when `fxts_trading` starts depending on this module,
-`v0.2.0` when `fxts_risk` does, `v0.3.0` when `fxts_gateway` does. Once all
-three pin a tag, the workspace file goes away and each repository builds from a
-fresh clone with no infrastructure and no `.env` present — and runs once
-infrastructure is set.
+Tags are the only release mechanism, and they are pushed before anything depends
+on them. A tag is never moved or reused; it is bumped whenever a migration needs
+something the published tag does not carry, so the number says nothing about which
+service it was for. A repository pins the newest tag at the time it migrates —
+three repositories on three different tags is normal, and none of them builds
+against a moving commit. Once all three pin a tag, the workspace file goes away and
+each repository builds from a fresh clone with no infrastructure and no `.env`
+present — and runs once infrastructure is set.
 
 A migration that changes observable behavior on a published API is recorded as
 an ADR in the repository whose behavior changed, not here.

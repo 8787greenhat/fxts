@@ -56,3 +56,16 @@ toolchain they all build on:
   than moved under `internal/`. That is the right trade: the module's surface is
   deliberately small, and a name nobody outside can reach is deleted rather than
   hidden.
+
+## Amendment (2026-11-27)
+
+The tag mapping above was a plan rather than a rule. `v0.2.0` went out as a
+documentation-only release, and the second migration then needed something no
+published tag carried. Tags now advance whenever a migration needs a change the
+published tag does not carry, and no tag is ever moved or reused:
+
+- A repository pins the newest tag at the moment it migrates. Three repositories
+  pinned to three different tags is normal, and none of them builds against a
+  moving commit.
+- Nothing pins `v0.2.0`. That is fine: it is a release of what the module was at
+  that commit, and anyone who pins it gets exactly that.
