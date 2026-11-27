@@ -136,7 +136,8 @@ func TestGateNamesEveryMissingTopic(t *testing.T) {
 	require.ErrorContains(t, err, "persistent://public/default/fx.orders")
 	require.ErrorContains(t, err, "persistent://public/default/fx.quotes")
 	require.NotContains(t, err.Error(), "fx.trades", "the topic that exists is not reported as missing")
-	require.ErrorContains(t, err, "fxts_trading", "the error says who creates these topics")
+	require.ErrorContains(t, err, "a one-shot or an operator", "the error says who creates these topics")
+	require.ErrorContains(t, err, "fxts_common/docs/adr/0003", "and where the rule is written down")
 	require.ErrorContains(t, err, "will not let a client conjure empty ones")
 }
 

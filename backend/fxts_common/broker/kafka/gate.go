@@ -24,11 +24,12 @@ import (
 // It runs once at startup and nothing else. A service that starts without a
 // price feed or without somewhere to send a close is a process that looks healthy
 // while watching nothing, so the alternative — keep running and report it — is
-// worse. See fxts_common/docs/adr/0003-the-broker-gate-refuses-missing-topics.
+// worse. See fxts_common/docs/adr/0003.
 //
-// Partition counts are deliberately not checked. The topics are trading's to
-// create and the contract says what they carry, not how they are spread; a
-// partition count that changed would make this gate fail on a correct cluster.
+// Partition counts are deliberately not checked. The topics are a one-shot's or an
+// operator's to create and the contract says what they carry, not how they are
+// spread; a partition count that changed would make this gate fail on a correct
+// cluster.
 func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topics, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -79,7 +80,7 @@ func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topic
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by fxts_trading's compose before the service starts, and nothing here creates them", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, and nothing here creates them (fxts_common/docs/adr/0003)", strings.Join(missing, ", "))
 	}
 	return broker.NewTopics(topics...), nil
 }

@@ -16,18 +16,17 @@ import (
 // possible, so nothing in the process can ask a broker for a topic nobody created.
 //
 // It runs once at startup and nothing else, for the same reason Kafka's does: a
-// a service that starts without a price feed, or without somewhere to send a
-// close, is a process that looks healthy while watching nothing
-// (fxts_common/docs/adr/0003-the-broker-gate-refuses-missing-topics).
+// service that starts without a price feed, or without somewhere to send a close,
+// is a process that looks healthy while watching nothing (fxts_common/docs/adr/0003).
 //
 // The admin URL is asked rather than derived from the `pulsar://` endpoint: the
 // two are different ports on a different protocol, and guessing one from the
-// other is the kind of default config.go refuses.
+// other is the kind of default config.go refuses (fxts_common/docs/adr/0009).
 //
 // Partition counts are read, but only to ask the broker the right question — a
 // partitioned topic answers about its partitions and nothing at its own name. They
-// are not checked against anything: the topics are trading's to create, and the
-// contract says what they carry rather than how they are spread.
+// are not checked against anything: whoever operates the cluster creates the
+// topics, and the contract says what they carry rather than how they are spread.
 func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics, error) {
 	a := newAdmin(adminURL)
 	if err := a.healthy(ctx); err != nil {
@@ -58,13 +57,12 @@ func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		// Both of trading's profiles create these before anything starts: a one-shot
-		// under the pulsar profile, the same job under its kafka profile. They are
-		// trading's topics, and a subscribe or a send here would create one instead —
-		// a topic nobody publishes to, watched by a process that reports itself
-		// healthy.
-		return nil, fmt.Errorf("pulsar: topics do not exist: %s — fxts_trading creates them before the service starts, "+
-			"and the service will not let a client conjure empty ones nobody publishes to",
+		// A fresh stack creates these with a one-shot before anything starts. They
+		// are the operator's topics, and a subscribe or a send here would create one
+		// instead — a topic nobody publishes to, watched by a process that reports
+		// itself healthy.
+		return nil, fmt.Errorf("pulsar: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, "+
+			"and the service will not let a client conjure empty ones nobody publishes to (fxts_common/docs/adr/0003)",
 			strings.Join(missing, ", "))
 	}
 	return broker.NewTopics(verified...), nil

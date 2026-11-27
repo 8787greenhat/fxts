@@ -426,10 +426,10 @@ type Producer struct {
 //
 // Refusing locally rather than relying on the cluster's auto-creation setting is
 // the difference between the service not creating topics and not being the one
-// that happens to create them: auto-creation is a broker-wide setting, trading
-// turns it on so its own dead-letter topics can appear on first use, and a topic
-// the service publishes to that does not exist is a misconfiguration whose honest
-// answer is an error, not a new empty topic nobody consumes.
+// that happens to create them: auto-creation is a broker-wide setting that nobody
+// here owns, and a topic the service publishes to that does not exist is a
+// misconfiguration whose honest answer is an error, not a new empty topic nobody
+// consumes (fxts_common/docs/adr/0003).
 func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 	if verified == nil {
 		return nil, errors.New("kafka: producer needs the topics Gate verified")
