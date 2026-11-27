@@ -226,8 +226,8 @@ Postgres is the serialization point (ADR-0002). The rules that keep it that way:
 
 `DB_MAX_CONNS` bounds the pool. Raise it together with the number of partition
 workers, or workers queue on the pool instead of on the broker;
-`fxts_db_acquire_waits_total` tells you which is happening, and `fxts_db_connections`
-shows what the pool is holding.
+`fxts_trading_db_acquire_waits_total` tells you which is happening, and
+`fxts_trading_db_connections` shows what the pool is holding.
 
 ## What is deliberately not here
 

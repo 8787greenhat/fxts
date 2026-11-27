@@ -40,7 +40,7 @@ vocabulary changes the field a security rule reads.
 
 ## Consequences
 
-- `docs/MESSAGES.md` documents the vocabulary, and `internal/repo/schema.sql` mirrors
+- `fxts_common/docs/MESSAGES.md` documents the vocabulary, and `internal/repo/schema.sql` mirrors
   it in the `closes.source` CHECK; the two lists must be kept in step.
 - The one authorization rule is unchanged and still about the publisher: `FORCE_CLOSE`
   requires `RISK_ENGINE`. A gateway role, however privileged, cannot reach it.

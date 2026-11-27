@@ -16,16 +16,16 @@ standalone — and the commands are the ones that produced the quoted output.
 |---|---|
 | One binary | `go build ./cmd/tradingd`. The Kafka and Pulsar clients are both compiled in; `MQ_KIND` picks one at startup, so the artifact deployed to either broker is the same artifact. |
 | A PostgreSQL it can write | `DATABASE_URL`, no default. The service applies `internal/repo/schema.sql` on every start (ADR-0007) and owns three tables: `accounts`, `orders`, `closes`. |
-| A broker it can produce to and consume from | `KAFKA_BROKERS` or `PULSAR_URL`, no default. Four topics plus three dead-letter topics, listed below. |
+| A broker it can produce to and consume from | `KAFKA_BROKERS` or `PULSAR_URL` plus `PULSAR_ADMIN_URL`, no default. Four topics plus three dead-letter topics, listed below. The service asks the broker whether they exist and refuses to start if one is missing; it never creates one (fxts_common/docs/adr/0003). |
 | A clock that agrees with the senders | `CMD_MAX_AGE`, `CMD_MAX_SKEW` and `QUOTE_MAX_AGE` all compare received timestamps to this process's clock. |
-| One port | `HOST:PORT`, serving `/healthz`, `/metrics`, `/debug/pprof/`. Nothing trades on it. |
+| One port | `HOST:DEBUG_PORT`, serving `/healthz`, `/readyz`, `/metrics`, `/debug/pprof/`. Nothing trades on it. |
 
-With `MQ_KIND`, the broker endpoint or `DATABASE_URL` missing, the process exits at
+With `MQ_KIND`, the broker endpoints or `DATABASE_URL` missing, the process exits at
 startup rather than guessing — a trading service that looks healthy while writing
 nothing is worse than one that is not running.
 
 Build it from a pinned commit and record that commit in your deployment metadata: the
-wire contract is versioned (`docs/MESSAGES.md`, "Versioning") and this binary refuses
+wire contract is versioned (`fxts_common/docs/MESSAGES.md`, "Versioning") and this binary refuses
 what it cannot parse instead of guessing at a newer sender.
 
 ## Pointing it at an existing PostgreSQL
@@ -105,7 +105,7 @@ partition workers it runs, which is the number of partitions it owns. So:
 Postgres max_connections ≥ instances × DB_MAX_CONNS + headroom for operators and monitoring
 ```
 
-`fxts_db_acquire_waits_total` climbing while `fxts_db_connections{state="max"}` sits at
+`fxts_trading_db_acquire_waits_total` climbing while `fxts_trading_db_connections{state="max"}` sits at
 the ceiling means the pool is the bottleneck; the fix is either more connections or
 fewer partition workers, and `docs/DATABASE.md` explains the trade.
 
@@ -204,7 +204,7 @@ second path to a balance that `fx.trades` already carries.
 
 ## Pointing it at an existing Kafka or Redpanda
 
-Topics and partition counts are contract, not configuration (`docs/MESSAGES.md`,
+Topics and partition counts are contract, not configuration (`fxts_common/docs/MESSAGES.md`,
 "Topics"):
 
 | Topic | Partitions | Key | Trading's role | Subscription |
@@ -230,9 +230,10 @@ rpk topic create fx.orders fx.accounts fx.trades --partitions 6
 rpk topic create fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq --partitions 1
 ```
 
-The producer does ask the broker to create topics (`kgo.AllowAutoTopicCreation()`), so
-with auto-creation disabled a missing dead-letter topic shows up exactly once, like
-this verified run with `fx.quotes.dlq` deleted:
+The producer does not ask the broker to create anything: it refuses to start when a
+topic it needs is missing (`fxts_common/docs/adr/0003`), so a missing dead-letter topic
+is a startup failure rather than a dropped message. Before that gate existed, a missing
+`fx.quotes.dlq` showed up exactly once, like this verified run:
 
 ```
 ERROR dead-letter publish failed, message dropped topic=fx.quotes code=VALIDATION key=garbage err=UNKNOWN_TOPIC_OR_PARTITION
@@ -240,7 +241,7 @@ ERROR dead-letter publish failed, message dropped topic=fx.quotes code=VALIDATIO
 
 The partition does not stall — the message is acknowledged and its lag stayed at zero —
 but the payload is dropped rather than parked, and that condition is a log line and not
-a counter (`fxts_dlq_published_total` only counts successes). Pre-create the `.dlq`
+a counter (`fxts_trading_dlq_published_total` only counts successes). Pre-create the `.dlq`
 topics, and alert on `dead-letter publish failed`.
 
 **The quotes subscription is per instance, and the default is a hostname.** Broadcast on
@@ -253,7 +254,7 @@ than one instance runs.
 
 Verified on 2026-11-24 with two instances on one machine forced into the same
 `GROUP_QUOTES`. The priced one answered its share of commands normally, with
-`fxts_quote_symbols 8`. The unpriced one: `fxts_quote_symbols 0`, not one `PLACE_ORDER`
+`fxts_trading_quote_symbols 8`. The unpriced one: `fxts_trading_quote_symbols 0`, not one `PLACE_ORDER`
 or `CLOSE_ORDER` accepted, 569 refusals under `NO_QUOTE` — and `/healthz` answering 200
 on both. It still accepted `CREATE_ACCOUNT` commands, because those need no price, which
 is what makes this the one configuration mistake that can leave an instance looking
@@ -282,7 +283,11 @@ offsets are committed only after the transaction committed (ADR-0001).
 
 ## Pointing it at an existing Pulsar
 
-`MQ_KIND=pulsar` with `PULSAR_URL=pulsar://broker:6650`. Topic names go to the client
+`MQ_KIND=pulsar` with `PULSAR_URL=pulsar://broker:6650` and
+`PULSAR_ADMIN_URL=http://broker:8080`. The admin endpoint is not optional: it is how the
+startup gate learns whether the topics exist, and the Pulsar client offers no client-side
+way to decline a topic that would otherwise be conjured with the namespace's topic type
+(fxts_common/docs/adr/0002, fxts_common/docs/adr/0009). Topic names go to the client
 verbatim, so the tenant and namespace are part of the name you configure, and the
 dead-letter topic follows it:
 
@@ -303,7 +308,7 @@ There is no `Broadcast` subscription type in the Go client — the client offers
 `Exclusive`, `Shared`, `Failover` and `KeyShared` — so quotes fan out the way they do on
 Kafka: a subscription name that only this instance uses. Same consequence, `INSTANCE_ID`
 must be unique per process. Verified with two instances against `fx.quotes` partitioned at
-one: each answered `fxts_quote_symbols 8`, and `topics subscriptions` listed exactly the
+one: each answered `fxts_trading_quote_symbols 8`, and `topics subscriptions` listed exactly the
 two cursors those instances owned.
 
 Everything below was verified on 2026-11-24 against a Pulsar 4.0.4 standalone, with the
@@ -415,7 +420,7 @@ What auto-creation actually does, measured rather than assumed:
   ERROR dead-letter publish failed, message dropped topic=persistent://fx/trading/fx.orders code=VALIDATION key=poison err=pulsar: producer for persistent://fx/trading/fx.orders.dlq: TopicNotFound
   ```
 
-  `fxts_dlq_published_total` counts successes only, so alert on the log line.
+  `fxts_trading_dlq_published_total` counts successes only, so alert on the log line.
 - `pulsar-admin` has no `produce` command, so checking where a poison message lands needs
   a client: publish bytes that are not a valid envelope to a command topic, then read the
   parked copy with `topics peek-messages -n 1 --subscription probe <dlq topic>-partition-0`.
@@ -423,7 +428,7 @@ What auto-creation actually does, measured rather than assumed:
   name is refused outright, `Peek messages on a partitioned topic is not allowed`. The
   command needs a subscription name and leaves a cursor behind. What came back for one
   garbage message: the payload unchanged, and properties `error_code=VALIDATION`,
-  `error` and `source_topic`, with `fxts_dlq_published_total` at 1.
+  `error` and `source_topic`, with `fxts_trading_dlq_published_total` at 1.
 
 ### Producers are per topic, so a topic that appears later is used
 
@@ -437,12 +442,12 @@ the next send. Two verified consequences:
 - A dead-letter topic created after the failure is used from the next message onward. With
   auto-creation off and `fx.orders.dlq` deleted, one poison message produced the `ERROR`
   above and no counter; restoring auto-creation and publishing a second poison message
-  dead-lettered it immediately — `fxts_dlq_published_total{topic="persistent://fx/trading/fx.orders"} 1`.
+  dead-lettered it immediately — `fxts_trading_dlq_published_total{topic="persistent://fx/trading/fx.orders"} 1`.
   The topic Pulsar created for the purpose was non-partitioned (`"partitions" : 0`), which
   is another reason to pre-create them.
 - A deleted result topic costs events, not rows. With `fx.trades` deleted mid-run at
   200 cmd/s, tradingd logged 525 `produce failed, events dropped` lines and
-  `fxts_produce_failures_total` reached 1 258, while `orders` took 1 898 rows and `closes`
+  `fxts_trading_produce_failures_total` reached 1 258, while `orders` took 1 898 rows and `closes`
   1 701 — the database never noticed. Recreating the topic stopped the failures at once:
   the last failure line was at the moment the topic existed again, and no `ProducerClosed`
   line appeared at all. While it was missing, every send attempted to build a producer, so
@@ -593,9 +598,10 @@ Everything the process reads. Nothing guessable has a default; everything tunabl
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `MQ_KIND` | — | `kafka` or `pulsar`. Fatal if unset or misspelled. |
+| `MQ_KIND` | — | `kafka` or `pulsar`. Fatal if unset or misspelled. A named kind is checked against the endpoints that kind needs, even for a process that needs no broker. |
 | `KAFKA_BROKERS` | — | Comma-separated seed brokers. |
 | `PULSAR_URL` | — | Pulsar service URL. |
+| `PULSAR_ADMIN_URL` | — | Pulsar's HTTP admin endpoint. Required under `MQ_KIND=pulsar` because that is the only way to ask whether the topics exist before connecting (`fxts_common/docs/adr/0009`). |
 | `DATABASE_URL` | — | libpq-style DSN; TLS, pooler and exec-mode options go here. |
 | `DB_MAX_CONNS` | 16 | Pool ceiling per instance. |
 | `TOPIC_ORDERS` / `TOPIC_ACCOUNTS` / `TOPIC_QUOTES` / `TOPIC_TRADES` | `fx.orders` … | Topic names; `.dlq` is derived from the command topics. |
@@ -611,7 +617,7 @@ Everything the process reads. Nothing guessable has a default; everything tunabl
 | `CMD_MAX_SKEW` | 5s | Further ahead than this is `FUTURE_TIMESTAMP`; a future-stamped quote batch is dropped. |
 | `TX_TIMEOUT` | 5s | One batch transaction. Above 5s it is clamped by `repo.ApplyTimeout`. |
 | `RETRY_ATTEMPTS` | 3 | Infrastructure retries before a command is answered `FAILED`. Business refusals are never retried. |
-| `HOST` / `PORT` | `0.0.0.0` / `8081` | The debug port: `/healthz`, `/metrics`, `/debug/pprof/`. |
+| `HOST` / `DEBUG_PORT` | `0.0.0.0` / `8081` | The operational port: `/healthz` (liveness), `/readyz`, `/metrics`, `/debug/pprof/` (`docs/adr/0016`). |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 
 Configuration comes from the process environment and nothing else: the binary never opens
@@ -628,9 +634,9 @@ gateway and the quote publisher. What skew looks like:
 
 | Symptom | Cause |
 |---|---|
-| `fxts_rejections_total{code="FUTURE_TIMESTAMP"}` growing | This clock is behind the senders by more than `CMD_MAX_SKEW`. |
-| `fxts_rejections_total{code="STALE_COMMAND"}` growing | This clock is ahead of the senders by more than `CMD_MAX_AGE`. |
-| `fxts_rejections_total{code="QUOTE_STALE"}` growing while `fx.quotes` has no lag | This clock is ahead of the publisher, or the publisher has stopped. `fxts_quote_symbols` distinguishes them: a symbol count that fell means the feed. |
+| `fxts_trading_rejections_total{code="FUTURE_TIMESTAMP"}` growing | This clock is behind the senders by more than `CMD_MAX_SKEW`. |
+| `fxts_trading_rejections_total{code="STALE_COMMAND"}` growing | This clock is ahead of the senders by more than `CMD_MAX_AGE`. |
+| `fxts_trading_rejections_total{code="QUOTE_STALE"}` growing while `fx.quotes` has no lag | This clock is ahead of the publisher, or the publisher has stopped. `fxts_trading_quote_symbols` distinguishes them: a symbol count that fell means the feed. |
 
 ## Running it under systemd
 
@@ -666,19 +672,22 @@ not something to publish to a network you do not control.
 
 In order, each one checking something the previous one cannot:
 
-1. `curl -fsS http://HOST:PORT/healthz` — 200 means the database is reachable, the
-   schema applied, and the broker clients were built. It is readiness, not liveness: the
-   process exits on a dependency it cannot reach.
-2. `curl -s http://HOST:PORT/metrics | grep '^fxts_'` — counters exist, and
-   `fxts_quote_symbols` is above zero once anything has been published on the quote
+1. `curl -fsS http://HOST:DEBUG_PORT/healthz` — 200 means the process is running. It
+   is liveness and nothing more (`fxts_common/docs/adr/0006`): a process that started
+   has already passed the checks that matter, because it exits at startup on a
+   dependency it cannot reach. `curl -fsS http://HOST:DEBUG_PORT/readyz` is the one
+   that answers 503 until the database is reachable, the schema has applied and the
+   broker clients are built — which is what `scripts/measure.sh` waits on.
+2. `curl -s http://HOST:DEBUG_PORT/metrics | grep '^fxts_'` — counters exist, and
+   `fxts_trading_quote_symbols` is above zero once anything has been published on the quote
    topic. It starts at zero on an empty quote topic — a fresh `fx.quotes` answered
-   `fxts_quote_symbols 0` and then `8` after one quote batch — so read it after step 3,
+   `fxts_trading_quote_symbols 0` and then `8` after one quote batch — so read it after step 3,
    not before. Zero with messages on the topic means the quote subscription is shared
    with another instance (see `INSTANCE_ID` above), and then every close is refused with
    `NO_QUOTE`.
 3. Publish one command and one quote batch, and read the answer:
-   `docs/MESSAGES.md` has the shape of both. One `OK` on `fx.trades` proves the whole
-   path — decode, price, lock, guard, write, publish, ack.
+   `fxts_common/docs/MESSAGES.md` has the shape of both. One `OK` on `fx.trades` proves
+   the whole path — decode, price, lock, guard, write, publish, ack.
 4. Run the invariant query from `docs/DATABASE.md`. No rows.
 5. Check the broker: consumer lag for `fxts-trading-orders` and `fxts-trading-accounts`
    is near zero, and the group has the members you expect —
@@ -686,9 +695,20 @@ In order, each one checking something the previous one cannot:
    from the cursors: `pulsar-admin topics subscriptions persistent://fx/trading/fx.orders`
    lists one subscription and `topics stats` shows its `msgBacklog` per partition. On
    `fx.quotes` it should list exactly one cursor per running instance.
-6. Prove the dead-letter path with one garbage message, the three commands at the end of
-   `docs/MESSAGES.md`. The payload comes back unchanged with the three headers, and the
-   group's lag stays at zero — this is what that demo produced on 2026-11-24:
+6. Prove the dead-letter path with one garbage message. The load generator cannot
+   exercise it — `cmd/loadgen` only emits well-formed commands by design — so publish
+   bytes that are not a valid envelope while an instance is running and read the
+   parked copy:
+
+   ```bash
+   printf '{"command_id":"not-a-uuid","command_type":"PLACE_ORDER","source":"USER","timestamp":1}\n' \
+     | podman exec -i fxts-trading-redpanda rpk topic produce fx.orders -k dead1 --brokers 127.0.0.1:9092
+   podman exec fxts-trading-redpanda rpk topic consume fx.orders.dlq -n 1 --brokers 127.0.0.1:9092
+   podman exec fxts-trading-redpanda rpk group describe fxts-trading-orders -t --brokers 127.0.0.1:9092
+   ```
+
+   The payload comes back unchanged with the three headers, and the group's lag stays
+   at zero — this is what that demo produced on 2026-11-24:
 
    ```
    "key": "error_code", "value": "VALIDATION"
@@ -700,7 +720,7 @@ In order, each one checking something the previous one cannot:
    envelope with any client and read the parked copy with `topics peek-messages -n 1
    --subscription probe <dlq topic>-partition-0`. The same three properties came back
    (`error_code=VALIDATION`, `error`, `source_topic`) plus the original payload byte for
-   byte, and `fxts_dlq_published_total` moved to 1.
+   byte, and `fxts_trading_dlq_published_total` moved to 1.
 
 For a load test, `cmd/loadgen` publishes real commands and reads real answers: point it
 at a staging cluster and a staging database. `scripts/measure.sh` is destructive by
@@ -711,16 +731,16 @@ design — it deletes every topic, truncates the trading tables and kills any ru
 
 | Signal | What it means, and what to do |
 |---|---|
-| `fxts_rejections_total{code=…}` | The primary signal (ADR-0010). One increment per answer published, not per attempt made, so the counter and the events on `fx.trades` are the same number. `INSUFFICIENT_QUOTA` and `ORDER_NOT_OPEN` are ordinary business answers; they cost the service nothing extra. A code that was not there yesterday is a contract problem, and `docs/MESSAGES.md` names every code. |
-| `fxts_quote_symbols` at 0 | This instance holds no prices, so every trade command it is given will be refused while account commands still succeed. Either its quote subscription is shared with another instance (`INSTANCE_ID`, above) or the feed has stopped. `fxts_quote_discarded_total` moving at the same time points at the feed. |
-| `fxts_batch_rollbacks_total`, `fxts_drain_items_total` | Anything above zero is a race between two workers, an assertion that failed inside one transaction, or an account-command failure. Since ADR-0010 a refusal is not a rollback, so sustained growth here is a fault, not load. |
-| `fxts_infra_failures_total` | Commands answered `FAILED` with `error_code=INTERNAL` after `RETRY_ATTEMPTS`; `fxts_infra_retries_total` counts the attempts before that. Postgres or the broker is unreachable or timing out. Senders are told to retry these with the same ids. |
-| `fxts_produce_failures_total` | `fx.trades` publishes dropped. Not a correctness problem (ADR-0008) but clients waiting on answers will see them as one. On Pulsar the usual cause is the topic itself: deleted, or deleted-then-recreated as a single-partition topic by auto-creation. |
+| `fxts_trading_rejections_total{code=…}` | The primary signal (ADR-0010). One increment per answer published, not per attempt made, so the counter and the events on `fx.trades` are the same number. `INSUFFICIENT_QUOTA` and `ORDER_NOT_OPEN` are ordinary business answers; they cost the service nothing extra. A code that was not there yesterday is a contract problem, and `fxts_common/docs/MESSAGES.md` names every code. |
+| `fxts_trading_quote_symbols` at 0 | This instance holds no prices, so every trade command it is given will be refused while account commands still succeed. Either its quote subscription is shared with another instance (`INSTANCE_ID`, above) or the feed has stopped. `fxts_trading_quote_discarded_total` moving at the same time points at the feed. |
+| `fxts_trading_batch_rollbacks_total`, `fxts_trading_drain_items_total` | Anything above zero is a race between two workers, an assertion that failed inside one transaction, or an account-command failure. Since ADR-0010 a refusal is not a rollback, so sustained growth here is a fault, not load. |
+| `fxts_trading_infra_failures_total` | Commands answered `FAILED` with `error_code=INTERNAL` after `RETRY_ATTEMPTS`; `fxts_trading_infra_retries_total` counts the attempts before that. Postgres or the broker is unreachable or timing out. Senders are told to retry these with the same ids. |
+| `fxts_trading_produce_failures_total` | `fx.trades` publishes dropped. Not a correctness problem (ADR-0008) but clients waiting on answers will see them as one. On Pulsar the usual cause is the topic itself: deleted, or deleted-then-recreated as a single-partition topic by auto-creation. |
 | log line `dead-letter publish failed` | A `.dlq` topic does not exist and the broker will not create it. On Kafka that is `UNKNOWN_TOPIC_OR_PARTITION`; on Pulsar it is `TopicNotFound`, and the usual cause is the broker's own inactive-topic deletion removing a dead-letter topic nobody consumes — which it does to partitioned topics too, within minutes of the last message (see the Pulsar section). Garbage is being dropped. Recreate the topic, and set the namespace's inactive-topic policy so it is not removed again; `topics stats …-partition-0` is how you tell "deleted" from "the metadata says it exists". |
-| `fxts_db_acquire_waits_total` | Pool starvation: raise `DB_MAX_CONNS` with `max_connections`, or reduce partition workers. |
-| `fxts_queue_depth`, broker lag | `QUEUE_MAX_MSGS` filled, so the broker stopped fetching that partition. Lag with small batches means workers are starved; lag with full batches means they are behind. |
-| `fxts_command_latency_seconds` | Publish to `fx.trades`, which is what the SLO is written against (p99 ≤ 50ms at 2 000 cmd/s) and the only latency number that includes queue time. |
-| `fxts_batch_age_seconds` near `BATCH_MAX_AGE` with tiny batches | The flush window is paying latency for work that never accumulated; lower `BATCH_MAX_MSGS` or accept a shorter `BATCH_MAX_AGE`. |
+| `fxts_trading_db_acquire_waits_total` | Pool starvation: raise `DB_MAX_CONNS` with `max_connections`, or reduce partition workers. |
+| `fxts_trading_queue_depth`, broker lag | `QUEUE_MAX_MSGS` filled, so the broker stopped fetching that partition. Lag with small batches means workers are starved; lag with full batches means they are behind. |
+| `fxts_trading_command_latency_seconds` | Publish to `fx.trades`, which is what the SLO is written against (p99 ≤ 50ms at 2 000 cmd/s) and the only latency number that includes queue time. |
+| `fxts_trading_batch_age_seconds` near `BATCH_MAX_AGE` with tiny batches | The flush window is paying latency for work that never accumulated; lower `BATCH_MAX_MSGS` or accept a shorter `BATCH_MAX_AGE`. |
 
 ## What deployment cannot fix
 

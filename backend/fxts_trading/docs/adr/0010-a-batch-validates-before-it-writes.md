@@ -84,11 +84,11 @@ refusal, and rolls back where they cannot.
   no revoke hook to add to Pulsar, no TTL to tune, no `ACCOUNTS_MAX` to bound, and no
   `fxts_accounts_cached` to watch.
 - A hopeless order costs one statement inside a transaction that commits, instead of a
-  rolled-back transaction plus one per item. `fxts_batch_rollbacks_total` and
-  `fxts_drain_items_total` now mean "the batch could not diagnose this", not "an order was
+  rolled-back transaction plus one per item. `fxts_trading_batch_rollbacks_total` and
+  `fxts_trading_drain_items_total` now mean "the batch could not diagnose this", not "an order was
   refused". A run with thousands of `INSUFFICIENT_QUOTA` answers and zero rollbacks is the
   new normal; a rollback at all is the thing worth reading.
-- `fxts_rejections_total` counts answers, not attempts. A close is priced at validation,
+- `fxts_trading_rejections_total` counts answers, not attempts. A close is priced at validation,
   again inside the transaction, and a third time on the drain; the freshness check used to
   increment the counter at every lookup that failed, so one refused command was reported as
   two or three. It is now incremented where the `fx.trades` event is built, which is the

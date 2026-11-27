@@ -51,7 +51,7 @@ seen locally.
   snapshot. Duplicated quotes across instances are the intended cost of removing the
   shared cache.
 - Quote lag is invisible as backlog and visible as refusals: watch
-  `fxts_quote_discarded_total` and `QUOTE_STALE` rejections, not consumer lag, on
+  `fxts_trading_quote_discarded_total` and `QUOTE_STALE` rejections, not consumer lag, on
   `fx.quotes`.
 - Partition counts are part of the contract: 6 for the command topics and
   `fx.trades`, 1 for quotes and the DLQs. A local topic with one partition cannot

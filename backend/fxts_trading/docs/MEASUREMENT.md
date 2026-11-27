@@ -19,9 +19,14 @@ OUTDIR=/tmp/sweep-a scripts/measure.sh             # keep a sweep's evidence ins
 It is destructive by design: it kills every `tradingd`, deletes every topic, recreates
 them at the partition counts `compose.yaml` contracts, truncates the trading tables,
 then runs the generator and checks the ledger afterwards. Before measuring anything it
-refuses to proceed unless `/healthz` answers, the consumer group has exactly one member,
+refuses to proceed unless `/readyz` answers, the consumer group has exactly one member,
 and lag is zero — and it snapshots `/metrics` before and after each window, so the
 numbers below are deltas over the run rather than totals from a series that predates it.
+
+The counter names in the recorded runs below are written as `fxts_trading_*`
+(`docs/adr/0015`). The runs themselves were recorded before that rename, so the raw
+snapshots in `$OUTDIR` from those sweeps carry the shorter names: the numbers are the
+same, only the names in them moved.
 
 Every run leaves its raw evidence in `$OUTDIR`: `lg-<name>.log` (the generator's own
 report), `m-<name>-{before,after}.txt` (the metric snapshots), `check-<name>.txt` (the
@@ -59,7 +64,7 @@ Every one of these has produced a number that looked like a result:
   connection failure against a service that is up.
 - **`status` is uppercase.** `where status = 'open'` reports zero open orders for every
   account, which reads like a clean run.
-- **Ports.** `PORT=8090` for local runs: 8081 collides with a leftover binary and 8080
+- **Ports.** `DEBUG_PORT=8090` for local runs: 8081 collides with a leftover binary and 8080
   is an unrelated SSH tunnel.
 - **`rpk group describe` rejects `-m` together with `-t`.** Ask for members and lag in
   two calls; the summary line carries both fields either way.
@@ -96,7 +101,7 @@ and how much of what it sent was answered.
 
 ## What held, in every run
 
-Recorded 2026-11-23 with the protocol above: one instance, `PORT=8090`,
+Recorded 2026-11-23 with the protocol above: one instance, `PORT=8090` (`DEBUG_PORT` today, `docs/adr/0016`),
 `DB_MAX_CONNS=16`, `redpanda --smp=1`, Kafka, 20s windows, close ratio 0.5. Six runs,
 two sweeps, all at the default balance. In all six:
 
@@ -109,9 +114,9 @@ two sweeps, all at the default balance. In all six:
 | A `closes` row whose `account_id` is not its order's     | 0 — money is never credited to the wrong account |
 | `orders.margin <= 0`                                     | 0 |
 | Consumer group lag five seconds after the window         | 0, one member |
-| `fxts_batch_rollbacks_total`, `fxts_drain_items_total`, `fxts_infra_retries_total`, `fxts_infra_failures_total`, `fxts_produce_failures_total`, `fxts_dlq_published_total` | delta 0 |
+| `fxts_trading_batch_rollbacks_total`, `fxts_trading_drain_items_total`, `fxts_trading_infra_retries_total`, `fxts_trading_infra_failures_total`, `fxts_trading_produce_failures_total`, `fxts_trading_dlq_published_total` | delta 0 |
 | `WARN` lines in the instance's log                       | 0 |
-| `fxts_db_acquire_waits_total`                            | delta 1 — 16 connections were never the limit |
+| `fxts_trading_db_acquire_waits_total`                            | delta 1 — 16 connections were never the limit |
 
 That is the part a laptop can carry: correctness under load, with the ledger as the
 oracle. None of the failure paths fired, which is exactly why the failure taxonomy is
@@ -143,8 +148,8 @@ counter: `/tmp/opencode/trades-before.jsonl` is every event the old run produced
 | Refusals counted by the service | `INSUFFICIENT_QUOTA` 832, `ORDER_NOT_OPEN` 3 153, `QUOTE_STALE` 7 174 — sampled while 19 112 commands were still being answered | `INSUFFICIENT_QUOTA` 3 268, `ORDER_NOT_OPEN` 2 261, `QUOTE_STALE` 0 — the same integers the generator saw |
 | Refusals the generator saw | 684 + 301 — the rest were answered after it had stopped listening | 3 268 + 2 261 — every one, under the same codes and the same counts as the service's counters |
 | Answers on `fx.trades` | 25 488 events for 29 920 commands, 25 488 distinct `command_id`s: 4 432 commands were answered late or not at all, none twice | 31 896 events for 31 896 published commands, 31 896 distinct `command_id`s — exactly one answer per command |
-| `fxts_batch_rollbacks_total` | 210 | 0 |
-| `fxts_drain_items_total` | 12 549 | 0 |
+| `fxts_trading_batch_rollbacks_total` | 210 | 0 |
+| `fxts_trading_drain_items_total` | 12 549 | 0 |
 | Round trip p50 / p99 | 7 305 ms / 15 677 ms | 1 258 ms / 2 126 ms |
 | Lag 5s after the window | 8 283 | 0 |
 | `WARN` lines | 256 | 0 |
@@ -173,7 +178,7 @@ on their way when it stopped listening.
 
 ### What the rejection counters count
 
-`fxts_rejections_total` counts answers, not attempts, as of 2026-11-24. A close is
+`fxts_trading_rejections_total` counts answers, not attempts, as of 2026-11-24. A close is
 priced at validation, again inside the transaction, and a third time if the batch is
 drained; the freshness check used to increment the counter at every lookup that failed,
 so one refused command was reported as two or three. `internal/exec/engine.go` now
@@ -211,7 +216,7 @@ The reconciliation that makes each row trustworthy: 2 240 + 1 759 = 3 999 (+100 
 
 Sweep A's 2 000/s run predates one generator fix: `-symbols 20` then cycled eight real
 currency pairs, so a quote batch carried the same symbol twice and the cache discarded
-the second entry as not newer — `fxts_quote_discarded_total` moved by 1 440 in that run
+the second entry as not newer — `fxts_trading_quote_discarded_total` moved by 1 440 in that run
 and nowhere else. The generator now caps `-symbols` at the pairs that exist and says so;
 a run cannot ask for prices nobody can check.
 
@@ -254,7 +259,7 @@ The same six runs, read from the service's own counters rather than the generato
 | Mean transaction | 1.25 ms | 4.26 ms | 1.50 ms | 8.64 ms | 4.09 ms | 11.18 ms |
 | Database time in the 20s window | 3.7 s | 7.4 s | 2.6 s | 2.5 s | 2.0 s | 7.1 s |
 | Database work per command | 0.90 ms | 1.80 ms | 0.26 ms | 0.25 ms | 0.08 ms | 0.29 ms |
-| `fxts_command_latency_seconds`, mean | 8.46 ms | 21.08 ms | 15.61 ms | 94.16 ms | 816.65 ms | 1 140.65 ms |
+| `fxts_trading_command_latency_seconds`, mean | 8.46 ms | 21.08 ms | 15.61 ms | 94.16 ms | 816.65 ms | 1 140.65 ms |
 
 The engine behaved as designed at every rate. At 200/s and 500/s a flush is triggered by
 `BATCH_MAX_AGE`, so a batch waits its 5ms — the deliberate latency cost of batching, and
@@ -323,7 +328,7 @@ Read from the service's own counters, the batching behaved the same on both brok
 | Batches, mean size | 218 × 22.5 | 271 × 18.1 | 192 × 52.6 | 729 × 3.5 and 759 × 3.1 |
 | Age at flush | 5.42 ms | 5.49 ms | 5.53 ms | 5.54 ms and 5.55 ms |
 | Transactions, mean | 433 × 6.04 ms | 534 × 5.59 ms | 377 × 9.02 ms | 1 221 × 3.32 and 1 209 × 3.42 ms |
-| `fxts_command_latency_seconds`, mean | 42.68 ms | 41.38 ms | 82.50 ms | 21.83 ms and 21.53 ms |
+| `fxts_trading_command_latency_seconds`, mean | 42.68 ms | 41.38 ms | 82.50 ms | 21.83 ms and 21.53 ms |
 | Database work per command | 0.53 ms | 0.61 ms | 0.34 ms | 1.58 ms and 1.77 ms |
 
 The two-instance row is `docs/DEPLOYING.md`'s scaling claim measured: one offered load of
@@ -351,8 +356,8 @@ the number of workers. Four counters tell you which limit you hit:
 
 | Counter | What it says |
 | --- | --- |
-| `fxts_db_acquire_waits_total` | Workers queueing on the pool rather than on the broker |
-| `fxts_batch_rollbacks_total`, `fxts_drain_items_total` | What the batch could not diagnose, turned into one-at-a-time applies. Since ADR-0010 a refusal is not a rollback, so anything above zero here is a race, an assertion that failed inside one transaction, or an account command — not an order that ran out of money |
-| `fxts_rejections_total{code=…}` | Refusals, named, one increment per answer published. This is where a quota-exhausted workload shows up, and it should move without the two counters above moving |
-| `fxts_batch_size`, `fxts_batch_age_seconds` | Whether you are paying `BATCH_MAX_AGE` for work that never accumulated: small batches with high lag means workers are starved, not slow |
-| `fxts_tx_duration_seconds` | Database work per transaction, which is what more instances do not reduce |
+| `fxts_trading_db_acquire_waits_total` | Workers queueing on the pool rather than on the broker |
+| `fxts_trading_batch_rollbacks_total`, `fxts_trading_drain_items_total` | What the batch could not diagnose, turned into one-at-a-time applies. Since ADR-0010 a refusal is not a rollback, so anything above zero here is a race, an assertion that failed inside one transaction, or an account command — not an order that ran out of money |
+| `fxts_trading_rejections_total{code=…}` | Refusals, named, one increment per answer published. This is where a quota-exhausted workload shows up, and it should move without the two counters above moving |
+| `fxts_trading_batch_size`, `fxts_trading_batch_age_seconds` | Whether you are paying `BATCH_MAX_AGE` for work that never accumulated: small batches with high lag means workers are starved, not slow |
+| `fxts_trading_tx_duration_seconds` | Database work per transaction, which is what more instances do not reduce |

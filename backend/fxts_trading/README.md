@@ -45,9 +45,9 @@ float.
 
 | Question | Where the answer is |
 | ----------------------------------------------- | --------------------- |
-| What do the words mean here — balance, quota, margin? | `GLOSSARY.md` |
+| What do the words mean here — balance, quota, margin? | `GLOSSARY.md`, and `fxts_common/GLOSSARY.md` for the words the wire defines |
 | What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
-| What is on the wire, including every status and error code? | `docs/MESSAGES.md` |
+| What is on the wire, including every status and error code? | `fxts_common/docs/MESSAGES.md` |
 | What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
 | How do I deploy it against a Postgres and a broker I already run? | `docs/DEPLOYING.md` |
 | What may be read from outside this service, and by whom? | `docs/DATABASE.md`, "What other services read" |
@@ -60,23 +60,27 @@ float.
 ```
 cmd/tradingd/       entrypoint: config, database, broker choice, engines, shutdown
 cmd/loadgen/        fixed-rate generator + fx.trades round-trip percentiles
-internal/broker/    the transport seam — Kafka and Pulsar implementations
 internal/exec/      the batch engine: validate, price, apply, drain, publish, ack
 internal/repo/      Postgres: pool, schema.sql, batch applies, one-at-a-time apply
-internal/model/     envelopes, payloads, quotes, events, money — the apply seam
-internal/quote/     the price snapshot every worker reads
+internal/model/     the apply seam — the database-side vocabulary over the wire's types
 internal/metrics/   what a batch looked like and why commands were refused
 internal/config/    environment reading; nothing guessable has a default
-internal/logger/    text logging, same shape as fxts_gateway
-internal/debug/     /healthz, /metrics, /debug/pprof
 docs/adr/           the decisions, and why
 ```
 
+The pieces three services had each written once live in
+`github.com/kurotail/fxts_common` and are imported rather than forked: `wire` for the
+message contract, `broker` with its `kafka` and `pulsar` implementations for the
+transport seam, `quote` for the price snapshot every worker reads, `logger`, `debug`
+for `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`, and `config`, `env`,
+`httpx`, `metrics`, `pguuid`, `membroker` and `itest` alongside them. What stays here
+is the service: batching, the guards, the SQL, and the dead-letter path.
+
 ## Run it
 
-The stack runs on podman, and `config` reads the process environment and nothing else —
-the same convention `fxts_gateway` uses, so an exported variable beats a `.env` file and
-a partial `.env` cannot silently win.
+The stack runs on podman, and config reads the process environment and nothing else —
+the shared convention `fxts_common/config` implements, so an exported variable beats a
+`.env` file and a partial `.env` cannot silently win.
 
 ```bash
 podman compose --profile kafka up -d      # postgres + redpanda + topics
@@ -85,10 +89,12 @@ set -a; . ./.env; set +a                  # podman reads .env itself; the Go pro
 go run ./cmd/tradingd
 ```
 
-Without `MQ_KIND`, the broker endpoint or `DATABASE_URL` the process exits at startup
+Without `MQ_KIND`, the broker endpoints or `DATABASE_URL`, the process exits at startup
 rather than guessing. For Pulsar: `podman compose --profile pulsar up -d` and
-`MQ_KIND=pulsar` with `PULSAR_URL=pulsar://127.0.0.1:6650`, one broker profile at a
-time. Then drive it:
+`MQ_KIND=pulsar` with `PULSAR_URL=pulsar://127.0.0.1:6650` and
+`PULSAR_ADMIN_URL=http://127.0.0.1:8082` — the admin endpoint is what the startup gate
+asks whether the topics exist, and nothing creates them (`fxts_common/docs/adr/0003`).
+One broker profile at a time. Then drive it:
 
 ```bash
 go run ./cmd/loadgen -rate 200 -duration 20s -accounts 100
@@ -97,7 +103,8 @@ go run ./cmd/loadgen -rate 200 -duration 20s -accounts 100
 which prints the rate it actually published, round-trip percentiles from publish to
 `fx.trades`, the rejection breakdown by code, and how much of what it sent was
 answered. It only emits well-formed commands, so the dead-letter path has to be
-exercised by hand: `docs/MESSAGES.md` has the two `rpk` commands that do it.
+exercised by hand: `docs/DEPLOYING.md`, "Verifying a deployment", has the three `rpk`
+commands that do it.
 
 For a measurement rather than a drive, `scripts/measure.sh` resets the broker and the
 database first and checks the ledger afterwards. It is destructive, and
@@ -108,11 +115,12 @@ Kafka or Pulsar cluster — needs no code change and no compose file. `docs/DEPL
 is the checklist: what the database role must be able to do, which topics exist at which
 partition counts, why `INSTANCE_ID` has to be unique, and what to verify afterwards.
 
-On `PORT` (8081 by default, `8090` for local runs — see `docs/MEASUREMENT.md`):
+On `DEBUG_PORT` (8081 by default, `8090` for local runs — see `docs/MEASUREMENT.md`):
 
 | Path             | What                                   |
 | ---------------- | -------------------------------------- |
-| `/healthz`       | ready once consuming, 503 while starting |
+| `/healthz`       | liveness: 200 whenever the process is running (`fxts_common/docs/adr/0006`) |
+| `/readyz`        | 200 once the database, the schema and the broker clients are up; 503 while starting |
 | `/metrics`       | Prometheus: batch size, tx duration, rejections by code, queue depth, pool state |
 | `/debug/pprof/`  | CPU and heap profiles                  |
 

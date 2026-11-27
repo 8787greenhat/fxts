@@ -21,7 +21,7 @@ Publish once. If it fails, log the batch, count it, drop the events, and acknowl
 anyway.
 
 ```
-fxts_produce_failures_total   events dropped, by nothing — the counter is the signal
+fxts_trading_produce_failures_total   events dropped, by nothing — the counter is the signal
 ```
 
 - No retry, no DLQ, no blocking. The row in Postgres is the durable record of the
@@ -37,7 +37,7 @@ fxts_produce_failures_total   events dropped, by nothing — the counter is the 
 - A consumer of `fx.trades` must tolerate a missing event, and can always recover the
   outcome by reading `orders` and `closes` — the natural keys mean the database knows
   what happened, keyed by the same ids the commands named.
-- A broker outage costs status visibility, not correctness. `fxts_produce_failures_total`
+- A broker outage costs status visibility, not correctness. `fxts_trading_produce_failures_total`
   going above zero is the alert, and it is a "status consumers are blind" alert, not a
   "money is wrong" alert.
 - Duplicate events remain possible from redelivery, and every duplicate carries the

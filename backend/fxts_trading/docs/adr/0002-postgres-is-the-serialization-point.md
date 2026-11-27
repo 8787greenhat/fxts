@@ -63,7 +63,7 @@ held, and no correctness decision is ever taken in memory.
   job to find, and the concurrent integration test's job to prevent.
 - The database is on the critical path of every command, so pool exhaustion shows up
   as latency rather than as correctness risk. `DB_MAX_CONNS` bounds it and
-  `fxts_db_acquire_waits_total` says whether workers are queueing on the pool.
+  `fxts_trading_db_acquire_waits_total` says whether workers are queueing on the pool.
 - Since ADR-0010 the sentence "no correctness decision is ever taken in memory" is
   literally true: there is no account state in the process at all. What the batch reads
   under the lock is the decision; the conditional write (`WHERE quota >= $1`,

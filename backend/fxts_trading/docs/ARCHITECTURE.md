@@ -5,10 +5,10 @@ detail documents:
 
 | Question                                     | Where the answer is   |
 | -------------------------------------------- | --------------------- |
-| What do the words mean here?                 | `GLOSSARY.md`         |
-| What is on the wire?                         | `docs/MESSAGES.md`    |
+| What do the words mean here?                 | `GLOSSARY.md`, `fxts_common/GLOSSARY.md` |
+| What is on the wire?                         | `fxts_common/docs/MESSAGES.md` |
 | What is in the database, and why those types? | `docs/DATABASE.md`   |
-| Why is a decision made this way?             | `docs/adr/0001…0010`  |
+| Why is a decision made this way?             | `docs/adr/0001…0017` |
 | How do I run it?                             | `README.md`           |
 | How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
 
@@ -27,21 +27,22 @@ fx.quotes ─┘        ▲                                             │
 - **One engine per command-topic partition** (`internal/exec`). Each has its own
   queue, its own transactions, its own view of what it answered. A blocked worker
   stalls its partition and leaves the others alone.
-- **One seam to the broker** (`internal/broker`). Kafka (franz-go) and Pulsar
-  (pulsar-client-go) are both compiled in; `MQ_KIND` picks one at startup. Above the
-  seam there are no offsets, no partitions as objects, no subscription types — only
-  `Job` and `Job.Commit`.
+- **One seam to the broker** (`fxts_common/broker`). Kafka (franz-go) and Pulsar
+  (pulsar-client-go) are both compiled in; `MQ_KIND` picks one in `main` at startup
+  (`fxts_common/docs/adr/0002`). Above the seam there are no offsets, no partitions as
+  objects, no subscription types — only `Job` and `Job.Commit`.
 - **`exec` never imports `repo`.** It talks to an `Applier` interface, so the whole
   engine is unit-testable without a database, and the integration tests are where the
   decisions Postgres actually makes get proved. The `Item` the engine hands down and
-  the `Outcome` it answers with belong to `internal/model`, so the seam needs no
-  import in either direction.
+  the `Outcome` it answers with belong to `internal/model`, which is the database-side
+  vocabulary over the wire's types, so the seam needs no import in either direction.
 - **Quotes are broadcast** (every instance sees every price) and **commands are
   partitioned** (6 partitions keyed by `account_id`). Both are contracts, so the
   compose stack creates topics itself — `rpk` on the Kafka profile, `pulsar-admin` on
-  the Pulsar one, since that broker's HTTP admin has no way to create partitions —
-  rather than letting auto-creation decide: an auto-created topic silently has one
-  partition, which caps throughput and puts every account on one worker.
+  the Pulsar one, since that broker's HTTP admin has no way to create partitions — and
+  the process refuses to start on a name it could not confirm
+  (`fxts_common/docs/adr/0003`). An auto-created topic silently has one partition,
+  which caps throughput and puts every account on one worker.
 
 ## Money
 
@@ -81,14 +82,14 @@ key. No dedupe ledger, no transactional producer, no DLQ for failures.
   never mints an id, so redelivery collides with the row it already wrote and is
   answered `OK` from the stored row — never recomputed at a price that has moved. A
   replay reports `data.duplicate: true` and omits the post-state it did not read.
-- A publish failure is logged, counted (`fxts_produce_failures_total`) and dropped:
+- A publish failure is logged, counted (`fxts_trading_produce_failures_total`) and dropped:
   the row is the durable record, so a lost event is recoverable from `orders` and
   `closes` (`docs/adr/0008`).
 - Only uninterpretable messages are dead-lettered: unparseable payloads and unknown
   `command_type`. A business rejection gets an event, not a DLQ.
 - A flush that runs out of its shutdown budget answers what it can and does not
   acknowledge, so one command can be reported `FAILED` and then `OK` on redelivery.
-  That is in the contract (`docs/MESSAGES.md`), not a bug.
+  That is in the contract (`fxts_common/docs/MESSAGES.md`), not a bug.
 
 ## Concurrency
 
@@ -138,13 +139,15 @@ reports what the copy that wrote reported.
   opened at. The quote is fetched after that read, so a close cannot be priced from a
   snapshot the engine held when the message arrived.
 
-## Conventions borrowed from `fxts_gateway`
+## Conventions the three services share
 
-`DATABASE_URL`, `DB_MAX_CONNS`, `HOST`, `PORT`, `LOG_LEVEL`; an `internal/config`
-package of package-level variables plus `Load()`; a `log/slog` text logger; an
-idempotent `schema.sql` applied at startup (`docs/adr/0007`); `.env.example` with a
-gitignored `.env`; a `podman compose` stack. Two services set up the same way are two
-services an operator can reason about.
+`DATABASE_URL`, `DB_MAX_CONNS`, `HOST`, `DEBUG_PORT`, `LOG_LEVEL`; an `internal/config`
+that reads the platform through `config.LoadPlatform` and keeps its own settings
+beside them; a `log/slog` text logger; an idempotent `schema.sql` applied at startup
+(`docs/adr/0007`); `.env.example` with a gitignored `.env`; a `podman compose` stack;
+metric names prefixed `fxts_trading_` (`fxts_common/docs/adr/0007`). These are the
+conventions `fxts_common` exists to hold, so three services set up the same way are
+three services an operator can reason about.
 
 ## Where this diverges from the original spec, and why
 

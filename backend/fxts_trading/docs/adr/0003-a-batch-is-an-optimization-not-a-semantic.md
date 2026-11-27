@@ -42,7 +42,7 @@ replay every item individually, in arrival order.
 
 - A rolled-back batch is slower than a successful one — one failed transaction plus
   N single transactions — so a rollback is an event to watch:
-  `fxts_batch_rollbacks_total` and `fxts_drain_items_total`. A rollback rate that is
+  `fxts_trading_batch_rollbacks_total` and `fxts_trading_drain_items_total`. A rollback rate that is
   not near zero means the pre-check is missing something, or the workload is not what
   the batching assumed. (ADR-0010 removed the pre-check, which is why that sentence
   no longer describes what a nonzero counter means; see the Amendment below.)
@@ -80,7 +80,7 @@ take them under, can answer per item and still commit what it can. So:
   many copies arrive. Beyond those, what else is in the flush changes nothing — which is
   what "an optimization, not a semantic" was always claiming, now with tests that would
   fail if it were false.
-- `fxts_batch_rollbacks_total` and `fxts_drain_items_total` therefore changed meaning.
+- `fxts_trading_batch_rollbacks_total` and `fxts_trading_drain_items_total` therefore changed meaning.
   They were "the pre-check missed something"; they are now "the batch could not name this
   refusal". Near zero is still the expectation, but a run full of refusals is the run that
   proves it.
