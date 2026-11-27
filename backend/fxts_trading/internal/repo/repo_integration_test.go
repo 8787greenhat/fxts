@@ -286,9 +286,9 @@ func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 	require.Equal(t, wire.StatusOK, outcomes[0].Status)
 
 	data := outcomes[0].Data.(wire.CloseData)
-	require.Equal(t, "10.8512000000", data.MarginReturned, "the margin stored at open is what comes back")
-	require.Equal(t, "1.1000000000", data.CloseQuote, "a BUY closes against the ask")
-	require.Equal(t, "1.4880000000", data.BalanceChange,
+	require.Equal(t, "10.8512000000", wire.Text(data.MarginReturned.Money), "the margin stored at open is what comes back")
+	require.Equal(t, "1.1000000000", wire.Text(data.CloseQuote.Money), "a BUY closes against the ask")
+	require.Equal(t, "1.4880000000", wire.Text(data.BalanceChange.Money),
 		"balance moves by the PnL only; the margin returns to quota")
 
 	s = db.snapshot(t, account)
@@ -314,8 +314,8 @@ func TestAShortProfitsWhenThePriceFalls(t *testing.T) {
 	require.NoError(t, err)
 
 	data := outcomes[0].Data.(wire.CloseData)
-	require.Equal(t, "1.0799000000", data.CloseQuote, "a SELL closes against the bid")
-	require.Equal(t, "0.5100000000", data.BalanceChange, "a falling price is a gain for a short")
+	require.Equal(t, "1.0799000000", wire.Text(data.CloseQuote.Money), "a SELL closes against the bid")
+	require.Equal(t, "0.5100000000", wire.Text(data.BalanceChange.Money), "a falling price is a gain for a short")
 
 	s := db.snapshot(t, account)
 	require.True(t, s.Balance.Equal(decimal.RequireFromString("1000.51")))
@@ -511,9 +511,9 @@ func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
 
 	// The replay reports what was credited, and no post-state it did not read.
 	data := outcomes[2].Data.(wire.CloseData)
-	require.Equal(t, "-1.4900000000", data.BalanceChange,
+	require.Equal(t, "-1.4900000000", wire.Text(data.BalanceChange.Money),
 		"the stored close row is the truth about what was credited")
-	require.Empty(t, data.BalanceAfter, "a replay reads the close row, not the account row")
+	require.Nil(t, data.BalanceAfter, "a replay reads the close row, not the account row")
 	raw, err := json.Marshal(outcomes[2].Data)
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "balance_after")
@@ -550,10 +550,10 @@ func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 
 	first := outcomes[0].Data.(wire.CloseData)
 	second := outcomes[1].Data.(wire.CloseData)
-	require.Equal(t, "1.4880000000", first.BalanceChange)
+	require.Equal(t, "1.4880000000", wire.Text(first.BalanceChange.Money))
 	require.Equal(t, first.BalanceChange, second.BalanceChange)
-	require.NotEmpty(t, first.BalanceAfter, "the copy that wrote the close reports the account's post-state")
-	require.Empty(t, second.BalanceAfter, "the copy that wrote nothing cannot report one")
+	require.NotNil(t, first.BalanceAfter, "the copy that wrote the close reports the account's post-state")
+	require.Nil(t, second.BalanceAfter, "the copy that wrote nothing cannot report one")
 
 	s := db.snapshot(t, account)
 	require.Equal(t, 1, s.Closes)
