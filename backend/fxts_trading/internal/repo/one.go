@@ -9,6 +9,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_trading/internal/model"
 )
 
@@ -46,23 +49,23 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 	var balance, quota pgtype.Numeric
 	err := tx.QueryRow(ctx, `
 		SELECT status, balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`,
-		uuidArg(it.Account)).Scan(&status, &balance, &quota)
+		pguuid.To(it.Account)).Scan(&status, &balance, &quota)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
 	}
 	if err != nil {
 		return model.Outcome{}, err
 	}
 	if status != "ACTIVE" {
-		return rejected(it, model.Rejectf(model.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
 	}
 
-	q, err := model.FromNumeric(quota)
+	q, err := fromNumeric(quota)
 	if err != nil {
 		return model.Outcome{}, err
 	}
 	if q.LessThan(it.Margin) {
-		return rejected(it, model.Rejectf(model.CodeInsufficientQuota,
+		return rejected(it, wire.Rejectf(wire.CodeInsufficientQuota,
 			"quota %s below margin %s", q, it.Margin)), nil
 	}
 
@@ -72,8 +75,8 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 			order_quote, margin, status, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, $8)
 		ON CONFLICT (order_id) DO NOTHING`,
-		uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
-		model.ToNumeric(it.Price), model.ToNumeric(it.Margin), at)
+		pguuid.To(it.OrderID), pguuid.To(it.Account), it.Symbol, it.Side, it.Amount,
+		toNumeric(it.Price), toNumeric(it.Margin), at)
 	if err != nil {
 		return model.Outcome{}, err
 	}
@@ -85,15 +88,14 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET quota = quota - $1, updated_at = $2
 		 WHERE account_id = $3 RETURNING balance, quota`,
-		model.ToNumeric(it.Margin), time.Now().UnixNano(), uuidArg(it.Account)).
+		toNumeric(it.Margin), time.Now().UnixNano(), pguuid.To(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return model.Outcome{}, err
 	}
 	if _, err := moneyPairFrom(afterBalance, afterQuota); err != nil {
 		return model.Outcome{}, err
 	}
-	return model.OK(it, model.NewPlaceOrderData(
-		it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)), nil
+	return model.OK(it, placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)), nil
 }
 
 // echoOrder answers a redelivered PLACE_ORDER. The row already exists, so the
@@ -110,25 +112,25 @@ func echoOrder(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 	var quote, margin pgtype.Numeric
 	err := tx.QueryRow(ctx, `
 		SELECT account_id, symbol, side, amount, order_quote, margin
-		  FROM orders WHERE order_id = $1`, uuidArg(it.OrderID)).
+		  FROM orders WHERE order_id = $1`, pguuid.To(it.OrderID)).
 		Scan(&rawAccount, &symbol, &side, &amount, &quote, &margin)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	if uuidOf(rawAccount) != it.Account || symbol != it.Symbol ||
+	if pguuid.MustFrom(rawAccount) != it.Account || symbol != it.Symbol ||
 		side != it.Side || amount != it.Amount {
-		return rejected(it, model.Rejectf(model.CodeOrderConflict,
+		return rejected(it, wire.Rejectf(wire.CodeOrderConflict,
 			"order %s already exists with different fields", it.OrderID)), nil
 	}
-	price, err := model.FromNumeric(quote)
+	price, err := fromNumeric(quote)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	m, err := model.FromNumeric(margin)
+	m, err := fromNumeric(margin)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	return model.OK(it, model.NewPlaceOrderData(it.OrderID, symbol, side, amount, price, m)), nil
+	return model.OK(it, placeData(it.OrderID, symbol, side, amount, price, m)), nil
 }
 
 // closeOne locks the account row and then the order row — the same order placeOne
@@ -141,10 +143,10 @@ func echoOrder(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.QuoteAt) (model.Outcome, error) {
 	var balance, quota pgtype.Numeric
 	err := tx.QueryRow(ctx, `
-		SELECT balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`, uuidArg(it.Account)).
+		SELECT balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`, pguuid.To(it.Account)).
 		Scan(&balance, &quota)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeAccountNotFound,
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound,
 			"account %s does not exist", it.Account)), nil
 	}
 	if err != nil {
@@ -157,27 +159,27 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	var margin, openQuote pgtype.Numeric
 	err = tx.QueryRow(ctx, `
 		SELECT account_id, symbol, side, amount, margin, order_quote, status
-		  FROM orders WHERE order_id = $1 FOR UPDATE`, uuidArg(it.OrderID)).
+		  FROM orders WHERE order_id = $1 FOR UPDATE`, pguuid.To(it.OrderID)).
 		Scan(&rawAccount, &symbol, &side, &amount, &margin, &openQuote, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeOrderNotOpen,
+		return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
 			"order %s does not exist", it.OrderID)), nil
 	}
 	if err != nil {
 		return model.Outcome{}, err
 	}
 
-	accountID := uuidOf(rawAccount)
+	accountID := pguuid.MustFrom(rawAccount)
 	if accountID != it.Account {
-		return rejected(it, model.Rejectf(model.CodeOrderConflict,
+		return rejected(it, wire.Rejectf(wire.CodeOrderConflict,
 			"order %s belongs to account %s, not %s", it.OrderID, accountID, it.Account)), nil
 	}
 
 	r := orderRow{AccountID: accountID, Symbol: symbol, Side: side, Amount: amount}
-	if r.Margin, err = model.FromNumeric(margin); err != nil {
+	if r.Margin, err = fromNumeric(margin); err != nil {
 		return model.Outcome{}, err
 	}
-	if r.Quote, err = model.FromNumeric(openQuote); err != nil {
+	if r.Quote, err = fromNumeric(openQuote); err != nil {
 		return model.Outcome{}, err
 	}
 	// The row, not the payload, decides the arithmetic from here on.
@@ -200,8 +202,8 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 			close_quote, balance_change, source, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (close_id) DO NOTHING`,
-		uuidArg(it.CloseID), uuidArg(it.OrderID), uuidArg(it.Account), symbol, amount,
-		model.ToNumeric(it.CloseQuote), model.ToNumeric(it.BalanceChange),
+		pguuid.To(it.CloseID), pguuid.To(it.OrderID), pguuid.To(it.Account), symbol, amount,
+		toNumeric(it.CloseQuote), toNumeric(it.BalanceChange),
 		it.Command.Source, int64(it.Command.Timestamp))
 	if err != nil {
 		// The other unique index, on order_id, can fire here: a different close_id
@@ -209,7 +211,7 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		// something a retry fixes.
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return rejected(it, model.Rejectf(model.CodeOrderNotOpen,
+			return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
 				"order %s was closed by a different close_id", it.OrderID)), nil
 		}
 		return model.Outcome{}, err
@@ -221,19 +223,19 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	// The order row is locked, so this cannot fail to find it.
 	if _, err := tx.Exec(ctx, `
 		UPDATE orders SET status = 'CLOSED', updated_at = $2 WHERE order_id = $1`,
-		uuidArg(it.OrderID), now.UnixNano()); err != nil {
+		pguuid.To(it.OrderID), now.UnixNano()); err != nil {
 		return model.Outcome{}, err
 	}
 
 	// Balance takes the PnL; quota takes the PnL plus the released margin. See the
-	// same split in the batch path, and docs/MESSAGES.md for why they differ.
+	// same split in the batch path, and fxts_common/docs/MESSAGES.md for why they differ.
 	var afterBalance, afterQuota pgtype.Numeric
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET balance = balance + $1, quota = quota + $2, updated_at = $3
 		 WHERE account_id = $4 RETURNING balance, quota`,
-		model.ToNumeric(it.BalanceChange),
-		model.ToNumeric(it.BalanceChange.Add(it.Margin)),
-		now.UnixNano(), uuidArg(it.Account)).
+		toNumeric(it.BalanceChange),
+		toNumeric(it.BalanceChange.Add(it.Margin)),
+		now.UnixNano(), pguuid.To(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
 		return model.Outcome{}, err
 	}
@@ -241,16 +243,8 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	return model.OK(it, model.CloseData{
-		CloseID:        it.CloseID.String(),
-		OrderID:        it.OrderID.String(),
-		Symbol:         it.Symbol,
-		CloseQuote:     model.Text(it.CloseQuote),
-		BalanceChange:  model.Text(it.BalanceChange),
-		MarginReturned: model.Text(it.Margin),
-		BalanceAfter:   model.Text(post.Balance),
-		QuotaAfter:     model.Text(post.Quota),
-	}), nil
+	return model.OK(it, closeData(it.CloseID, it.OrderID, it.Symbol,
+		it.CloseQuote, it.BalanceChange, it.Margin, &post)), nil
 }
 
 // echoClose is the replay answer for a close: the order is already CLOSED, so the
@@ -262,38 +256,31 @@ func echoClose(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 	var quote, change pgtype.Numeric
 	err := tx.QueryRow(ctx, `
 		SELECT close_id, symbol, amount, close_quote, balance_change
-		  FROM closes WHERE order_id = $1`, uuidArg(it.OrderID)).
+		  FROM closes WHERE order_id = $1`, pguuid.To(it.OrderID)).
 		Scan(&rawClose, &symbol, &amount, &quote, &change)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeOrderNotOpen,
+		return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
 			"order %s is closed and has no close row", it.OrderID)), nil
 	}
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	closeID := uuidOf(rawClose)
+	closeID := pguuid.MustFrom(rawClose)
 	if closeID != it.CloseID {
-		return rejected(it, model.Rejectf(model.CodeOrderNotOpen,
+		return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
 			"order %s was closed by %s, not %s", it.OrderID, closeID, it.CloseID)), nil
 	}
-	q, err := model.FromNumeric(quote)
+	q, err := fromNumeric(quote)
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	c, err := model.FromNumeric(change)
+	c, err := fromNumeric(change)
 	if err != nil {
 		return model.Outcome{}, err
 	}
 	// The stored row is the truth about what was credited, so it is what we report:
 	// a replay must not claim a different number than the first attempt.
-	return model.OK(it, model.CloseData{
-		CloseID:        closeID.String(),
-		OrderID:        it.OrderID.String(),
-		Symbol:         symbol,
-		CloseQuote:     model.Text(q),
-		BalanceChange:  model.Text(c),
-		MarginReturned: model.Text(it.Margin),
-	}), nil
+	return model.OK(it, closeData(closeID, it.OrderID, symbol, q, c, it.Margin, nil)), nil
 }
 
 // accountOne runs CREATE_ACCOUNT, UPDATE_BALANCE or DELETE_ACCOUNT as a single
@@ -316,15 +303,15 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			VALUES ($1, $2, $3, $3, 'ACTIVE', $4, $4)
 			ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
 			RETURNING user_id, balance, quota, created_at`,
-			uuidArg(it.Account), uuidArg(it.UserID),
-			model.ToNumeric(it.Balance), int64(it.Command.Timestamp)).
+			pguuid.To(it.Account), pguuid.To(it.UserID),
+			toNumeric(it.Balance), int64(it.Command.Timestamp)).
 			Scan(&rawUser, &balance, &quota, &createdAt)
 		if err != nil {
 			return model.Outcome{}, err
 		}
-		userID := uuidOf(rawUser)
+		userID := pguuid.MustFrom(rawUser)
 		if userID != it.UserID {
-			return rejected(it, model.Rejectf(model.CodeValidation,
+			return rejected(it, wire.Rejectf(wire.CodeValidation,
 				"account %s already belongs to user %s", it.Account, userID)), nil
 		}
 		duplicate = createdAt != int64(it.Command.Timestamp)
@@ -333,7 +320,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 		err := tx.QueryRow(ctx, `
 			UPDATE accounts SET balance = balance + $1, quota = quota + $1, updated_at = $2
 			 WHERE account_id = $3 AND status = 'ACTIVE' RETURNING balance, quota`,
-			model.ToNumeric(it.Delta), now, uuidArg(it.Account)).Scan(&balance, &quota)
+			toNumeric(it.Delta), now, pguuid.To(it.Account)).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return d.diagnoseMissing(ctx, tx, it)
 		}
@@ -352,7 +339,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			        WHERE orders.account_id = accounts.account_id
 			          AND orders.status = 'OPEN')
 			 RETURNING balance, quota`,
-			uuidArg(it.Account), now).Scan(&balance, &quota)
+			pguuid.To(it.Account), now).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return d.diagnoseDelete(ctx, tx, it)
 		}
@@ -365,13 +352,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	return model.OK(it, model.AccountData{
-		AccountID:    it.Account.String(),
-		BalanceAfter: model.Text(post.Balance),
-		QuotaAfter:   model.Text(post.Quota),
-		Delta:        deltaText(it),
-		Duplicate:    duplicate,
-	}), nil
+	return model.OK(it, accountData(it.Account, post, it, duplicate)), nil
 }
 
 // diagnoseMissing says which guard refused an account command. The single
@@ -380,14 +361,14 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 func (d *DB) diagnoseMissing(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
 	var status string
 	err := tx.QueryRow(ctx, `SELECT status FROM accounts WHERE account_id = $1`,
-		uuidArg(it.Account)).Scan(&status)
+		pguuid.To(it.Account)).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
 	}
 	if err != nil {
 		return model.Outcome{}, err
 	}
-	return rejected(it, model.Rejectf(model.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
+	return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
 }
 
 // diagnoseDelete adds the third possibility a delete can have: the account is fine,
@@ -395,37 +376,37 @@ func (d *DB) diagnoseMissing(ctx context.Context, tx pgx.Tx, it model.Item) (mod
 func (d *DB) diagnoseDelete(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
 	var status string
 	err := tx.QueryRow(ctx, `SELECT status FROM accounts WHERE account_id = $1`,
-		uuidArg(it.Account)).Scan(&status)
+		pguuid.To(it.Account)).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, model.Rejectf(model.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
 	}
 	if err != nil {
 		return model.Outcome{}, err
 	}
 	if status != "ACTIVE" {
-		return rejected(it, model.Rejectf(model.CodeAccountDeleted, "account %s is already deleted", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is already deleted", it.Account)), nil
 	}
 	var open int64
 	if err := tx.QueryRow(ctx, `
 		SELECT count(*) FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
-		uuidArg(it.Account)).Scan(&open); err != nil {
+		pguuid.To(it.Account)).Scan(&open); err != nil {
 		return model.Outcome{}, err
 	}
-	return rejected(it, model.Rejectf(model.CodeAccountHasOrders,
+	return rejected(it, wire.Rejectf(wire.CodeAccountHasOrders,
 		"account %s has %d open order(s)", it.Account, open)), nil
 }
 
-func rejected(it model.Item, r model.Reject) model.Outcome {
+func rejected(it model.Item, r wire.Reject) model.Outcome {
 	return model.Rejected(it, r)
 }
 
 // rejectFromErr turns a quote-lookup failure into the rejection it describes: the
 // cache reports NO_QUOTE and QUOTE_STALE as typed rejections, and anything else is
 // our bug, which is closest to VALIDATION.
-func rejectFromErr(err error) model.Reject {
-	var r model.Reject
+func rejectFromErr(err error) wire.Reject {
+	var r wire.Reject
 	if errors.As(err, &r) {
 		return r
 	}
-	return model.Reject{Code: model.CodeValidation, Message: err.Error()}
+	return wire.Reject{Code: wire.CodeValidation, Message: err.Error()}
 }

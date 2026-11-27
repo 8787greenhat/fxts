@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"fxts_trading/internal/broker"
-	"fxts_trading/internal/logger"
 	"fxts_trading/internal/metrics"
-	"fxts_trading/internal/model"
-	"fxts_trading/internal/quote"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // QuoteWorker keeps the process-wide price snapshot current.
@@ -37,7 +37,7 @@ type QuoteWorker struct {
 func (w *QuoteWorker) Handle(ctx context.Context, job broker.Job) error {
 	now := time.Now().UTC()
 	for _, m := range job.Msgs {
-		b, err := model.ParseQuoteBatch(m.Value)
+		b, err := wire.ParseQuoteBatch(m.Value)
 		if err != nil {
 			DeadLetter(ctx, w.Producer, m, asReject(err))
 			continue
@@ -48,6 +48,6 @@ func (w *QuoteWorker) Handle(ctx context.Context, job broker.Job) error {
 			logger.L.Debug("quote entries discarded", "count", discarded)
 		}
 	}
-	metrics.QuoteSymbols.Set(float64(w.Quotes.Len()))
+	metrics.QuoteSymbols.Set(float64(w.Quotes.Held()))
 	return job.Commit()
 }

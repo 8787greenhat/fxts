@@ -3,7 +3,8 @@
 // It consumes fx.orders, fx.accounts and fx.quotes, applies every command to
 // Postgres in batches, and publishes the outcome of each command to fx.trades.
 // The broker is chosen by MQ_KIND: both implementations are compiled in, so the
-// binary deployed to Kafka and the one deployed to Pulsar are the same binary.
+// binary deployed to Kafka and the one deployed to Pulsar are the same binary
+// (fxts_common/docs/adr/0002).
 package main
 
 import (
@@ -17,14 +18,17 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"fxts_trading/internal/broker"
-	"fxts_trading/internal/broker/kafka"
-	"fxts_trading/internal/broker/pulsar"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts_common/debug"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_trading/internal/config"
-	"fxts_trading/internal/debug"
 	"fxts_trading/internal/exec"
-	"fxts_trading/internal/logger"
-	"fxts_trading/internal/quote"
+	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/repo"
 )
 
@@ -74,7 +78,7 @@ func main() {
 	defer rt.close()
 
 	logger.L.Info("tradingd started",
-		"broker", config.BrokerKind,
+		"broker", config.Platform.BrokerKind,
 		"instance", config.InstanceID,
 		"orders", config.TopicOrders,
 		"accounts", config.TopicAccount,
@@ -85,7 +89,7 @@ func main() {
 		"db_max_conns", config.MaxConns,
 	)
 
-	srv := debug.New(config.Host, config.Port)
+	srv := debug.New(config.Platform.Host, config.Platform.DebugPort, metrics.Registry)
 
 	g, gctx := errgroup.WithContext(ctx)
 	for _, ct := range rt.commandTopics {
@@ -102,7 +106,7 @@ func main() {
 		return nil
 	})
 
-	srv.SetReady(true)
+	debug.SetReady(true)
 	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		logger.L.Error("run failed", "err", err)
 		os.Exit(1)
@@ -110,10 +114,42 @@ func main() {
 	logger.L.Info("tradingd stopped")
 }
 
+// topicList is every name this process publishes to or subscribes: the four topics
+// of the contract, plus the dead-letter topics of the three it reads. It is what the
+// broker gate checks before anything connects, so a stack with a missing topic is a
+// startup failure that names it rather than a service that accepts commands and
+// answers into nowhere (fxts_common/docs/adr/0003).
+func topicList() []string {
+	topics := []string{config.TopicOrders, config.TopicAccount, config.TopicQuotes, config.TopicTrades}
+	for _, t := range []string{config.TopicOrders, config.TopicAccount, config.TopicQuotes} {
+		topics = append(topics, wire.DLQTopic(t))
+	}
+	return topics
+}
+
+// brokerGate asks the transport named by MQ_KIND whether the broker answers and
+// whether those topics already exist. Nothing here creates a topic: the partition
+// counts are part of the contract, so they belong to the one-shot in compose.yaml
+// rather than to a client fetch that would make a 1-partition topic.
+func brokerGate(ctx context.Context, topics []string) (*broker.Topics, error) {
+	switch {
+	case config.Platform.IsKafka():
+		return kafka.Gate(ctx, config.Platform.KafkaBrokers, topics)
+	case config.Platform.IsPulsar():
+		return pulsar.Gate(ctx, config.Platform.PulsarAdminURL, topics)
+	}
+	return nil, fmt.Errorf("tradingd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
+}
+
 // build connects the database and the broker, then wires one engine per command
 // topic. Nothing runs yet: main starts everything.
 func build(ctx context.Context) (*runtime, error) {
 	quotes := quote.NewCache()
+
+	verified, err := brokerGate(ctx, topicList())
+	if err != nil {
+		return nil, err
+	}
 
 	db, err := repo.Open(ctx, config.DatabaseURL, config.MaxConns)
 	if err != nil {
@@ -121,26 +157,31 @@ func build(ctx context.Context) (*runtime, error) {
 	}
 
 	rt := &runtime{db: db}
-	switch config.BrokerKind {
-	case config.BrokerKafka:
-		if err := rt.buildKafka(quotes, db); err != nil {
-			rt.close()
-			return nil, err
-		}
-	case config.BrokerPulsar:
-		if err := rt.buildPulsar(quotes, db); err != nil {
-			rt.close()
-			return nil, err
-		}
-	default:
+	if err := rt.buildBroker(quotes, db, verified); err != nil {
 		rt.close()
-		return nil, fmt.Errorf("unsupported MQ_KIND %q", config.BrokerKind)
+		return nil, err
 	}
 	return rt, nil
 }
 
-func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB) error {
-	producer, err := kafka.NewProducer(config.KafkaBrokers)
+// buildBroker chooses the adapter. The two kinds differ in how a partition or a key
+// reaches a worker, and agree on the two facts the engine depends on: a command
+// topic is split across instances, and fx.quotes is read whole by this one.
+//
+// Each consumer is built with the set the gate verified, so neither can subscribe a
+// name nobody created (fxts_common/docs/adr/0003).
+func (rt *runtime) buildBroker(quotes *quote.Cache, db *repo.DB, verified *broker.Topics) error {
+	switch {
+	case config.Platform.IsKafka():
+		return rt.buildKafka(quotes, db, verified)
+	case config.Platform.IsPulsar():
+		return rt.buildPulsar(quotes, db, verified)
+	}
+	return fmt.Errorf("tradingd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
+}
+
+func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB, verified *broker.Topics) error {
+	producer, err := kafka.NewProducer(config.Platform.KafkaBrokers, verified)
 	if err != nil {
 		return err
 	}
@@ -157,9 +198,10 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB) error {
 			group = config.GroupAccount
 		}
 		c, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers:   config.KafkaBrokers,
+			Brokers:   config.Platform.KafkaBrokers,
 			Group:     group,
 			Topics:    []string{topic},
+			Verified:  verified,
 			MaxPoll:   config.BatchMaxMsgs,
 			QueueSize: jobQueueSize(),
 		})
@@ -176,9 +218,10 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB) error {
 	// From the earliest offset, so a restarting instance is priced before it
 	// accepts a command instead of answering NO_QUOTE until the next tick.
 	qc, err := kafka.NewConsumer(kafka.ConsumerOptions{
-		Brokers:      config.KafkaBrokers,
+		Brokers:      config.Platform.KafkaBrokers,
 		Group:        config.GroupQuotes,
 		Topics:       []string{config.TopicQuotes},
+		Verified:     verified,
 		FromEarliest: true,
 		MaxPoll:      config.QuoteQueueMax,
 		QueueSize:    quoteJobs(),
@@ -191,8 +234,8 @@ func (rt *runtime) buildKafka(quotes *quote.Cache, db *repo.DB) error {
 	return nil
 }
 
-func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB) error {
-	producer, err := pulsar.NewProducer(config.PulsarURL)
+func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB, verified *broker.Topics) error {
+	producer, err := pulsar.NewProducer(config.Platform.PulsarURL, verified)
 	if err != nil {
 		return err
 	}
@@ -201,15 +244,17 @@ func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB) error {
 	// KeyShared routes a message key — the account id — to exactly one consumer,
 	// which is what keeps one account's commands in order. This client has no
 	// Broadcast subscription type, so broadcast is a subscription name that only
-	// this instance uses: docs/adr/0004-quote-fan-out-is-broadcast.md.
+	// this instance uses: fxts_trading/docs/adr/0004-quote-fan-out-is-broadcast.md.
 	for _, topic := range []string{config.TopicOrders, config.TopicAccount} {
 		sub := config.GroupOrders
 		if topic == config.TopicAccount {
 			sub = config.GroupAccount
 		}
 		c, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
-			URL:          config.PulsarURL,
+			URL:          config.Platform.PulsarURL,
+			AdminURL:     config.Platform.PulsarAdminURL,
 			Topic:        topic,
+			Verified:     verified,
 			Subscription: sub,
 			KeyShared:    true,
 			ReceiverSize: config.BatchMaxMsgs,
@@ -224,8 +269,10 @@ func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB) error {
 	}
 
 	qc, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
-		URL:          config.PulsarURL,
+		URL:          config.Platform.PulsarURL,
+		AdminURL:     config.Platform.PulsarAdminURL,
 		Topic:        config.TopicQuotes,
+		Verified:     verified,
 		Subscription: config.GroupQuotes,
 		FromEarliest: true,
 		ReceiverSize: config.QuoteQueueMax,

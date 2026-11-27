@@ -10,6 +10,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_trading/internal/model"
 )
 
@@ -63,7 +66,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		if r, seen := existing[it.OrderID]; seen {
 			if r.AccountID != it.Account || r.Symbol != it.Symbol ||
 				r.Side != it.Side || r.Amount != it.Amount {
-				verdicts[i] = refusePlace(it, model.Rejectf(model.CodeOrderConflict,
+				verdicts[i] = refusePlace(it, wire.Rejectf(wire.CodeOrderConflict,
 					"order %s already exists with different fields", it.OrderID))
 				continue
 			}
@@ -71,19 +74,19 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			// committed. Answer from that row and take no margin a second time.
 			verdicts[i] = placeVerdict{
 				state: vEcho, item: it,
-				data: model.NewPlaceOrderData(it.OrderID, r.Symbol, r.Side, r.Amount, r.Quote, r.Margin),
+				data: placeData(it.OrderID, r.Symbol, r.Side, r.Amount, r.Quote, r.Margin),
 			}
 			continue
 		}
 
 		a, ok := accounts[it.Account]
 		if !ok {
-			verdicts[i] = refusePlace(it, model.Rejectf(model.CodeAccountNotFound,
+			verdicts[i] = refusePlace(it, wire.Rejectf(wire.CodeAccountNotFound,
 				"account %s does not exist", it.Account))
 			continue
 		}
 		if a.status != "ACTIVE" {
-			verdicts[i] = refusePlace(it, model.Rejectf(model.CodeAccountDeleted,
+			verdicts[i] = refusePlace(it, wire.Rejectf(wire.CodeAccountDeleted,
 				"account %s is deleted", it.Account))
 			continue
 		}
@@ -110,7 +113,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		if other.Account != it.Account || other.Symbol != it.Symbol ||
 			other.Side != it.Side || other.Amount != it.Amount {
 			v.state = vRefuse
-			v.reject = model.Rejectf(model.CodeOrderConflict,
+			v.reject = wire.Rejectf(wire.CodeOrderConflict,
 				"order %s already exists with different fields", it.OrderID)
 			continue
 		}
@@ -122,7 +125,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 
 	// What each account is asked for, counted over the orders this batch will
 	// actually write for it.
-	need := make(map[uuid.UUID]model.Money, len(accIDs))
+	need := make(map[uuid.UUID]wire.Money, len(accIDs))
 	for _, id := range ordIDs {
 		i, ok := winner[id]
 		if !ok {
@@ -152,7 +155,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		it := items[i]
 		if short[it.Account] {
 			v.state = vRefuse
-			v.reject = model.Rejectf(model.CodeInsufficientQuota,
+			v.reject = wire.Rejectf(wire.CodeInsufficientQuota,
 				"quota %s below the %s account %s needs for this batch",
 				accounts[it.Account].quota, need[it.Account], it.Account)
 			continue
@@ -174,7 +177,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			continue
 		}
 		v.state = vEcho
-		v.data = model.NewPlaceOrderData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)
+		v.data = placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)
 	}
 
 	// Deduct first, with the guard inside the statement. PostgreSQL re-checks it
@@ -190,7 +193,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		batch.Queue(`
 			UPDATE accounts SET quota = quota - $1, updated_at = $2
 			 WHERE account_id = $3 AND quota >= $1`,
-			model.ToNumeric(need[id]), now, uuidArg(id))
+			toNumeric(need[id]), now, pguuid.To(id))
 		deduct = append(deduct, id)
 	}
 	if len(deduct) > 0 {
@@ -218,8 +221,8 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		values := make([][]any, 0, len(writes))
 		for _, it := range writes {
 			values = append(values, []any{
-				uuidArg(it.OrderID), uuidArg(it.Account), it.Symbol, it.Side, it.Amount,
-				model.ToNumeric(it.Price), model.ToNumeric(it.Margin),
+				pguuid.To(it.OrderID), pguuid.To(it.Account), it.Symbol, it.Side, it.Amount,
+				toNumeric(it.Price), toNumeric(it.Margin),
 				"OPEN", int64(it.Command.Timestamp), now,
 			})
 		}
@@ -244,8 +247,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		v := verdicts[i]
 		switch v.state {
 		case vWrite:
-			outcomes = append(outcomes, model.OK(v.item, model.NewPlaceOrderData(
-				it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
+			outcomes = append(outcomes, model.OK(v.item, placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
 		case vEcho:
 			outcomes = append(outcomes, model.OK(v.item, v.data))
 		default:
@@ -259,7 +261,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 // row is the guard refusing what the locked read had already promised: that
 // disagreement is an assertion about this transaction, not a business answer, so it
 // rolls the batch back and the drain names each item on its own.
-func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]model.Money) error {
+func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]wire.Money) error {
 	for _, id := range deduct {
 		tag, err := br.Exec()
 		if err != nil {
@@ -318,18 +320,18 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 	verdicts := make([]closeVerdict, len(items))
 	for i, it := range items {
 		if _, ok := accounts[it.Account]; !ok {
-			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeAccountNotFound,
+			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeAccountNotFound,
 				"account %s does not exist", it.Account))
 			continue
 		}
 		r, ok := orders[it.OrderID]
 		if !ok {
-			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeOrderNotOpen,
 				"order %s does not exist", it.OrderID))
 			continue
 		}
 		if r.AccountID != it.Account {
-			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderConflict,
+			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeOrderConflict,
 				"order %s belongs to account %s, not %s", it.OrderID, r.AccountID, it.Account))
 			continue
 		}
@@ -342,22 +344,16 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 				// what was credited, so it is what we report: a replay must not
 				// claim different numbers than the first attempt. It reads no
 				// account row, so it reports no post-state either.
-				verdicts[i] = closeVerdict{state: vEcho, item: it, data: model.CloseData{
-					CloseID:        c.CloseID.String(),
-					OrderID:        it.OrderID.String(),
-					Symbol:         c.Symbol,
-					CloseQuote:     model.Text(c.Quote),
-					BalanceChange:  model.Text(c.Change),
-					MarginReturned: model.Text(it.Margin),
-				}}
+				verdicts[i] = closeVerdict{state: vEcho, item: it,
+					data: closeData(c.CloseID, it.OrderID, c.Symbol, c.Quote, c.Change, it.Margin, nil)}
 				continue
 			}
-			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeOrderNotOpen,
 				"order %s was closed by %s, not %s", it.OrderID, c.CloseID, it.CloseID))
 			continue
 		}
 		if r.Status != "OPEN" {
-			verdicts[i] = refuseClose(it, model.Rejectf(model.CodeOrderNotOpen,
+			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeOrderNotOpen,
 				"order %s is closed and has no close row", it.OrderID))
 			continue
 		}
@@ -395,7 +391,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			continue
 		}
 		v.state = vRefuse
-		v.reject = model.Rejectf(model.CodeOrderNotOpen,
+		v.reject = wire.Rejectf(wire.CodeOrderNotOpen,
 			"order %s was closed by %s, not %s", it.OrderID, items[j].CloseID, it.CloseID)
 	}
 
@@ -408,14 +404,8 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		}
 		w := verdicts[v.writer]
 		v.state = vEcho
-		v.data = model.CloseData{
-			CloseID:        it.CloseID.String(),
-			OrderID:        it.OrderID.String(),
-			Symbol:         it.Symbol,
-			CloseQuote:     model.Text(w.item.CloseQuote),
-			BalanceChange:  model.Text(w.item.BalanceChange),
-			MarginReturned: model.Text(it.Margin),
-		}
+		v.data = closeData(it.CloseID, it.OrderID, it.Symbol,
+			w.item.CloseQuote, w.item.BalanceChange, it.Margin, nil)
 	}
 
 	// The close-once guard, in one statement over the accepted subset. The rows are
@@ -431,7 +421,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		rows, err := tx.Query(ctx, `
 			UPDATE orders SET status = 'CLOSED', updated_at = $2
 			 WHERE order_id = ANY($1) AND status = 'OPEN'
-			 RETURNING order_id`, uuidArgs(flipped), now.UnixNano())
+			 RETURNING order_id`, pguuid.ToSlice(flipped), now.UnixNano())
 		if err != nil {
 			return nil, err
 		}
@@ -457,9 +447,9 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		for _, id := range flipped {
 			v := verdicts[winner[id]]
 			values = append(values, []any{
-				uuidArg(v.item.CloseID), uuidArg(v.item.OrderID), uuidArg(v.item.Account),
+				pguuid.To(v.item.CloseID), pguuid.To(v.item.OrderID), pguuid.To(v.item.Account),
 				v.item.Symbol, v.item.Amount,
-				model.ToNumeric(v.item.CloseQuote), model.ToNumeric(v.item.BalanceChange),
+				toNumeric(v.item.CloseQuote), toNumeric(v.item.BalanceChange),
 				v.item.Command.Source, int64(v.item.Command.Timestamp),
 			})
 		}
@@ -481,8 +471,8 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 	// Balance moves by the PnL alone. Quota moves by the PnL plus the margin the
 	// order had locked: a place took that margin from quota and left balance
 	// untouched, so crediting it to balance too would pay the same money twice.
-	credited := make(map[uuid.UUID]model.Money, len(accIDs))
-	released := make(map[uuid.UUID]model.Money, len(accIDs))
+	credited := make(map[uuid.UUID]wire.Money, len(accIDs))
+	released := make(map[uuid.UUID]wire.Money, len(accIDs))
 	for _, id := range flipped {
 		it := verdicts[winner[id]].item
 		credited[it.Account] = credited[it.Account].Add(it.BalanceChange)
@@ -500,8 +490,8 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			   SET balance = balance + $1, quota = quota + $2, updated_at = $3
 			 WHERE account_id = $4
 			 RETURNING balance, quota`,
-			model.ToNumeric(credited[id]), model.ToNumeric(released[id]),
-			now.UnixNano(), uuidArg(id))
+			toNumeric(credited[id]), toNumeric(released[id]),
+			now.UnixNano(), pguuid.To(id))
 		paid = append(paid, id)
 	}
 
@@ -531,16 +521,9 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		switch v.state {
 		case vWrite:
 			post := after[v.item.Account]
-			outcomes = append(outcomes, model.OK(v.item, model.CloseData{
-				CloseID:        v.item.CloseID.String(),
-				OrderID:        v.item.OrderID.String(),
-				Symbol:         v.item.Symbol,
-				CloseQuote:     model.Text(v.item.CloseQuote),
-				BalanceChange:  model.Text(v.item.BalanceChange),
-				MarginReturned: model.Text(v.item.Margin),
-				BalanceAfter:   model.Text(post.Balance),
-				QuotaAfter:     model.Text(post.Quota),
-			}))
+			outcomes = append(outcomes, model.OK(v.item,
+				closeData(v.item.CloseID, v.item.OrderID, v.item.Symbol,
+					v.item.CloseQuote, v.item.BalanceChange, v.item.Margin, &post)))
 		case vEcho:
 			outcomes = append(outcomes, model.OK(v.item, v.data))
 		default:
@@ -553,23 +536,23 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 // closePrice is the price a position closes at: a long buys back at the ask, a
 // short sells into the bid. Using the wrong side of the book would credit a price
 // that never existed.
-func closePrice(side string, q model.Quote) model.Money {
-	if side == "SELL" {
-		return q.Bid
+func closePrice(side string, q wire.Quote) wire.Money {
+	if side == wire.SideSell {
+		return q.Bid.Money
 	}
-	return q.Ask
+	return q.Ask.Money
 }
 
 // realizedPnl is what the balance gains or loses when a position closes: the move
 // between the price the order opened at and the price it closes at, times the
 // amount, inverted for a short. The margin is deliberately not in here — it left
 // quota, not balance, so it returns to quota.
-func realizedPnl(r orderRow, closeQuote model.Money) model.Money {
+func realizedPnl(r orderRow, closeQuote wire.Money) wire.Money {
 	move := closeQuote.Sub(r.Quote)
-	if r.Side == "SELL" {
+	if r.Side == wire.SideSell {
 		move = move.Neg()
 	}
-	return move.Mul(model.FromInt(r.Amount))
+	return move.Mul(wire.FromInt(r.Amount))
 }
 
 // ApplyAccount runs CREATE_ACCOUNT, UPDATE_BALANCE and DELETE_ACCOUNT as one
@@ -607,15 +590,15 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 				VALUES ($1, $2, $3, $3, 'ACTIVE', $4, $4)
 				ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
 				RETURNING user_id, balance, quota, created_at`,
-				uuidArg(it.Account), uuidArg(it.UserID),
-				model.ToNumeric(it.Balance), int64(it.Command.Timestamp))
+				pguuid.To(it.Account), pguuid.To(it.UserID),
+				toNumeric(it.Balance), int64(it.Command.Timestamp))
 		case model.KindUpdate:
 			batch.Queue(`
 				UPDATE accounts
 				   SET balance = balance + $1, quota = quota + $1, updated_at = $2
 				 WHERE account_id = $3 AND status = 'ACTIVE'
 				 RETURNING balance, quota`,
-				model.ToNumeric(it.Delta), now, uuidArg(it.Account))
+				toNumeric(it.Delta), now, pguuid.To(it.Account))
 		case model.KindDelete:
 			// Only open orders block a deletion. Closes are history, and refusing
 			// them would mean an account that ever traded could never be removed.
@@ -628,7 +611,7 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 				        WHERE orders.account_id = accounts.account_id
 				          AND orders.status = 'OPEN')
 				 RETURNING balance, quota`,
-				uuidArg(it.Account), now)
+				pguuid.To(it.Account), now)
 		}
 	}
 
@@ -649,7 +632,7 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 				}
 				return nil, err
 			}
-			if uuidOf(rawUser) != it.UserID {
+			if pguuid.MustFrom(rawUser) != it.UserID {
 				return nil, fmt.Errorf("%w: account %s already belongs to another user",
 					model.ErrRollback, it.Account)
 			}
@@ -670,29 +653,16 @@ func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mo
 		if err != nil {
 			return nil, err
 		}
-		outcomes = append(outcomes, model.OK(it, model.AccountData{
-			AccountID:    it.Account.String(),
-			BalanceAfter: model.Text(m.Balance),
-			QuotaAfter:   model.Text(m.Quota),
-			Delta:        deltaText(it),
-			Duplicate:    duplicate,
-		}))
+		outcomes = append(outcomes, model.OK(it, accountData(it.Account, m, it, duplicate)))
 	}
 	return outcomes, nil
 }
 
-func deltaText(it model.Item) string {
-	if it.Kind != model.KindUpdate {
-		return ""
-	}
-	return model.Text(it.Delta)
-}
-
-func refusePlace(it model.Item, r model.Reject) placeVerdict {
+func refusePlace(it model.Item, r wire.Reject) placeVerdict {
 	return placeVerdict{state: vRefuse, item: it, reject: r}
 }
 
-func refuseClose(it model.Item, r model.Reject) closeVerdict {
+func refuseClose(it model.Item, r wire.Reject) closeVerdict {
 	return closeVerdict{state: vRefuse, item: it, reject: r}
 }
 
@@ -707,7 +677,7 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUI
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT account_id, status, quota FROM accounts
-		 WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE`, uuidArgs(ids))
+		 WHERE account_id = ANY($1) ORDER BY account_id FOR UPDATE`, pguuid.ToSlice(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -719,11 +689,11 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUI
 		if err := rows.Scan(&raw, &status, &quota); err != nil {
 			return nil, err
 		}
-		q, err := model.FromNumeric(quota)
+		q, err := fromNumeric(quota)
 		if err != nil {
 			return nil, err
 		}
-		out[uuidOf(raw)] = accountState{status: status, quota: q}
+		out[pguuid.MustFrom(raw)] = accountState{status: status, quota: q}
 	}
 	return out, rows.Err()
 }
@@ -738,7 +708,7 @@ func lockOrders(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT order_id, account_id, symbol, side, amount, margin, order_quote, status
-		  FROM orders WHERE order_id = ANY($1) ORDER BY order_id FOR UPDATE`, uuidArgs(ids))
+		  FROM orders WHERE order_id = ANY($1) ORDER BY order_id FOR UPDATE`, pguuid.ToSlice(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -751,14 +721,14 @@ func lockOrders(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]
 			&margin, &quote, &r.Status); err != nil {
 			return nil, err
 		}
-		r.AccountID = uuidOf(rawAccount)
-		if r.Margin, err = model.FromNumeric(margin); err != nil {
+		r.AccountID = pguuid.MustFrom(rawAccount)
+		if r.Margin, err = fromNumeric(margin); err != nil {
 			return nil, err
 		}
-		if r.Quote, err = model.FromNumeric(quote); err != nil {
+		if r.Quote, err = fromNumeric(quote); err != nil {
 			return nil, err
 		}
-		out[uuidOf(rawID)] = r
+		out[pguuid.MustFrom(rawID)] = r
 	}
 	return out, rows.Err()
 }
@@ -773,7 +743,7 @@ func closeHistories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.U
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT order_id, close_id, symbol, amount, close_quote, balance_change
-		  FROM closes WHERE order_id = ANY($1) ORDER BY order_id`, uuidArgs(ids))
+		  FROM closes WHERE order_id = ANY($1) ORDER BY order_id`, pguuid.ToSlice(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -785,14 +755,14 @@ func closeHistories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.U
 		if err := rows.Scan(&rawOrder, &rawClose, &c.Symbol, &c.Amount, &quote, &change); err != nil {
 			return nil, err
 		}
-		c.CloseID = uuidOf(rawClose)
-		if c.Quote, err = model.FromNumeric(quote); err != nil {
+		c.CloseID = pguuid.MustFrom(rawClose)
+		if c.Quote, err = fromNumeric(quote); err != nil {
 			return nil, err
 		}
-		if c.Change, err = model.FromNumeric(change); err != nil {
+		if c.Change, err = fromNumeric(change); err != nil {
 			return nil, err
 		}
-		out[uuidOf(rawOrder)] = c
+		out[pguuid.MustFrom(rawOrder)] = c
 	}
 	return out, rows.Err()
 }

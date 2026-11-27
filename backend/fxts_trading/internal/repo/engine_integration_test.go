@@ -8,13 +8,14 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/quote"
 	"github.com/shopspring/decimal"
+
 	"github.com/stretchr/testify/require"
 
-	"fxts_trading/internal/broker"
 	"fxts_trading/internal/exec"
-	"fxts_trading/internal/model"
-	"fxts_trading/internal/quote"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // These wire the real engine to a real PostgreSQL: validation, batching, the
@@ -29,7 +30,7 @@ import (
 // matter here: the work itself is asserted against PostgreSQL.
 type recorder struct {
 	mu     sync.Mutex
-	events []model.Event
+	events []wire.Event
 	acked  int
 }
 
@@ -37,7 +38,7 @@ func (r *recorder) Produce(_ context.Context, msgs []broker.Message) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, m := range msgs {
-		var ev model.Event
+		var ev wire.Event
 		if err := json.Unmarshal(m.Value, &ev); err != nil {
 			return err
 		}
@@ -48,15 +49,15 @@ func (r *recorder) Produce(_ context.Context, msgs []broker.Message) error {
 
 func (r *recorder) Close() error { return nil }
 
-func (r *recorder) all() []model.Event {
+func (r *recorder) all() []wire.Event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]model.Event(nil), r.events...)
+	return append([]wire.Event(nil), r.events...)
 }
 
 // await waits for n events and returns them in publish order, which is the order
 // a consumer of fx.trades sees.
-func (r *recorder) await(t *testing.T, n int) []model.Event {
+func (r *recorder) await(t *testing.T, n int) []wire.Event {
 	t.Helper()
 	require.Eventually(t, func() bool { return len(r.all()) >= n },
 		10*time.Second, 5*time.Millisecond, "expected %d events, saw %v", n, describe(r.all()))
@@ -85,7 +86,7 @@ func (r *recorder) commits() int {
 
 // awaitTotal waits for n events across a set of workers, then returns all of them,
 // grouped per worker in publish order.
-func awaitTotal(t *testing.T, recs []*recorder, n int) []model.Event {
+func awaitTotal(t *testing.T, recs []*recorder, n int) []wire.Event {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		total := 0
@@ -95,19 +96,31 @@ func awaitTotal(t *testing.T, recs []*recorder, n int) []model.Event {
 		return total >= n
 	}, 15*time.Second, 5*time.Millisecond, "expected %d events across %d workers", n, len(recs))
 
-	out := []model.Event{}
+	out := []wire.Event{}
 	for _, r := range recs {
 		out = append(out, r.all()...)
 	}
 	return out
 }
 
-func describe(events []model.Event) []string {
+func describe(events []wire.Event) []string {
 	out := make([]string, 0, len(events))
 	for _, e := range events {
 		out = append(out, string(e.Status)+" "+e.ErrorCode+" "+e.Error)
 	}
 	return out
+}
+
+// eventData decodes an event's data block the way a consumer of fx.trades does. The
+// wire carries it as bytes, so asserting on a value here goes through the same JSON
+// a reader would (fxts_common/docs/adr/0004): an event whose data block cannot be
+// decoded is a bug this test should surface rather than a nil map.
+func eventData(t *testing.T, ev wire.Event) map[string]any {
+	t.Helper()
+	require.NotEmpty(t, ev.Data, "an OK event carries the data block a reader applies")
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(ev.Data, &m))
+	return m
 }
 
 type engineHarness struct {
@@ -177,7 +190,7 @@ func seedPrices(t *testing.T, c *quote.Cache, symbol, bid, ask string) {
 		"quotes":    []map[string]any{{"symbol": symbol, "bid": bid, "ask": ask}},
 	})
 	require.NoError(t, err)
-	batch, err := model.ParseQuoteBatch(raw)
+	batch, err := wire.ParseQuoteBatch(raw)
 	require.NoError(t, err)
 	applied, _ := c.Apply(batch, 5*time.Second, time.Now())
 	require.Equal(t, 1, applied, "the seed price must land in the cache")
@@ -185,7 +198,7 @@ func seedPrices(t *testing.T, c *quote.Cache, symbol, bid, ask string) {
 
 // envelope builds a command message the way a sender would, so every test here
 // goes through the real parser rather than pasting a decoded Item together.
-func envelope(t *testing.T, ct model.CommandType, source string, payload any, account uuid.UUID) broker.Message {
+func envelope(t *testing.T, ct wire.CommandType, source string, payload any, account uuid.UUID) broker.Message {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
@@ -206,20 +219,20 @@ func envelope(t *testing.T, ct model.CommandType, source string, payload any, ac
 }
 
 func msgCreate(t *testing.T, account, user uuid.UUID, balance string) broker.Message {
-	return envelope(t, model.CreateAccount, model.SourceUser, map[string]any{
+	return envelope(t, wire.CreateAccount, wire.SourceUser, map[string]any{
 		"user_id": user.String(), "account_id": account.String(), "balance": balance,
 	}, account)
 }
 
 func msgPlace(t *testing.T, account, order uuid.UUID, symbol, side string, amount int64) broker.Message {
-	return envelope(t, model.PlaceOrder, model.SourceUser, map[string]any{
+	return envelope(t, wire.PlaceOrder, wire.SourceUser, map[string]any{
 		"user_id": uuid.NewV7().String(), "account_id": account.String(),
 		"order_id": order.String(), "symbol": symbol, "side": side, "amount": amount,
 	}, account)
 }
 
 func msgClose(t *testing.T, account, order, closeID uuid.UUID, source string) broker.Message {
-	return envelope(t, model.CloseOrder, source, map[string]any{
+	return envelope(t, wire.CloseOrder, source, map[string]any{
 		"user_id": uuid.NewV7().String(), "account_id": account.String(),
 		"close_id": closeID.String(), "order_id": order.String(),
 	}, account)
@@ -236,22 +249,22 @@ func TestEngineAnswersFromTheDatabase(t *testing.T) {
 
 	h.send(t, msgCreate(t, account, user, "1000"))
 	events := h.prod.await(t, 1)
-	require.Equal(t, model.StatusOK, events[0].Status)
-	require.Equal(t, account.String(), events[0].AccountID)
+	require.Equal(t, wire.StatusOK, events[0].Status)
+	require.Equal(t, account, *events[0].AccountID)
 
 	h.send(t, msgPlace(t, account, order, "EURUSD", "BUY", 100))
 	events = h.prod.await(t, 2)
-	require.Equal(t, model.StatusOK, events[1].Status)
-	require.Equal(t, "10.8512000000", events[1].Data.(map[string]any)["margin"],
+	require.Equal(t, wire.StatusOK, events[1].Status)
+	require.Equal(t, "10.8512000000", eventData(t, events[1])["margin"],
 		"priced against the cached ask, at the leverage the wire specifies")
 
 	// The price has moved since the open, which is the only reason the balance
 	// changes at all: a close at the open price would realize nothing.
 	seedPrices(t, h.quotes, "EURUSD", "1.09990", "1.10000")
-	h.send(t, msgClose(t, account, order, uuid.NewV7(), model.SourceUser))
+	h.send(t, msgClose(t, account, order, uuid.NewV7(), wire.SourceUser))
 	events = h.prod.await(t, 3)
-	require.Equal(t, model.StatusOK, events[2].Status)
-	closed := events[2].Data.(map[string]any)
+	require.Equal(t, wire.StatusOK, events[2].Status)
+	closed := eventData(t, events[2])
 	require.Equal(t, "1.4880000000", closed["balance_change"], "the PnL, and nothing else")
 	require.Equal(t, "1001.4880000000", closed["balance_after"])
 	require.Equal(t, "1001.4880000000", closed["quota_after"],
@@ -276,12 +289,12 @@ func TestEnginePlacesBeforeItCloses(t *testing.T) {
 	// same flush, so the close must find the order the same flush just wrote.
 	h.send(t,
 		msgPlace(t, account, order, "EURUSD", "BUY", 100),
-		msgClose(t, account, order, uuid.NewV7(), model.SourceUser),
+		msgClose(t, account, order, uuid.NewV7(), wire.SourceUser),
 	)
 	events := h.prod.await(t, 3)
 
-	require.Equal(t, model.StatusOK, events[1].Status)
-	require.Equal(t, model.StatusOK, events[2].Status,
+	require.Equal(t, wire.StatusOK, events[1].Status)
+	require.Equal(t, wire.StatusOK, events[2].Status,
 		"a close in the same batch as its open is not a missing order")
 
 	s := db.snapshot(t, account)
@@ -307,7 +320,7 @@ func TestEngineAbsorbsARedeliveredJob(t *testing.T) {
 	msgs := []broker.Message{msgPlace(t, account, order, "EURUSD", "BUY", 100)}
 	h.send(t, msgs...)
 	events := h.prod.await(t, 2)
-	require.Equal(t, model.StatusOK, events[1].Status)
+	require.Equal(t, wire.StatusOK, events[1].Status)
 
 	// The price moves between the two deliveries: a recomputation would answer a
 	// different number than the one the database actually used.
@@ -315,7 +328,7 @@ func TestEngineAbsorbsARedeliveredJob(t *testing.T) {
 	h.send(t, msgs...)
 	events = h.prod.await(t, 3)
 
-	require.Equal(t, model.StatusOK, events[2].Status,
+	require.Equal(t, wire.StatusOK, events[2].Status,
 		"a replay of a command that succeeded is a success, not a conflict")
 	require.Equal(t, events[1].Data, events[2].Data,
 		"the answer is the stored row, not a recomputation at the new price")
@@ -338,8 +351,8 @@ func TestEngineAnswersAMixedBatchWithRealDiagnosis(t *testing.T) {
 	funded, poor, ghost, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	h.send(t, msgCreate(t, funded, user, "1000"), msgCreate(t, poor, user, "1"))
 	events := h.prod.await(t, 2)
-	require.Equal(t, model.StatusOK, events[0].Status)
-	require.Equal(t, model.StatusOK, events[1].Status)
+	require.Equal(t, wire.StatusOK, events[0].Status)
+	require.Equal(t, wire.StatusOK, events[1].Status)
 
 	// One order the account can fund, one it cannot, and one whose account does not
 	// exist, delivered together in one batch. The batch reads all three accounts,
@@ -352,10 +365,10 @@ func TestEngineAnswersAMixedBatchWithRealDiagnosis(t *testing.T) {
 	)
 	events = h.prod.await(t, 5)
 
-	require.Equal(t, model.StatusOK, events[2].Status, "the funded order went through")
-	require.Equal(t, model.StatusRejected, events[3].Status)
-	require.Equal(t, string(model.CodeInsufficientQuota), events[3].ErrorCode)
-	require.Equal(t, string(model.CodeAccountNotFound), events[4].ErrorCode)
+	require.Equal(t, wire.StatusOK, events[2].Status, "the funded order went through")
+	require.Equal(t, wire.StatusRejected, events[3].Status)
+	require.Equal(t, string(wire.CodeInsufficientQuota), events[3].ErrorCode)
+	require.Equal(t, string(wire.CodeAccountNotFound), events[4].ErrorCode)
 	require.Equal(t, 2, h.prod.commits(), "a batch that answered per item is still acknowledged once")
 
 	require.Equal(t, 1, db.snapshot(t, funded).Open)
@@ -380,7 +393,7 @@ func TestSeveralEnginesOnOneAccount(t *testing.T) {
 	account, user := uuid.NewV7(), uuid.NewV7()
 	first := startEngine(t, db, 1, quotes)
 	first.send(t, msgCreate(t, account, user, "100000"))
-	require.Equal(t, model.StatusOK, first.prod.await(t, 1)[0].Status)
+	require.Equal(t, wire.StatusOK, first.prod.await(t, 1)[0].Status)
 
 	// Each worker has its own queue, its own transactions and its own record of
 	// what it answered — as it does in the deployed service, where one account's
@@ -422,7 +435,7 @@ func TestSeveralEnginesOnOneAccount(t *testing.T) {
 
 	events := awaitTotal(t, recs, engines*perEngine)
 	for _, ev := range events {
-		require.Equal(t, model.StatusOK, ev.Status,
+		require.Equal(t, wire.StatusOK, ev.Status,
 			"every order here is well inside the quota, so anything else is a bug: %s %s",
 			ev.ErrorCode, ev.Error)
 	}
@@ -437,7 +450,7 @@ func TestSeveralEnginesOnOneAccount(t *testing.T) {
 	for e := 0; e < engines; e++ {
 		msgs := make([]broker.Message, 0, perEngine/2)
 		for i := 0; i < perEngine/2; i++ {
-			msgs = append(msgs, msgClose(t, account, orders[e][i], uuid.NewV7(), model.SourceUser))
+			msgs = append(msgs, msgClose(t, account, orders[e][i], uuid.NewV7(), wire.SourceUser))
 		}
 		worker := harness[e]
 		wg.Add(1)
@@ -458,10 +471,10 @@ func TestSeveralEnginesOnOneAccount(t *testing.T) {
 	closedCount := engines * perEngine / 2
 	events = awaitTotal(t, recs, engines*perEngine+closedCount)
 	for _, ev := range events {
-		require.NotEqual(t, model.StatusFailed, ev.Status,
+		require.NotEqual(t, wire.StatusFailed, ev.Status,
 			"a conflict is retried, not reported: %s", ev.Error)
-		if ev.CommandType == string(model.CloseOrder) {
-			require.Equal(t, model.StatusOK, ev.Status,
+		if ev.CommandType == string(wire.CloseOrder) {
+			require.Equal(t, wire.StatusOK, ev.Status,
 				"these closes name orders that exist: %s %s", ev.ErrorCode, ev.Error)
 		}
 	}
@@ -488,8 +501,8 @@ func TestEngineRefusesAStaleFeed(t *testing.T) {
 	h.send(t, msgPlace(t, account, uuid.NewV7(), "EURUSD", "BUY", 100))
 
 	events := h.prod.await(t, 2)
-	require.Equal(t, model.StatusRejected, events[1].Status)
-	require.Equal(t, string(model.CodeQuoteStale), events[1].ErrorCode)
+	require.Equal(t, wire.StatusRejected, events[1].Status)
+	require.Equal(t, string(wire.CodeQuoteStale), events[1].ErrorCode)
 	require.Zero(t, db.snapshot(t, account).Open, "a stale price opens nothing")
 	require.Equal(t, 2, h.prod.commits(), "a refusal is an answer, so the partition moves on")
 }

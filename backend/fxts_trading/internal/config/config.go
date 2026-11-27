@@ -1,30 +1,32 @@
-// Package config loads process configuration from the environment, following
-// fxts_gateway's convention: package-level values filled by Load, a hard error
-// on anything we cannot run without, and defaults for everything tunable.
+// Package config loads trading's process configuration from the environment.
+//
+// The platform settings — broker kind and endpoints, topic names, the operational
+// address — are fxts_common's config.Platform, so all three services read the same
+// variables by the same rules and a value one service accepts cannot mean something
+// else in another (fxts_common/docs/adr/0006). What stays here is what belongs to
+// this service alone: the batch shape, the transaction timeout, and the age and skew
+// guards a command is judged by. Those stay here precisely because no other service
+// has a batch.
 package config
 
 import (
-	"fmt"
-	"os"
-	"strconv"
-	"strings"
 	"time"
-)
 
-// Broker kinds accepted by MQ_KIND. Both implementations are compiled in; the
-// environment picks one at startup.
-const (
-	BrokerKafka  = "kafka"
-	BrokerPulsar = "pulsar"
+	"github.com/kurotail/fxts_common/config"
+	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 var (
-	// BrokerKind is "kafka" or "pulsar"; there is no default, a typo must not
-	// silently pick a broker we cannot reach.
-	BrokerKind string
+	// Platform is the shared settings: the broker kind and endpoints, the topic
+	// names, the operational address. main reads it, and hands the topic names to
+	// the broker gate before it connects anything.
+	Platform config.Platform
 
-	KafkaBrokers []string
-	PulsarURL    string
+	// DatabaseURL has no fallback: a process that cannot reach the database would
+	// accept commands, execute nothing, and report success.
+	DatabaseURL string
+	MaxConns    int
 
 	TopicOrders  string
 	TopicAccount string
@@ -36,11 +38,8 @@ var (
 	GroupOrders  string
 	GroupAccount string
 	// GroupQuotes is per-instance so every instance receives every quote
-	// message. See docs/adr/0004-quote-fan-out-is-broadcast.md.
+	// message. See fxts_trading/docs/adr/0004.
 	GroupQuotes string
-
-	DatabaseURL string
-	MaxConns    int
 
 	// BatchMaxMsgs and BatchMaxAge are the two flush triggers for a partition
 	// worker. The age is the deliberate latency cost of batching.
@@ -58,176 +57,124 @@ var (
 	QuoteMaxAge time.Duration
 	// CmdMaxAge rejects a command whose sender saw a different market.
 	CmdMaxAge time.Duration
-	// CmdMaxSkew rejects envelopes stamped in the future.
+	// CmdMaxSkew rejects envelopes stamped in the future. Either of the two may be
+	// 0, which turns that guard off.
 	CmdMaxSkew time.Duration
 
 	// TxTimeout bounds one batch transaction: a lock wait must not hold a
 	// partition hostage.
 	TxTimeout time.Duration
 	// RetryAttempts is how many times an infrastructure failure is retried
-	// before the item is reported as INTERNAL.
+	// before the item is reported as INTERNAL. The budget is this service's, which
+	// is why it is not in the shared module (fxts_common/docs/adr/0008).
 	RetryAttempts int
 
+	// InstanceID identifies this process, which is what makes the quote
+	// subscription per-instance.
 	InstanceID string
-	Host       string
-	Port       string
 )
 
-// Load reads configuration from the environment. The broker kind, the broker
-// endpoint and the database URL have no fallback: guessing any of them means a
-// service that looks healthy while writing nothing.
-func Load() error {
-	kind := strings.ToLower(strings.TrimSpace(os.Getenv("MQ_KIND")))
-	if kind == "" {
-		return fmt.Errorf("config: MQ_KIND is not set (expected %q or %q)", BrokerKafka, BrokerPulsar)
-	}
-	if kind != BrokerKafka && kind != BrokerPulsar {
-		return fmt.Errorf("config: MQ_KIND must be %q or %q, got %q", BrokerKafka, BrokerPulsar, kind)
+// Load reads the environment for a process that consumes and publishes: tradingd.
+// The broker kind and its endpoint have no fallback — guessing either means a
+// service that looks healthy while watching nothing.
+func Load() error { return load(false) }
+
+// LoadWithoutMQ reads it for a process that only writes to the database, such as
+// loadgen. A tool that takes MQ_KIND and cannot use it is a tool that fails on a
+// misconfiguration it cannot cause. A MQ_KIND that is present and wrong is still an
+// error, because that environment is a mistake either way.
+func LoadWithoutMQ() error { return load(true) }
+
+func load(noMQ bool) error {
+	opts := []config.PlatformOption{config.WithDebugPort("8081")} // this service's own operational port
+	if noMQ {
+		opts = append(opts, config.WithoutMQ())
 	}
 
-	kafkaBrokers, err := csvFromEnv("KAFKA_BROKERS")
+	p, err := config.LoadPlatform("trading", opts...)
 	if err != nil {
 		return err
 	}
-	pulsarURL := os.Getenv("PULSAR_URL")
-	if kind == BrokerKafka && len(kafkaBrokers) == 0 {
-		return fmt.Errorf("config: KAFKA_BROKERS is not set")
-	}
-	if kind == BrokerPulsar && pulsarURL == "" {
-		return fmt.Errorf("config: PULSAR_URL is not set")
-	}
+	Platform = p
+	InstanceID = env.InstanceID()
 
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		return fmt.Errorf("config: DATABASE_URL is not set")
-	}
-
-	maxConns, err := intFromEnv("DB_MAX_CONNS", 16)
+	// DATABASE_URL is this service's own setting, and it has no fallback: every
+	// write trading makes goes to that database, and a guessed one is a process that
+	// reports success while writing somewhere nobody reads.
+	dsn, err := env.Required("DATABASE_URL")
 	if err != nil {
 		return err
 	}
-	batchMsgs, err := intFromEnv("BATCH_MAX_MSGS", 100)
-	if err != nil {
-		return err
-	}
-	batchAge, err := durationFromEnv("BATCH_MAX_AGE", 5*time.Millisecond)
-	if err != nil {
-		return err
-	}
-	queueMax, err := intFromEnv("QUEUE_MAX_MSGS", 1000)
-	if err != nil {
-		return err
-	}
-	quoteQueueMax, err := intFromEnv("QUOTE_QUEUE_MAX", 512)
-	if err != nil {
-		return err
-	}
-	quoteMaxAge, err := durationFromEnv("QUOTE_MAX_AGE", time.Second)
-	if err != nil {
-		return err
-	}
-	cmdMaxAge, err := durationFromEnv("CMD_MAX_AGE", 30*time.Second)
-	if err != nil {
-		return err
-	}
-	cmdMaxSkew, err := durationFromEnv("CMD_MAX_SKEW", 5*time.Second)
-	if err != nil {
-		return err
-	}
-	txTimeout, err := durationFromEnv("TX_TIMEOUT", 5*time.Second)
-	if err != nil {
-		return err
-	}
-	retries, err := intFromEnv("RETRY_ATTEMPTS", 3)
-	if err != nil {
-		return err
-	}
-
-	BrokerKind = kind
-	KafkaBrokers = kafkaBrokers
-	PulsarURL = pulsarURL
-	TopicOrders = stringFromEnv("TOPIC_ORDERS", "fx.orders")
-	TopicAccount = stringFromEnv("TOPIC_ACCOUNTS", "fx.accounts")
-	TopicQuotes = stringFromEnv("TOPIC_QUOTES", "fx.quotes")
-	TopicTrades = stringFromEnv("TOPIC_TRADES", "fx.trades")
-	GroupOrders = stringFromEnv("GROUP_ORDERS", "fxts-trading-orders")
-	GroupAccount = stringFromEnv("GROUP_ACCOUNTS", "fxts-trading-accounts")
-	GroupQuotes = stringFromEnv("GROUP_QUOTES", "fxts-trading-quotes-"+instanceID())
 	DatabaseURL = dsn
+
+	maxConns, err := env.Int("DB_MAX_CONNS", 16)
+	if err != nil {
+		return err
+	}
 	MaxConns = maxConns
+
+	TopicOrders = env.String("TOPIC_ORDERS", wire.TopicOrders)
+	TopicAccount = env.String("TOPIC_ACCOUNTS", wire.TopicAccounts)
+	TopicQuotes = env.String("TOPIC_QUOTES", wire.TopicQuotes)
+	TopicTrades = env.String("TOPIC_TRADES", wire.TopicTrades)
+
+	GroupOrders = env.String("GROUP_ORDERS", "fxts-trading-orders")
+	GroupAccount = env.String("GROUP_ACCOUNTS", "fxts-trading-accounts")
+	GroupQuotes = env.String("GROUP_QUOTES", "fxts-trading-quotes-"+InstanceID)
+
+	batchMsgs, err := env.Int("BATCH_MAX_MSGS", 100)
+	if err != nil {
+		return err
+	}
 	BatchMaxMsgs = batchMsgs
+
+	batchAge, err := env.NonNegativeDuration("BATCH_MAX_AGE", 5*time.Millisecond)
+	if err != nil {
+		return err
+	}
 	BatchMaxAge = batchAge
+
+	queueMax, err := env.Int("QUEUE_MAX_MSGS", 1000)
+	if err != nil {
+		return err
+	}
 	QueueMaxMsgs = queueMax
+
+	quoteQueueMax, err := env.Int("QUOTE_QUEUE_MAX", 512)
+	if err != nil {
+		return err
+	}
 	QuoteQueueMax = quoteQueueMax
+
+	quoteMaxAge, err := env.NonNegativeDuration("QUOTE_MAX_AGE", time.Second)
+	if err != nil {
+		return err
+	}
 	QuoteMaxAge = quoteMaxAge
+
+	cmdMaxAge, err := env.NonNegativeDuration("CMD_MAX_AGE", 30*time.Second)
+	if err != nil {
+		return err
+	}
 	CmdMaxAge = cmdMaxAge
+
+	cmdMaxSkew, err := env.NonNegativeDuration("CMD_MAX_SKEW", 5*time.Second)
+	if err != nil {
+		return err
+	}
 	CmdMaxSkew = cmdMaxSkew
+
+	txTimeout, err := env.NonNegativeDuration("TX_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return err
+	}
 	TxTimeout = txTimeout
+
+	retries, err := env.Int("RETRY_ATTEMPTS", 3)
+	if err != nil {
+		return err
+	}
 	RetryAttempts = retries
-	InstanceID = instanceID()
-	Host = stringFromEnv("HOST", "0.0.0.0")
-	Port = stringFromEnv("PORT", "8081")
+
 	return nil
-}
-
-// instanceID identifies this process for the per-instance quote subscription.
-func instanceID() string {
-	if v := os.Getenv("INSTANCE_ID"); v != "" {
-		return v
-	}
-	if h, err := os.Hostname(); err == nil && h != "" {
-		return h
-	}
-	return "0"
-}
-
-func stringFromEnv(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func csvFromEnv(name string) ([]string, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return nil, nil
-	}
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return nil, fmt.Errorf("config: %s has an empty entry", name)
-		}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
-func intFromEnv(name string, fallback int) (int, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return fallback, nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 1 {
-		return 0, fmt.Errorf("config: %s must be a positive integer, got %q", name, v)
-	}
-	return n, nil
-}
-
-// durationFromEnv reads a Go duration such as "5ms". A typo is fatal rather
-// than defaulted: a silently ignored interval is how a flush window ends up
-// never firing.
-func durationFromEnv(name string, fallback time.Duration) (time.Duration, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return fallback, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil || d < 0 {
-		return 0, fmt.Errorf("config: %s must be a non-negative duration such as 5ms, got %q", name, v)
-	}
-	return d, nil
 }

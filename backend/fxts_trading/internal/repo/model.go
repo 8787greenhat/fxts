@@ -3,6 +3,8 @@ package repo
 import (
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_trading/internal/model"
 )
 
@@ -13,8 +15,8 @@ type orderRow struct {
 	Symbol    string
 	Side      string
 	Amount    int64
-	Margin    model.Money
-	Quote     model.Money
+	Margin    wire.Money
+	Quote     wire.Money
 	Status    string
 }
 
@@ -41,8 +43,8 @@ type placeVerdict struct {
 	state  verdict
 	writer int
 	item   model.Item
-	data   model.PlaceOrderData
-	reject model.Reject
+	data   wire.PlaceOrderData
+	reject wire.Reject
 }
 
 // closeVerdict is a close's answer. It carries its own copy of the item because a
@@ -51,14 +53,14 @@ type closeVerdict struct {
 	state  verdict
 	writer int
 	item   model.Item
-	data   model.CloseData
-	reject model.Reject
+	data   wire.CloseData
+	reject wire.Reject
 }
 
 // accountState is the part of an account row a batch needs to decide an answer.
 type accountState struct {
 	status string
-	quota  model.Money
+	quota  wire.Money
 }
 
 // closeRow is the history of a position that has already been closed. Its close_id
@@ -67,13 +69,13 @@ type closeRow struct {
 	CloseID uuid.UUID
 	Symbol  string
 	Amount  int64
-	Quote   model.Money
-	Change  model.Money
+	Quote   wire.Money
+	Change  wire.Money
 }
 
 // moneyPair is the post-state a guarded UPDATE returned: what a row holds after this
 // transaction wrote it, which is what an OK event reports.
 type moneyPair struct {
-	Balance model.Money
-	Quota   model.Money
+	Balance wire.Money
+	Quota   wire.Money
 }

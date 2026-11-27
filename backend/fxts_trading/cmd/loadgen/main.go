@@ -29,7 +29,6 @@ import (
 	"os"
 	"os/signal"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -38,10 +37,12 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"fxts_trading/internal/broker"
-	"fxts_trading/internal/broker/kafka"
-	"fxts_trading/internal/broker/pulsar"
-	"fxts_trading/internal/model"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts_common/config"
+	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 func main() {
@@ -78,7 +79,7 @@ func main() {
 		fail(err)
 	}
 
-	producer, trades, err := connect(cfg)
+	producer, trades, err := connect(ctx, cfg)
 	if err != nil {
 		fail(err)
 	}
@@ -99,7 +100,7 @@ func main() {
 		fail(err)
 	}
 	fmt.Printf("seeded %d accounts at balance %s on %s, trading %d symbols\n",
-		*accounts, seedBalance.String(), cfg.kind, len(g.symbols))
+		*accounts, seedBalance.String(), cfg.platform.BrokerKind, len(g.symbols))
 	if len(g.symbols) < *symbols {
 		fmt.Printf("  only %d currency pairs exist, so %d symbols were asked for and %d are traded\n",
 			len(currencyPairs), *symbols, len(g.symbols))
@@ -131,9 +132,7 @@ func main() {
 }
 
 type envConfig struct {
-	kind     string
-	brokers  []string
-	pulsar   string
+	platform config.Platform
 	orders   string
 	accounts string
 	quotes   string
@@ -141,47 +140,50 @@ type envConfig struct {
 }
 
 // loadEnv reads the same environment tradingd reads, minus the database: a load
-// generator that needed a DSN would be a second thing to configure.
+// generator that needed a DSN would be a second thing to configure. The broker is
+// still required — this tool publishes, and a run that cannot reach the transport
+// measures nothing — so a MQ_KIND that names a kind is checked against the endpoints
+// that kind needs, the way tradingd checks them.
 func loadEnv() (envConfig, error) {
-	kind := os.Getenv("MQ_KIND")
-	if kind == "" {
-		return envConfig{}, fmt.Errorf("MQ_KIND is not set (expected kafka or pulsar)")
+	p, err := config.LoadPlatform("loadgen", config.WithoutMQ())
+	if err != nil {
+		return envConfig{}, err
 	}
-	if kind != "kafka" && kind != "pulsar" {
-		return envConfig{}, fmt.Errorf("MQ_KIND must be kafka or pulsar, got %q", kind)
+	if !p.HasMQ() {
+		return envConfig{}, fmt.Errorf("loadgen: MQ_KIND must be kafka or pulsar")
 	}
-	c := envConfig{
-		kind:     kind,
-		pulsar:   os.Getenv("PULSAR_URL"),
-		orders:   or(os.Getenv("TOPIC_ORDERS"), "fx.orders"),
-		accounts: or(os.Getenv("TOPIC_ACCOUNTS"), "fx.accounts"),
-		quotes:   or(os.Getenv("TOPIC_QUOTES"), "fx.quotes"),
-		trades:   or(os.Getenv("TOPIC_TRADES"), "fx.trades"),
-	}
-	c.brokers = split(os.Getenv("KAFKA_BROKERS"))
-	if kind == "kafka" && len(c.brokers) == 0 {
-		return envConfig{}, fmt.Errorf("KAFKA_BROKERS is not set")
-	}
-	if kind == "pulsar" && c.pulsar == "" {
-		return envConfig{}, fmt.Errorf("PULSAR_URL is not set")
-	}
-	return c, nil
+	return envConfig{
+		platform: p,
+		orders:   env.String("TOPIC_ORDERS", wire.TopicOrders),
+		accounts: env.String("TOPIC_ACCOUNTS", wire.TopicAccounts),
+		quotes:   env.String("TOPIC_QUOTES", wire.TopicQuotes),
+		trades:   env.String("TOPIC_TRADES", wire.TopicTrades),
+	}, nil
 }
 
-func connect(c envConfig) (broker.Producer, broker.Consumer, error) {
+// connect gates the topics this run publishes to and reads before it opens
+// anything, so a stack whose topics do not exist is an error naming them rather than
+// a run that publishes into nowhere and reports every command as lost.
+func connect(ctx context.Context, c envConfig) (broker.Producer, broker.Consumer, error) {
 	group := fmt.Sprintf("fxts-loadgen-%d", rand.Int63())
-	switch c.kind {
-	case "kafka":
-		p, err := kafka.NewProducer(c.brokers)
+	topics := []string{c.orders, c.accounts, c.quotes, c.trades}
+	switch {
+	case c.platform.IsKafka():
+		verified, err := kafka.Gate(ctx, c.platform.KafkaBrokers, topics)
+		if err != nil {
+			return nil, nil, err
+		}
+		p, err := kafka.NewProducer(c.platform.KafkaBrokers, verified)
 		if err != nil {
 			return nil, nil, err
 		}
 		// Latest, not earliest: the generator wants the answers it is about to
 		// cause, not every answer the topic has ever held.
 		tc, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers:   c.brokers,
+			Brokers:   c.platform.KafkaBrokers,
 			Group:     group,
 			Topics:    []string{c.trades},
+			Verified:  verified,
 			MaxPoll:   500,
 			QueueSize: 8,
 		})
@@ -190,14 +192,20 @@ func connect(c envConfig) (broker.Producer, broker.Consumer, error) {
 			return nil, nil, err
 		}
 		return p, tc, nil
-	case "pulsar":
-		p, err := pulsar.NewProducer(c.pulsar)
+	case c.platform.IsPulsar():
+		verified, err := pulsar.Gate(ctx, c.platform.PulsarAdminURL, topics)
+		if err != nil {
+			return nil, nil, err
+		}
+		p, err := pulsar.NewProducer(c.platform.PulsarURL, verified)
 		if err != nil {
 			return nil, nil, err
 		}
 		tc, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
-			URL:          c.pulsar,
+			URL:          c.platform.PulsarURL,
+			AdminURL:     c.platform.PulsarAdminURL,
 			Topic:        c.trades,
+			Verified:     verified,
 			Subscription: group,
 			ReceiverSize: 500,
 		})
@@ -207,7 +215,7 @@ func connect(c envConfig) (broker.Producer, broker.Consumer, error) {
 		}
 		return p, tc, nil
 	}
-	return nil, nil, fmt.Errorf("unsupported MQ_KIND %q", c.kind)
+	return nil, nil, fmt.Errorf("loadgen: unsupported MQ_KIND %q", c.platform.BrokerKind)
 }
 
 type generator struct {
@@ -388,9 +396,9 @@ func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbol
 // symbol, random-walking. A constant price would make every close zero P&L, which
 // is fine for latency and useless for spotting arithmetic errors.
 func (g *generator) startQuotes(ctx context.Context) {
-	price := make(map[string]float64, len(g.symbols))
+	prices := make(map[string]float64, len(g.symbols))
 	for _, s := range g.symbols {
-		price[s] = 1 + float64(g.rnd.Intn(200))/100
+		prices[s] = 1 + float64(g.rnd.Intn(200))/100
 	}
 	go func() {
 		t := time.NewTicker(200 * time.Millisecond)
@@ -401,17 +409,17 @@ func (g *generator) startQuotes(ctx context.Context) {
 				return
 			case <-t.C:
 			}
-			batch := wireQuoteBatch{Timestamp: time.Now().UnixNano()}
+			batch := wire.QuoteBatch{Timestamp: time.Now().UnixNano()}
 			for _, s := range g.symbols {
-				mid := price[s] * (1 + (g.rnd.Float64()-0.5)*0.001)
-				price[s] = mid
-				batch.Quotes = append(batch.Quotes, wireQuote{
+				mid := prices[s] * (1 + (g.rnd.Float64()-0.5)*0.001)
+				prices[s] = mid
+				batch.Quotes = append(batch.Quotes, wire.Quote{
 					Symbol: s,
-					Ask:    text(mid * 1.0002),
-					Bid:    text(mid * 0.9998),
+					Ask:    quotePrice(mid * 1.0002),
+					Bid:    quotePrice(mid * 0.9998),
 				})
 			}
-			raw, err := json.Marshal(batch)
+			raw, err := batch.Marshal()
 			if err != nil {
 				continue
 			}
@@ -436,18 +444,22 @@ func (g *generator) seed(ctx context.Context) error {
 		end := min(i+chunk, len(g.accounts))
 		msgs := make([]broker.Message, 0, end-i)
 		for _, a := range g.accounts[i:end] {
-			raw, err := json.Marshal(wireCreateAccount{
-				UserID:    a.userID.String(),
-				AccountID: a.id.String(),
-				Balance:   g.balance.String(),
+			cmd, err := newCommand(wire.CreateAccount, wire.CreateAccountPayload{
+				UserID:    a.userID,
+				AccountID: a.id,
+				Balance:   wire.NewAmount(g.balance),
 			})
+			if err != nil {
+				return err
+			}
+			raw, err := cmd.Marshal()
 			if err != nil {
 				return err
 			}
 			msgs = append(msgs, broker.Message{
 				Topic:   g.cfg.accounts,
 				Key:     a.id.String(),
-				Value:   envelope(uuid.NewV7(), model.CreateAccount, raw),
+				Value:   raw,
 				Headers: map[string]string{"loadgen": "seed"},
 			})
 		}
@@ -499,31 +511,30 @@ func (g *generator) one() error {
 			g.open[idx] = ids[:len(ids)-1]
 			g.openMu.Unlock()
 
-			raw, err := json.Marshal(wireCloseOrder{
-				UserID:    acc.userID.String(),
-				AccountID: acc.id.String(),
-				CloseID:   uuid.NewV7().String(),
-				OrderID:   orderID.String(),
+			cmd, err := newCommand(wire.CloseOrder, wire.CloseOrderPayload{
+				UserID:    acc.userID,
+				AccountID: acc.id,
+				CloseID:   uuid.NewV7(),
+				OrderID:   orderID,
 			})
 			if err != nil {
 				return err
 			}
-			g.send(acc, model.CloseOrder, raw)
-			return nil
+			return g.send(acc, cmd)
 		}
 		g.openMu.Unlock()
 	}
 
 	symbol := g.symbols[g.rnd.Intn(len(g.symbols))]
-	side := model.SideBuy
+	side := wire.SideBuy
 	if g.rnd.Intn(2) == 0 {
-		side = model.SideSell
+		side = wire.SideSell
 	}
 	orderID := uuid.NewV7()
-	raw, err := json.Marshal(wirePlaceOrder{
-		UserID:    acc.userID.String(),
-		AccountID: acc.id.String(),
-		OrderID:   orderID.String(),
+	cmd, err := newCommand(wire.PlaceOrder, wire.PlaceOrderPayload{
+		UserID:    acc.userID,
+		AccountID: acc.id,
+		OrderID:   orderID,
 		Symbol:    symbol,
 		Side:      side,
 		Amount:    int64(1 + g.rnd.Intn(50)),
@@ -534,23 +545,26 @@ func (g *generator) one() error {
 	g.openMu.Lock()
 	g.open[idx] = append(g.open[idx], orderID)
 	g.openMu.Unlock()
-	g.send(acc, model.PlaceOrder, raw)
-	return nil
+	return g.send(acc, cmd)
 }
 
-func (g *generator) send(acc account, ct model.CommandType, payload []byte) {
-	id := uuid.NewV7()
-	// Registered before the publish: an answer can arrive before the publish is
-	// acknowledged, and a late registration would read as an unanswered command.
-	g.res.track(id, time.Now())
+// send publishes a command this generator has already built. Its command_id is
+// registered before the publish: an answer can arrive before the publish is
+// acknowledged, and a late registration would read as an unanswered command.
+func (g *generator) send(acc account, cmd wire.Command) error {
+	raw, err := cmd.Marshal()
+	if err != nil {
+		return err
+	}
+	g.res.track(cmd.CommandID, time.Now())
 	c := command{
 		msg: broker.Message{
 			Topic:   g.cfg.orders,
 			Key:     acc.id.String(),
-			Value:   envelope(id, ct, payload),
+			Value:   raw,
 			Headers: map[string]string{"loadgen": "run"},
 		},
-		id: id,
+		id: cmd.CommandID,
 	}
 	// Sharded by account, so this command leaves after every command this
 	// generator issued earlier for the same account.
@@ -559,85 +573,28 @@ func (g *generator) send(acc account, ct model.CommandType, payload []byte) {
 	case g.queues[shard] <- c:
 	default:
 		// Out of room in the generator, not in the service.
-		g.res.forget(id)
+		g.res.forget(cmd.CommandID)
 		g.unsent.Add(1)
 	}
+	return nil
 }
 
-// envelope builds the wire bytes for a command. account_id lives in the payload and
-// in the message key; the envelope itself does not carry it, which is why the key is
-// what partitions the topic.
-func envelope(id uuid.UUID, ct model.CommandType, payload []byte) []byte {
-	raw, _ := json.Marshal(map[string]any{
-		"command_id":   id.String(),
-		"command_type": string(ct),
-		"source":       model.SourceUser,
-		"timestamp":    time.Now().UnixNano(),
-		"payload":      json.RawMessage(payload),
-	})
-	return raw
+// newCommand builds a command through the contract's own builder rather than a
+// hand-rolled envelope: this process's clock, a freshly minted command_id, and the
+// schema version the generator speaks (fxts_common/docs/adr/0004). The payload types
+// are the shared ones too, which is what makes a run measure the service rather than
+// the generator's own guess at the wire: a payload this tool spelled differently
+// would be reported as a service that cannot answer.
+func newCommand(ct wire.CommandType, payload any) (wire.Command, error) {
+	return wire.NewCommand(ct, wire.SourceUser, payload)
 }
 
-// The wire shapes below are spelled out rather than reused from internal/model,
-// whose payload structs are decode targets with no json tags on the Go side. A
-// generator that shared the service's types could not detect a contract change,
-// which is one of the main things a load generator is for.
-type wireQuoteBatch struct {
-	Timestamp int64       `json:"timestamp"`
-	Quotes    []wireQuote `json:"quotes"`
-}
-
-type wireQuote struct {
-	Symbol string `json:"symbol"`
-	Ask    string `json:"ask"`
-	Bid    string `json:"bid"`
-}
-
-type wireCreateAccount struct {
-	UserID    string `json:"user_id"`
-	AccountID string `json:"account_id"`
-	Balance   string `json:"balance"`
-}
-
-type wirePlaceOrder struct {
-	UserID    string `json:"user_id"`
-	AccountID string `json:"account_id"`
-	OrderID   string `json:"order_id"`
-	Symbol    string `json:"symbol"`
-	Side      string `json:"side"`
-	Amount    int64  `json:"amount"`
-}
-
-type wireCloseOrder struct {
-	UserID    string `json:"user_id"`
-	AccountID string `json:"account_id"`
-	CloseID   string `json:"close_id"`
-	OrderID   string `json:"order_id"`
-}
-
-// text renders a price as an exact decimal string. Money on the wire is a string,
-// never a JSON float, and a generator that sent floats would be exercising a shape
-// the service deliberately refuses.
-func text(v float64) string {
-	return decimal.NewFromFloat(v).Round(5).StringFixed(5)
-}
-
-func or(v, fallback string) string {
-	if v != "" {
-		return v
-	}
-	return fallback
-}
-
-func split(v string) []string {
-	out := []string{}
-	for _, p := range strings.Split(v, ",") {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+// quotePrice renders a generated price as an exact decimal. Money on the wire is a
+// string, never a JSON float, and a generator that sent floats would be exercising a
+// shape the service deliberately refuses. Five places is what a real feed carries;
+// the contract's own scale is applied when the batch is encoded.
+func quotePrice(v float64) wire.Amount {
+	return wire.NewAmount(decimal.NewFromFloat(v).Round(5))
 }
 
 type results struct {
@@ -675,19 +632,19 @@ func (r *results) forget(id uuid.UUID) {
 func (r *results) handle(ctx context.Context, job broker.Job) error {
 	now := time.Now()
 	for _, m := range job.Msgs {
-		var ev model.Event
+		var ev wire.Event
 		if err := json.Unmarshal(m.Value, &ev); err != nil {
 			continue
 		}
 		r.mu.Lock()
 		switch ev.Status {
-		case model.StatusOK:
+		case wire.StatusOK:
 			if at, ok := r.pending[ev.CommandID]; ok {
 				delete(r.pending, ev.CommandID)
 				r.lat = append(r.lat, now.Sub(at).Seconds())
 			}
 			r.ok++
-		case model.StatusRejected:
+		case wire.StatusRejected:
 			// A refusal is an answer: it leaves the pending set so it cannot read as
 			// an unanswered command, but it is not timed — mixing refusals into a
 			// latency percentile would make the SLO number depend on how much load
@@ -696,7 +653,7 @@ func (r *results) handle(ctx context.Context, job broker.Job) error {
 				delete(r.pending, ev.CommandID)
 			}
 			r.rejected[ev.ErrorCode]++
-		case model.StatusFailed:
+		case wire.StatusFailed:
 			if _, ok := r.pending[ev.CommandID]; ok {
 				delete(r.pending, ev.CommandID)
 			}

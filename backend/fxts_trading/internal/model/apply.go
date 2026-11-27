@@ -4,15 +4,19 @@ import (
 	"errors"
 	"time"
 	"uuid"
+
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // What follows is the vocabulary a command becomes once it is ready for the
-// database, and the answer the database gives back.
+// database, and the answer the database gives back. It is this service's own: the
+// wire contract is fxts_common's wire package, and everything here is what a
+// command turns into when it is handed to Postgres.
 //
 // It lives here rather than in internal/exec because both sides of the seam need
 // it: the engine prepares items and reads outcomes, the repository decides them.
-// Owning it in model keeps that seam acyclic — exec never imports repo, and repo
-// never imports exec (docs/ARCHITECTURE.md).
+// Owning it here keeps that seam acyclic — exec never imports repo, and repo never
+// imports exec (fxts_trading/docs/ARCHITECTURE.md).
 
 // Kind selects which database operation an item needs.
 type Kind int
@@ -27,17 +31,17 @@ const (
 
 // KindForCommand maps a command type to its database operation. CLOSE_ORDER and
 // FORCE_CLOSE share one path: they differ in who may send them, not in arithmetic.
-func KindForCommand(ct CommandType) Kind {
+func KindForCommand(ct wire.CommandType) Kind {
 	switch ct {
-	case PlaceOrder:
+	case wire.PlaceOrder:
 		return KindPlace
-	case CloseOrder, ForceClose:
+	case wire.CloseOrder, wire.ForceClose:
 		return KindClose
-	case CreateAccount:
+	case wire.CreateAccount:
 		return KindCreate
-	case UpdateBalance:
+	case wire.UpdateBalance:
 		return KindUpdate
-	case DeleteAccount:
+	case wire.DeleteAccount:
 		return KindDelete
 	}
 	return KindPlace
@@ -48,7 +52,7 @@ func KindForCommand(ct CommandType) Kind {
 // against. Nothing downstream reads the quote cache again, so an item's outcome
 // is determined entirely by the item plus the row state.
 type Item struct {
-	Command Command
+	Command wire.Command
 	Kind    Kind
 	Account uuid.UUID
 
@@ -62,8 +66,8 @@ type Item struct {
 	Symbol  string
 	Side    string
 	Amount  int64
-	Price   Money // recorded order_quote
-	Margin  Money
+	Price   wire.Money // recorded order_quote
+	Margin  wire.Money
 
 	// CLOSE_ORDER / FORCE_CLOSE
 	CloseID uuid.UUID
@@ -73,40 +77,40 @@ type Item struct {
 	//
 	// BalanceChange is the realized PnL only. Opening a position locks margin out
 	// of quota and never touches balance, so closing must not credit the margin
-	// back to balance either: it releases quota. See docs/MESSAGES.md.
-	CloseQuote    Money
-	BalanceChange Money
+	// back to balance either: it releases quota. See fxts_common/docs/MESSAGES.md.
+	CloseQuote    wire.Money
+	BalanceChange wire.Money
 
 	// CREATE_ACCOUNT
 	UserID  uuid.UUID
-	Balance Money
+	Balance wire.Money
 
 	// UPDATE_BALANCE
-	Delta Money
+	Delta wire.Money
 }
 
 // Outcome is the resolved result of one item: durable, refused, or failed.
 type Outcome struct {
 	Item   Item
-	Status Status
-	Code   Code
+	Status wire.Status
+	Code   wire.Code
 	Err    error
 	Data   any
 }
 
 // OK marks a committed command.
 func OK(item Item, data any) Outcome {
-	return Outcome{Item: item, Status: StatusOK, Data: data}
+	return Outcome{Item: item, Status: wire.StatusOK, Data: data}
 }
 
 // Rejected marks a business refusal: replaying it cannot succeed.
-func Rejected(item Item, r Reject) Outcome {
-	return Outcome{Item: item, Status: StatusRejected, Code: r.Code, Err: r}
+func Rejected(item Item, r wire.Reject) Outcome {
+	return Outcome{Item: item, Status: wire.StatusRejected, Code: r.Code, Err: r}
 }
 
 // Failed marks an infrastructure failure after retries: replaying it may work.
 func Failed(item Item, err error) Outcome {
-	return Outcome{Item: item, Status: StatusFailed, Code: CodeInternal, Err: err}
+	return Outcome{Item: item, Status: wire.StatusFailed, Code: wire.CodeInternal, Err: err}
 }
 
 // QuoteAt looks up a price at a given instant. It returns a Reject when
@@ -116,7 +120,7 @@ func Failed(item Item, err error) Outcome {
 // The instant is passed in because a close must be priced at the moment its
 // transaction runs, not at the moment the message arrived: pricing from a
 // snapshot held across a queue would credit a price that had already moved.
-type QuoteAt func(symbol string, now time.Time) (Quote, error)
+type QuoteAt func(symbol string, now time.Time) (wire.Quote, error)
 
 // ErrRollback says a batch transaction was rolled back because a guard refused
 // something in it. It is not an infrastructure error: the batch is replayed one

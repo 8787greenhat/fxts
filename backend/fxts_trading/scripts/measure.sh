@@ -31,7 +31,7 @@ mkdir -p "$OUT"
 set -a
 . ./.env
 set +a
-export PORT="${PORT:-8090}" LOG_LEVEL="${LOG_LEVEL:-info}"
+export DEBUG_PORT="${DEBUG_PORT:-8090}" LOG_LEVEL="${LOG_LEVEL:-info}"
 DURATION="${DURATION:-20s}"
 
 RPK="podman exec $CONTAINER-redpanda rpk"
@@ -58,20 +58,23 @@ reset() {
 	$PSQL -c 'truncate accounts cascade' >/dev/null
 }
 
-# Ready means /healthz answers, the group has exactly one member, and lag is zero
-# before the generator starts. -m alone: rpk refuses to combine --print-members with
+# Ready means /readyz answers, the group has exactly one member, and lag is zero
+# before the generator starts. /readyz and not /healthz: /healthz says the process is
+# alive, which is true a second after it starts and says nothing about whether it is
+# consuming (fxts_common/docs/adr/0006). -m alone: rpk refuses to combine
+# --print-members with
 # --print-lag-per-topic, and the summary carries both fields.
 wait_ready() {
 	# 127.0.0.1, not localhost: HOST is 0.0.0.0, so an IPv6-first curl is a
 	# connection failure against a service that is actually up.
 	i=0
 	while [ $i -lt 20 ]; do
-		body=$(curl -s -m 2 "http://127.0.0.1:$PORT/healthz" || true)
-		[ "$body" = "ok" ] && break
+		body=$(curl -s -m 2 "http://127.0.0.1:$DEBUG_PORT/readyz" || true)
+		[ "$body" = "ready" ] && break
 		sleep 1
 		i=$((i + 1))
 	done
-	[ "$(curl -s -m 2 "http://127.0.0.1:$PORT/healthz" || true)" = "ok" ] || {
+	[ "$(curl -s -m 2 "http://127.0.0.1:$DEBUG_PORT/readyz" || true)" = "ready" ] || {
 		echo "FATAL: $1 never became ready"
 		tail -5 "$OUT/tradingd-run.log"
 		exit 1
@@ -148,14 +151,14 @@ measure() {
 
 	reset
 	start "$name"
-	curl -s -m 3 "http://127.0.0.1:$PORT/metrics" >"$OUT/m-$name-before.txt"
+	curl -s -m 3 "http://127.0.0.1:$DEBUG_PORT/metrics" >"$OUT/m-$name-before.txt"
 	(set -a; . ./.env; set +a; "$(dirname "$BIN")/loadgen" -rate "$rate" \
 		-duration "$DURATION" -accounts "$accounts" -symbols "$symbols" \
 		-close-ratio 0.5 -workers "$workers" -balance "$balance") >"$OUT/lg-$name.log" 2>&1
 	# The backlog has to drain before counting: the report times commands, so
 	# answers still in flight would read as unanswered.
 	sleep 5
-	curl -s -m 3 "http://127.0.0.1:$PORT/metrics" >"$OUT/m-$name-after.txt"
+	curl -s -m 3 "http://127.0.0.1:$DEBUG_PORT/metrics" >"$OUT/m-$name-after.txt"
 	$RPK group describe fxts-trading-orders -t --brokers 127.0.0.1:9092 \
 		>"$OUT/lag-$name.txt" 2>&1 || true
 	check "$name"

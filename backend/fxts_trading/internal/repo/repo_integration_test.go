@@ -17,6 +17,9 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_trading/internal/exec"
 	"fxts_trading/internal/model"
 )
@@ -53,18 +56,18 @@ func testDB(t *testing.T) *DB {
 	return db
 }
 
-func command(ct model.CommandType, source string) model.Command {
-	return model.Command{
+func command(ct wire.CommandType, source string) wire.Command {
+	return wire.Command{
 		CommandID:   uuid.NewV7(),
 		CommandType: ct,
 		Source:      source,
-		Timestamp:   model.Nano(time.Now().UnixNano()),
+		Timestamp:   wire.Nano(time.Now().UnixNano()),
 	}
 }
 
 func createItem(account, user uuid.UUID, balance string) model.Item {
 	return model.Item{
-		Command: command(model.CreateAccount, model.SourceUser),
+		Command: command(wire.CreateAccount, wire.SourceUser),
 		Kind:    model.KindCreate,
 		Account: account,
 		UserID:  user,
@@ -74,7 +77,7 @@ func createItem(account, user uuid.UUID, balance string) model.Item {
 
 func updateItem(account uuid.UUID, delta string) model.Item {
 	return model.Item{
-		Command: command(model.UpdateBalance, model.SourceUser),
+		Command: command(wire.UpdateBalance, wire.SourceUser),
 		Kind:    model.KindUpdate,
 		Account: account,
 		Delta:   decimal.RequireFromString(delta),
@@ -83,17 +86,17 @@ func updateItem(account uuid.UUID, delta string) model.Item {
 
 func deleteItem(account uuid.UUID) model.Item {
 	return model.Item{
-		Command: command(model.DeleteAccount, model.SourceUser),
+		Command: command(wire.DeleteAccount, wire.SourceUser),
 		Kind:    model.KindDelete,
 		Account: account,
 	}
 }
 
 func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount int64, price string) model.Item {
-	payload := model.PlaceOrderPayload{Symbol: symbol, Side: side, Amount: amount}
+	payload := wire.PlaceOrderPayload{Symbol: symbol, Side: side, Amount: amount}
 	p := decimal.RequireFromString(price)
 	return model.Item{
-		Command: command(model.PlaceOrder, model.SourceUser),
+		Command: command(wire.PlaceOrder, wire.SourceUser),
 		Kind:    model.KindPlace,
 		Account: account,
 		OrderID: order,
@@ -107,7 +110,7 @@ func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount i
 
 func closeItem(account, order, closeID uuid.UUID, source string) model.Item {
 	return model.Item{
-		Command: command(model.CloseOrder, source),
+		Command: command(wire.CloseOrder, source),
 		Kind:    model.KindClose,
 		Account: account,
 		OrderID: order,
@@ -118,11 +121,11 @@ func closeItem(account, order, closeID uuid.UUID, source string) model.Item {
 // fixedQuote prices every symbol at the same pair, stamped now: these tests are
 // about the database, and a moving price would make the arithmetic unknowable.
 func fixedQuote(ask, bid string) model.QuoteAt {
-	return func(symbol string, now time.Time) (model.Quote, error) {
-		return model.Quote{
+	return func(symbol string, now time.Time) (wire.Quote, error) {
+		return wire.Quote{
 			Symbol:    symbol,
-			Ask:       decimal.RequireFromString(ask),
-			Bid:       decimal.RequireFromString(bid),
+			Ask:       wire.NewAmount(decimal.RequireFromString(ask)),
+			Bid:       wire.NewAmount(decimal.RequireFromString(bid)),
 			Timestamp: now.UnixNano(),
 		}, nil
 	}
@@ -143,26 +146,26 @@ func (d *DB) snapshot(t *testing.T, account uuid.UUID) snapshot {
 	var s snapshot
 	require.NoError(t, d.pool.QueryRow(context.Background(), `
 		SELECT balance, quota, status FROM accounts WHERE account_id = $1`,
-		uuidArg(account)).Scan(&s.Balance, &s.Quota, &s.Status))
+		pguuid.To(account)).Scan(&s.Balance, &s.Quota, &s.Status))
 
 	require.NoError(t, d.pool.QueryRow(context.Background(), `
 		SELECT count(*) FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
-		uuidArg(account)).Scan(&s.Open))
+		pguuid.To(account)).Scan(&s.Open))
 
 	require.NoError(t, d.pool.QueryRow(context.Background(), `
 		SELECT count(*) FROM closes WHERE account_id = $1`,
-		uuidArg(account)).Scan(&s.Closes))
+		pguuid.To(account)).Scan(&s.Closes))
 	return s
 }
 
 // marginHeld is the margin still locked by open orders, which is the only thing
 // quota is supposed to mean.
-func (d *DB) marginHeld(t *testing.T, account uuid.UUID) model.Money {
+func (d *DB) marginHeld(t *testing.T, account uuid.UUID) wire.Money {
 	t.Helper()
-	var total model.Money
+	var total wire.Money
 	require.NoError(t, d.pool.QueryRow(context.Background(), `
 		SELECT COALESCE(sum(margin), 0) FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
-		uuidArg(account)).Scan(&total))
+		pguuid.To(account)).Scan(&total))
 	return total
 }
 
@@ -198,7 +201,7 @@ func TestCreateAccountSeedsQuotaFromBalance(t *testing.T) {
 
 	outcomes, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000.25")})
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, outcomes[0].Status)
+	require.Equal(t, wire.StatusOK, outcomes[0].Status)
 
 	s := db.snapshot(t, account)
 	require.True(t, s.Quota.Equal(decimal.RequireFromString("1000.25")),
@@ -208,13 +211,13 @@ func TestCreateAccountSeedsQuotaFromBalance(t *testing.T) {
 	// The same command arriving twice is a replay: OK, and the balance is untouched.
 	outcomes, err = db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "9999")})
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, outcomes[0].Status)
+	require.Equal(t, wire.StatusOK, outcomes[0].Status)
 
 	s = db.snapshot(t, account)
 	require.True(t, s.Balance.Equal(decimal.RequireFromString("1000.25")),
 		"a replay must not re-apply the balance, even a different one")
 
-	data, ok := outcomes[0].Data.(model.AccountData)
+	data, ok := outcomes[0].Data.(wire.AccountData)
 	require.True(t, ok)
 	require.True(t, data.Duplicate, "the sender is told it is a replay rather than a new account")
 }
@@ -234,8 +237,8 @@ func TestCreateAccountUnderAnotherUserIsRefused(t *testing.T) {
 	// The drain names it.
 	outcome, err := db.ApplyOne(context.Background(), createItem(account, uuid.NewV7(), "100"), nil)
 	require.NoError(t, err, "a business refusal is an answer, not an error to retry")
-	require.Equal(t, model.StatusRejected, outcome.Status)
-	require.Equal(t, model.CodeValidation, outcome.Code)
+	require.Equal(t, wire.StatusRejected, outcome.Status)
+	require.Equal(t, wire.CodeValidation, outcome.Code)
 }
 
 func TestUpdateBalanceMovesBothFields(t *testing.T) {
@@ -265,7 +268,7 @@ func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 	item := placeItem(account, order, "EURUSD", "BUY", 100, "1.08512")
 	outcomes, err := db.ApplyPlace(context.Background(), []model.Item{item})
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, outcomes[0].Status)
+	require.Equal(t, wire.StatusOK, outcomes[0].Status)
 
 	s := db.snapshot(t, account)
 	require.True(t, s.Balance.Equal(decimal.RequireFromString("1000")),
@@ -278,11 +281,11 @@ func TestPlaceThenCloseIsExactlyReversible(t *testing.T) {
 	// balance, so it must not be added back to it.
 	closeID := uuid.NewV7()
 	outcomes, err = db.ApplyClose(context.Background(),
-		[]model.Item{closeItem(account, order, closeID, model.SourceUser)}, fixedQuote("1.10000", "1.09990"))
+		[]model.Item{closeItem(account, order, closeID, wire.SourceUser)}, fixedQuote("1.10000", "1.09990"))
 	require.NoError(t, err)
-	require.Equal(t, model.StatusOK, outcomes[0].Status)
+	require.Equal(t, wire.StatusOK, outcomes[0].Status)
 
-	data := outcomes[0].Data.(model.CloseData)
+	data := outcomes[0].Data.(wire.CloseData)
 	require.Equal(t, "10.8512000000", data.MarginReturned, "the margin stored at open is what comes back")
 	require.Equal(t, "1.1000000000", data.CloseQuote, "a BUY closes against the ask")
 	require.Equal(t, "1.4880000000", data.BalanceChange,
@@ -307,10 +310,10 @@ func TestAShortProfitsWhenThePriceFalls(t *testing.T) {
 	require.NoError(t, err)
 
 	outcomes, err := db.ApplyClose(context.Background(),
-		[]model.Item{closeItem(account, order, uuid.NewV7(), model.SourceUser)}, fixedQuote("1.08510", "1.07990"))
+		[]model.Item{closeItem(account, order, uuid.NewV7(), wire.SourceUser)}, fixedQuote("1.08510", "1.07990"))
 	require.NoError(t, err)
 
-	data := outcomes[0].Data.(model.CloseData)
+	data := outcomes[0].Data.(wire.CloseData)
 	require.Equal(t, "1.0799000000", data.CloseQuote, "a SELL closes against the bid")
 	require.Equal(t, "0.5100000000", data.BalanceChange, "a falling price is a gain for a short")
 
@@ -329,15 +332,15 @@ func TestQuotaRefusesAnOrderTheAccountCannotFund(t *testing.T) {
 
 	outcomes, err := db.ApplyPlace(context.Background(), []model.Item{item})
 	require.NoError(t, err, "a refused order is an answer, not a failed transaction")
-	require.Equal(t, model.StatusRejected, outcomes[0].Status)
-	require.Equal(t, model.CodeInsufficientQuota, outcomes[0].Code)
+	require.Equal(t, wire.StatusRejected, outcomes[0].Status)
+	require.Equal(t, wire.CodeInsufficientQuota, outcomes[0].Code)
 
 	// The one-at-a-time path reaches the same answer, because it is the same read of
 	// the same row. Paths must not disagree about what the ledger says.
 	outcome, err := db.ApplyOne(context.Background(), item, nil)
 	require.NoError(t, err)
-	require.Equal(t, model.StatusRejected, outcome.Status)
-	require.Equal(t, model.CodeInsufficientQuota, outcome.Code)
+	require.Equal(t, wire.StatusRejected, outcome.Status)
+	require.Equal(t, wire.CodeInsufficientQuota, outcome.Code)
 
 	s := db.snapshot(t, account)
 	require.Equal(t, 0, s.Open, "the refused order leaves no row")
@@ -367,11 +370,11 @@ func TestAPlaceBatchWritesWhatItCanAndAnswersTheRest(t *testing.T) {
 
 	outcomes, err := db.ApplyPlace(context.Background(), items)
 	require.NoError(t, err, "a refusal rolls back nothing")
-	require.Equal(t, []model.Status{
-		model.StatusOK, model.StatusRejected, model.StatusRejected, model.StatusOK,
+	require.Equal(t, []wire.Status{
+		wire.StatusOK, wire.StatusRejected, wire.StatusRejected, wire.StatusOK,
 	}, statuses(outcomes), "answers in arrival order, whatever else the batch held")
-	require.Equal(t, []model.Code{
-		"", model.CodeInsufficientQuota, model.CodeAccountNotFound, "",
+	require.Equal(t, []wire.Code{
+		"", wire.CodeInsufficientQuota, wire.CodeAccountNotFound, "",
 	}, codes(outcomes))
 
 	s := db.snapshot(t, funded)
@@ -401,8 +404,8 @@ func TestQuotaIsJudgedAgainstTheWholeDemandForOneAccount(t *testing.T) {
 	}
 	outcomes, err := db.ApplyPlace(context.Background(), items)
 	require.NoError(t, err)
-	require.Equal(t, []model.Code{
-		model.CodeInsufficientQuota, model.CodeInsufficientQuota, model.CodeInsufficientQuota,
+	require.Equal(t, []wire.Code{
+		wire.CodeInsufficientQuota, wire.CodeInsufficientQuota, wire.CodeInsufficientQuota,
 	}, codes(outcomes))
 
 	s := db.snapshot(t, account)
@@ -445,10 +448,10 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 
 	outcomes, err := db.ApplyPlace(context.Background(), items)
 	require.NoError(t, err)
-	require.Equal(t, []model.Status{
-		model.StatusOK, model.StatusOK, model.StatusRejected, model.StatusOK, model.StatusOK,
+	require.Equal(t, []wire.Status{
+		wire.StatusOK, wire.StatusOK, wire.StatusRejected, wire.StatusOK, wire.StatusOK,
 	}, statuses(outcomes))
-	require.Equal(t, []model.Code{"", "", model.CodeOrderConflict, "", ""}, codes(outcomes))
+	require.Equal(t, []wire.Code{"", "", wire.CodeOrderConflict, "", ""}, codes(outcomes))
 	require.Equal(t, first[0].Data, outcomes[0].Data,
 		"a replay answers with the stored row, not with the price it was re-priced at")
 
@@ -484,30 +487,30 @@ func TestACloseBatchClosesWhatItCanAndAnswersTheRest(t *testing.T) {
 	// b's position is already closed, by a close_id this batch carries again.
 	committed := uuid.NewV7()
 	_, err = db.ApplyClose(context.Background(),
-		[]model.Item{closeItem(b, orderB, committed, model.SourceUser)}, quotesExcept("GBPUSD"))
+		[]model.Item{closeItem(b, orderB, committed, wire.SourceUser)}, quotesExcept("GBPUSD"))
 	require.NoError(t, err)
 
 	items := []model.Item{
-		closeItem(a, orderA, uuid.NewV7(), model.SourceUser),
-		closeItem(a, unquoted, uuid.NewV7(), model.SourceUser),
-		closeItem(b, orderB, committed, model.SourceUser),
-		closeItem(b, orderB, uuid.NewV7(), model.SourceUser),
-		closeItem(a, orderB, uuid.NewV7(), model.SourceUser),
-		closeItem(a, uuid.NewV7(), uuid.NewV7(), model.SourceUser),
+		closeItem(a, orderA, uuid.NewV7(), wire.SourceUser),
+		closeItem(a, unquoted, uuid.NewV7(), wire.SourceUser),
+		closeItem(b, orderB, committed, wire.SourceUser),
+		closeItem(b, orderB, uuid.NewV7(), wire.SourceUser),
+		closeItem(a, orderB, uuid.NewV7(), wire.SourceUser),
+		closeItem(a, uuid.NewV7(), uuid.NewV7(), wire.SourceUser),
 	}
 	outcomes, err := db.ApplyClose(context.Background(), items, quotesExcept("GBPUSD"))
 	require.NoError(t, err)
-	require.Equal(t, []model.Status{
-		model.StatusOK, model.StatusRejected, model.StatusOK,
-		model.StatusRejected, model.StatusRejected, model.StatusRejected,
+	require.Equal(t, []wire.Status{
+		wire.StatusOK, wire.StatusRejected, wire.StatusOK,
+		wire.StatusRejected, wire.StatusRejected, wire.StatusRejected,
 	}, statuses(outcomes))
-	require.Equal(t, []model.Code{
-		"", model.CodeNoQuote, "",
-		model.CodeOrderNotOpen, model.CodeOrderConflict, model.CodeOrderNotOpen,
+	require.Equal(t, []wire.Code{
+		"", wire.CodeNoQuote, "",
+		wire.CodeOrderNotOpen, wire.CodeOrderConflict, wire.CodeOrderNotOpen,
 	}, codes(outcomes))
 
 	// The replay reports what was credited, and no post-state it did not read.
-	data := outcomes[2].Data.(model.CloseData)
+	data := outcomes[2].Data.(wire.CloseData)
 	require.Equal(t, "-1.4900000000", data.BalanceChange,
 		"the stored close row is the truth about what was credited")
 	require.Empty(t, data.BalanceAfter, "a replay reads the close row, not the account row")
@@ -538,15 +541,15 @@ func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	items := []model.Item{
-		closeItem(account, order, closeID, model.SourceUser),
-		closeItem(account, order, closeID, model.SourceUser),
+		closeItem(account, order, closeID, wire.SourceUser),
+		closeItem(account, order, closeID, wire.SourceUser),
 	}
 	outcomes, err := db.ApplyClose(context.Background(), items, fixedQuote("1.10000", "1.09990"))
 	require.NoError(t, err)
-	require.Equal(t, []model.Status{model.StatusOK, model.StatusOK}, statuses(outcomes))
+	require.Equal(t, []wire.Status{wire.StatusOK, wire.StatusOK}, statuses(outcomes))
 
-	first := outcomes[0].Data.(model.CloseData)
-	second := outcomes[1].Data.(model.CloseData)
+	first := outcomes[0].Data.(wire.CloseData)
+	second := outcomes[1].Data.(wire.CloseData)
 	require.Equal(t, "1.4880000000", first.BalanceChange)
 	require.Equal(t, first.BalanceChange, second.BalanceChange)
 	require.NotEmpty(t, first.BalanceAfter, "the copy that wrote the close reports the account's post-state")
@@ -586,13 +589,13 @@ func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 
 	// The drain is what turns that into answers: the same items, one at a time, each
 	// with its own reason, in arrival order.
-	codes := []model.Code{}
+	codes := []wire.Code{}
 	for _, it := range items {
 		outcome, err := db.ApplyOne(context.Background(), it, nil)
 		require.NoError(t, err)
 		codes = append(codes, outcome.Code)
 	}
-	require.Equal(t, []model.Code{"", model.CodeAccountNotFound, ""}, codes)
+	require.Equal(t, []wire.Code{"", wire.CodeAccountNotFound, ""}, codes)
 
 	require.True(t, db.snapshot(t, funded).Balance.Equal(decimal.RequireFromString("1000")),
 		"a replayed create changed nothing")
@@ -602,16 +605,16 @@ func TestAnAccountBatchRollsBackForTheDrainToDiagnose(t *testing.T) {
 	assertQuotaInvariant(t, db, poor)
 }
 
-func statuses(outcomes []model.Outcome) []model.Status {
-	out := make([]model.Status, 0, len(outcomes))
+func statuses(outcomes []model.Outcome) []wire.Status {
+	out := make([]wire.Status, 0, len(outcomes))
 	for _, o := range outcomes {
 		out = append(out, o.Status)
 	}
 	return out
 }
 
-func codes(outcomes []model.Outcome) []model.Code {
-	out := make([]model.Code, 0, len(outcomes))
+func codes(outcomes []model.Outcome) []wire.Code {
+	out := make([]wire.Code, 0, len(outcomes))
 	for _, o := range outcomes {
 		out = append(out, o.Code)
 	}
@@ -623,9 +626,9 @@ func codes(outcomes []model.Outcome) []model.Code {
 // batch's.
 func quotesExcept(unpriced string) model.QuoteAt {
 	fixed := fixedQuote("1.10000", "1.09990")
-	return func(symbol string, now time.Time) (model.Quote, error) {
+	return func(symbol string, now time.Time) (wire.Quote, error) {
 		if symbol == unpriced {
-			return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", symbol)
+			return wire.Quote{}, wire.Rejectf(wire.CodeNoQuote, "no quote for %s", symbol)
 		}
 		return fixed(symbol, now)
 	}
@@ -662,7 +665,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 						errs <- err
 						continue
 					}
-					if outcomes[0].Status != model.StatusOK {
+					if outcomes[0].Status != wire.StatusOK {
 						errs <- fmt.Errorf("unexpected status %s", outcomes[0].Status)
 						continue
 					}
@@ -672,7 +675,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 						errs <- err
 						continue
 					}
-					if outcome.Status != model.StatusOK {
+					if outcome.Status != wire.StatusOK {
 						errs <- fmt.Errorf("unexpected status %s code %s", outcome.Status, outcome.Code)
 						continue
 					}
@@ -680,7 +683,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 
 				// Close half of what we opened, so the credit path races too.
 				if i%2 == 0 {
-					if _, err := db.ApplyOne(ctx, closeItem(account, order, uuid.NewV7(), model.SourceUser),
+					if _, err := db.ApplyOne(ctx, closeItem(account, order, uuid.NewV7(), wire.SourceUser),
 						fixedQuote("1.08520", "1.08510")); err != nil {
 						errs <- err
 					}
@@ -707,7 +710,7 @@ func TestConcurrentCommandsOnOneAccount(t *testing.T) {
 	// Every order exists exactly once, whatever the interleaving.
 	var rows int
 	require.NoError(t, db.pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM orders WHERE account_id = $1`, uuidArg(account)).Scan(&rows))
+		`SELECT count(*) FROM orders WHERE account_id = $1`, pguuid.To(account)).Scan(&rows))
 	require.Equal(t, workers*perWorker, rows)
 }
 
@@ -781,9 +784,9 @@ func TestNumericKeepsEveryDecimalItCanStore(t *testing.T) {
 	require.True(t, s.Quota.Equal(decimal.RequireFromString("9999999999999999999999999999.9999989999")),
 		"the smallest margin the wire can express must not round to zero")
 
-	var stored model.Money
+	var stored wire.Money
 	require.NoError(t, db.pool.QueryRow(context.Background(),
-		`SELECT order_quote FROM orders WHERE order_id = $1`, uuidArg(order)).Scan(&stored))
+		`SELECT order_quote FROM orders WHERE order_id = $1`, pguuid.To(order)).Scan(&stored))
 	require.True(t, stored.Equal(decimal.RequireFromString("0.00001")),
 		"the quote we recorded is the quote that arrived, to the last decimal")
 
@@ -873,7 +876,7 @@ func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
 
 	// A gateway close: the widened closes.source CHECK has to accept it, and a
 	// rejected value here would fail at the database rather than at the parser.
-	_, err = db.ApplyClose(ctx, []model.Item{closeItem(account, order, closeID, model.SourceGatewayUser)},
+	_, err = db.ApplyClose(ctx, []model.Item{closeItem(account, order, closeID, wire.SourceGatewayUser)},
 		fixedQuote("1.10000", "1.09990"))
 	require.NoError(t, err)
 
@@ -881,17 +884,17 @@ func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
 		orderID, accountID   pgtype.UUID
 		symbol, side, status string
 		amount               int64
-		orderQuote, margin   model.Money
+		orderQuote, margin   wire.Money
 		createdAt, updatedAt int64
 	)
 	require.NoError(t, db.pool.QueryRow(ctx, `
 		SELECT order_id, account_id, symbol, side, amount, order_quote, margin, status,
 		       created_at, updated_at
-		FROM gateway_orders WHERE order_id = $1`, uuidArg(order)).
+		FROM gateway_orders WHERE order_id = $1`, pguuid.To(order)).
 		Scan(&orderID, &accountID, &symbol, &side, &amount, &orderQuote, &margin,
 			&status, &createdAt, &updatedAt))
-	require.Equal(t, order, uuidOf(orderID))
-	require.Equal(t, account, uuidOf(accountID))
+	require.Equal(t, order, pguuid.MustFrom(orderID))
+	require.Equal(t, account, pguuid.MustFrom(accountID))
 	require.Equal(t, "EURUSD", symbol)
 	require.Equal(t, "BUY", side)
 	require.Equal(t, int64(100), amount)
@@ -906,16 +909,16 @@ func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
 	var (
 		gotCloseID, closeOrderID  pgtype.UUID
 		source                    string
-		closeQuote, balanceChange model.Money
+		closeQuote, balanceChange wire.Money
 		closeCreatedAt            int64
 	)
 	require.NoError(t, db.pool.QueryRow(ctx, `
 		SELECT close_id, order_id, close_quote, balance_change, source, created_at
-		FROM gateway_closes WHERE order_id = $1`, uuidArg(order)).
+		FROM gateway_closes WHERE order_id = $1`, pguuid.To(order)).
 		Scan(&gotCloseID, &closeOrderID, &closeQuote, &balanceChange, &source, &closeCreatedAt))
-	require.Equal(t, closeID, uuidOf(gotCloseID))
-	require.Equal(t, order, uuidOf(closeOrderID))
-	require.Equal(t, model.SourceGatewayUser, source)
+	require.Equal(t, closeID, pguuid.MustFrom(gotCloseID))
+	require.Equal(t, order, pguuid.MustFrom(closeOrderID))
+	require.Equal(t, wire.SourceGatewayUser, source)
 	require.True(t, closeQuote.Equal(decimal.RequireFromString("1.10000")))
 	require.True(t, balanceChange.Equal(decimal.RequireFromString("1.488")))
 
@@ -924,17 +927,17 @@ func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
 	var closes int
 	require.NoError(t, db.pool.QueryRow(ctx, `
 		SELECT count(*) FROM gateway_orders o LEFT JOIN gateway_closes c ON c.order_id = o.order_id
-		 WHERE o.account_id = $1`, uuidArg(account)).Scan(&closes))
+		 WHERE o.account_id = $1`, pguuid.To(account)).Scan(&closes))
 	require.Equal(t, 1, closes)
 
 	// Money state, and it survives the account being deleted: the gateway lists a
 	// DELETED account's history, so the view must keep showing it.
 	var (
-		balance, quota model.Money
+		balance, quota wire.Money
 		acctStatus     string
 	)
 	require.NoError(t, db.pool.QueryRow(ctx,
-		`SELECT balance, quota, status FROM gateway_accounts WHERE account_id = $1`, uuidArg(account)).
+		`SELECT balance, quota, status FROM gateway_accounts WHERE account_id = $1`, pguuid.To(account)).
 		Scan(&balance, &quota, &acctStatus))
 	require.True(t, balance.Equal(decimal.RequireFromString("1001.488")))
 	require.True(t, quota.Equal(balance), "nothing is locked once the position is closed")
@@ -943,14 +946,14 @@ func TestGatewayViewsShowWhatTheGatewayRenders(t *testing.T) {
 	_, err = db.ApplyAccount(ctx, []model.Item{deleteItem(account)})
 	require.NoError(t, err)
 	require.NoError(t, db.pool.QueryRow(ctx,
-		`SELECT status FROM gateway_accounts WHERE account_id = $1`, uuidArg(account)).Scan(&acctStatus))
+		`SELECT status FROM gateway_accounts WHERE account_id = $1`, pguuid.To(account)).Scan(&acctStatus))
 	require.Equal(t, "DELETED", acctStatus)
 
-	_, err = db.pool.Exec(ctx, `DELETE FROM closes WHERE order_id = $1`, uuidArg(order))
+	_, err = db.pool.Exec(ctx, `DELETE FROM closes WHERE order_id = $1`, pguuid.To(order))
 	require.NoError(t, err)
-	_, err = db.pool.Exec(ctx, `DELETE FROM orders WHERE order_id = $1`, uuidArg(order))
+	_, err = db.pool.Exec(ctx, `DELETE FROM orders WHERE order_id = $1`, pguuid.To(order))
 	require.NoError(t, err)
-	_, err = db.pool.Exec(ctx, `DELETE FROM accounts WHERE account_id = $1`, uuidArg(account))
+	_, err = db.pool.Exec(ctx, `DELETE FROM accounts WHERE account_id = $1`, pguuid.To(account))
 	require.NoError(t, err)
 }
 

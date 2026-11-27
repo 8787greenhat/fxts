@@ -20,11 +20,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"fxts_trading/internal/broker"
-	"fxts_trading/internal/logger"
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/quote"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // Engine is one partition worker: it validates and prices incoming commands,
@@ -84,7 +85,7 @@ func (e *Engine) Handle(ctx context.Context, b broker.Job) error {
 			e.deadLetter(ctx, m, *poison)
 			e.resolve(ctx, j)
 		case immediate != nil:
-			e.publish(ctx, []model.Event{*immediate})
+			e.publish(ctx, []wire.Event{*immediate})
 			e.resolve(ctx, j)
 		default:
 			select {
@@ -208,7 +209,7 @@ const defaultShutdownBudget = 10 * time.Second
 
 // prepare validates a message and returns either a ready-to-apply item, an
 // immediate rejection event, or a dead-letter reason.
-func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Reject) {
+func (e *Engine) prepare(m broker.Message) (model.Item, *wire.Event, *wire.Reject) {
 	now := time.Now()
 	// Without a broker timestamp there is no honest start for the latency
 	// histogram, so arrival time stands in.
@@ -217,7 +218,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		published = now
 	}
 
-	cmd, err := model.ParseEnvelope(m.Value)
+	cmd, err := wire.ParseEnvelope(m.Value)
 	if err != nil {
 		// VALIDATION means unparseable: we cannot even name the command, so there
 		// is nothing to answer, and it goes to the DLQ. UNKNOWN_COMMAND is not a
@@ -236,7 +237,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 
 	switch item.Kind {
 	case model.KindPlace:
-		p, err := model.ParsePlaceOrder(cmd.Payload)
+		p, err := wire.ParsePlaceOrder(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
 		}
@@ -250,7 +251,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		item.Price = p.OpenPrice(q)
 		item.Margin = p.Margin(item.Price)
 		if !item.Margin.IsPositive() {
-			return e.reject(item, model.Rejectf(model.CodeValidation, "margin computed to %s", item.Margin))
+			return e.reject(item, wire.Rejectf(wire.CodeValidation, "margin computed to %s", item.Margin))
 		}
 		// Nothing here decides whether the order is affordable. Quota lives in one
 		// row, and only the transaction that reads it can answer for it — a second
@@ -259,7 +260,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		return item, nil, nil
 
 	case model.KindClose:
-		p, err := model.ParseCloseOrder(cmd.Payload)
+		p, err := wire.ParseCloseOrder(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
 		}
@@ -267,9 +268,9 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		// Authorization: only the risk engine may close a position its user did
 		// not ask to close. Checked after the payload so the rejection can name
 		// the account.
-		if cmd.CommandType == model.ForceClose && cmd.Source != model.SourceRiskEngine {
-			return e.reject(item, model.Rejectf(model.CodeValidation,
-				"FORCE_CLOSE requires source %s, got %q", model.SourceRiskEngine, cmd.Source))
+		if cmd.CommandType == wire.ForceClose && cmd.Source != wire.SourceRiskEngine {
+			return e.reject(item, wire.Rejectf(wire.CodeValidation,
+				"FORCE_CLOSE requires source %s, got %q", wire.SourceRiskEngine, cmd.Source))
 		}
 		// No quote check here: a close payload carries only order_id, and the
 		// symbol — hence the price — lives on the order row. The transaction reads
@@ -279,23 +280,23 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		return item, nil, nil
 
 	case model.KindCreate:
-		p, err := model.ParseCreateAccount(cmd.Payload)
+		p, err := wire.ParseCreateAccount(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
 		}
-		item.Account, item.UserID, item.Balance = p.AccountID, p.UserID, p.Balance
+		item.Account, item.UserID, item.Balance = p.AccountID, p.UserID, p.Balance.Money
 		return item, nil, nil
 
 	case model.KindUpdate:
-		p, err := model.ParseUpdateBalance(cmd.Payload)
+		p, err := wire.ParseUpdateBalance(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
 		}
-		item.Account, item.UserID, item.Delta = p.AccountID, p.UserID, p.Delta
+		item.Account, item.UserID, item.Delta = p.AccountID, p.UserID, p.Delta.Money
 		return item, nil, nil
 
 	case model.KindDelete:
-		p, err := model.ParseDeleteAccount(cmd.Payload)
+		p, err := wire.ParseDeleteAccount(cmd.Payload)
 		if err != nil {
 			return e.reject(item, asReject(err))
 		}
@@ -303,7 +304,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 		return item, nil, nil
 	}
 
-	r := model.Rejectf(model.CodeUnknownCommand, "unhandled command_type %q", cmd.CommandType)
+	r := wire.Rejectf(wire.CodeUnknownCommand, "unhandled command_type %q", cmd.CommandType)
 	return model.Item{}, nil, &r
 }
 
@@ -312,16 +313,16 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *model.Event, *model.Rej
 //
 // A failed lookup is not an answer, so it is not counted here. One refused command is
 // counted once, where its fx.trades event is built: a close can be priced at
-// validation, again inside the transaction, and again on the drain, and a counter that
-// rose with each attempt would make fxts_rejections_total read as several refusals for
-// one command.
-func (e *Engine) quoteAt(symbol string, now time.Time) (model.Quote, error) {
+// validation, again inside the transaction, and again on the drain, and a counter
+// that rose with each attempt would make fxts_trading_rejections_total read as
+// several refusals for one command.
+func (e *Engine) quoteAt(symbol string, now time.Time) (wire.Quote, error) {
 	q, ok := e.Quotes.Get(symbol)
 	if !ok {
-		return model.Quote{}, model.Rejectf(model.CodeNoQuote, "no quote for %s", symbol)
+		return wire.Quote{}, wire.Rejectf(wire.CodeNoQuote, "no quote for %s", symbol)
 	}
 	if age := now.Sub(time.Unix(0, q.Timestamp)); age > e.QuoteMaxAge {
-		return model.Quote{}, model.Rejectf(model.CodeQuoteStale,
+		return wire.Quote{}, wire.Rejectf(wire.CodeQuoteStale,
 			"quote for %s is %s old", symbol, age.Round(time.Millisecond))
 	}
 	return q, nil
@@ -331,14 +332,25 @@ func (e *Engine) quoteAt(symbol string, now time.Time) (model.Quote, error) {
 // fixed at the start of the flush so every item in a batch is priced against the
 // same notion of "now".
 func (e *Engine) QuoteAt(now time.Time) model.QuoteAt {
-	return func(symbol string, _ time.Time) (model.Quote, error) {
+	return func(symbol string, _ time.Time) (wire.Quote, error) {
 		return e.quoteAt(symbol, now)
 	}
 }
 
-func (e *Engine) reject(item model.Item, r model.Reject) (model.Item, *model.Event, *model.Reject) {
+func (e *Engine) reject(item model.Item, r wire.Reject) (model.Item, *wire.Event, *wire.Reject) {
 	metrics.ObserveReject(r.Code)
-	ev := outcomeEvent(model.Outcome{Item: item, Status: model.StatusRejected, Code: r.Code, Err: r})
+	// A rejection carries no data block, so building its event cannot fail. The
+	// error is handled rather than ignored because a failure here is a bug in the
+	// contract, and losing an answer silently would be the worse way to meet it.
+	ev, err := outcomeEvent(model.Outcome{Item: item, Status: wire.StatusRejected, Code: r.Code, Err: r})
+	if err != nil {
+		// We cannot answer this command, so it goes to the DLQ with the code that
+		// refused it rather than being enqueued as work we already refused or
+		// dropped without a trace.
+		logger.L.Error("rejection event could not be built, dead-lettering instead",
+			"command_id", item.Command.CommandID, "code", string(r.Code), "err", err)
+		return model.Item{}, nil, &r
+	}
 	return item, &ev, nil
 }
 
@@ -487,37 +499,69 @@ func failedAll(items []model.Item, err error) []model.Outcome {
 }
 
 func (e *Engine) publishOutcomes(ctx context.Context, outcomes []model.Outcome) {
-	events := make([]model.Event, 0, len(outcomes))
+	events := make([]wire.Event, 0, len(outcomes))
 	for _, o := range outcomes {
 		switch o.Status {
-		case model.StatusOK:
+		case wire.StatusOK:
 			metrics.ObserveAccept(o.Item.Command.CommandType)
 			// The SLO is written against this number: broker publish time to the
 			// answer, which includes queue lag no in-process timer can show.
 			metrics.CommandLatency.Observe(time.Since(o.Item.Published).Seconds())
-		case model.StatusRejected:
+		case wire.StatusRejected:
 			metrics.ObserveReject(o.Code)
 		}
-		events = append(events, outcomeEvent(o))
+		ev, err := outcomeEvent(o)
+		if err != nil {
+			// The command's row is durable in Postgres, so an answer that cannot be
+			// encoded is a lost notification rather than a lost command: a reader
+			// recovers it from the database. This is the one place it can happen —
+			// only an OK event carries a data block to encode.
+			logger.L.Error("event could not be built, answer dropped",
+				"command_id", o.Item.Command.CommandID, "status", string(o.Status), "err", err)
+			metrics.ProduceFailures.Inc()
+			continue
+		}
+		events = append(events, ev)
 	}
 	e.publish(ctx, events)
+}
+
+// eventKey is the partition-routing key of an event: the account it belongs to, so
+// one account's answers arrive in order. An event that could name no account has no
+// key, which routes it however the transport chooses — those events are rejections of
+// a payload too broken to read, whose ordering has no meaning.
+func eventKey(ev wire.Event) string {
+	if ev.AccountID == nil {
+		return ""
+	}
+	return ev.AccountID.String()
 }
 
 // publish sends every event once. A failure is logged and counted, never retried:
 // the row in Postgres is the durable record, so a consumer can always recover the
 // outcome by reading the database.
-func (e *Engine) publish(ctx context.Context, events []model.Event) {
+func (e *Engine) publish(ctx context.Context, events []wire.Event) {
 	if len(events) == 0 {
 		return
 	}
 	msgs := make([]broker.Message, 0, len(events))
 	for _, ev := range events {
+		value, err := ev.Marshal()
+		if err != nil {
+			logger.L.Error("event could not be encoded, answer dropped",
+				"command_id", ev.CommandID, "status", string(ev.Status), "err", err)
+			metrics.ProduceFailures.Inc()
+			continue
+		}
 		msgs = append(msgs, broker.Message{
 			Topic:   e.Trades,
-			Key:     ev.AccountID,
-			Value:   ev.Marshal(),
+			Key:     eventKey(ev),
+			Value:   value,
 			Headers: map[string]string{"command_id": ev.CommandID.String()},
 		})
+	}
+	if len(msgs) == 0 {
+		return
 	}
 	if err := e.Producer.Produce(ctx, msgs); err != nil {
 		metrics.ProduceFailures.Add(float64(len(msgs)))
@@ -527,7 +571,7 @@ func (e *Engine) publish(ctx context.Context, events []model.Event) {
 }
 
 // deadLetter parks a poison message on <Topic>.dlq.
-func (e *Engine) deadLetter(ctx context.Context, m broker.Message, r model.Reject) {
+func (e *Engine) deadLetter(ctx context.Context, m broker.Message, r wire.Reject) {
 	DeadLetter(ctx, e.Producer, m, r)
 }
 
@@ -537,7 +581,7 @@ func (e *Engine) deadLetter(ctx context.Context, m broker.Message, r model.Rejec
 //
 // It is exported so the quote consumer can use the same path as the command
 // engines without going through an Engine.
-func DeadLetter(ctx context.Context, p broker.Producer, m broker.Message, r model.Reject) {
+func DeadLetter(ctx context.Context, p broker.Producer, m broker.Message, r wire.Reject) {
 	err := p.Produce(ctx, []broker.Message{{
 		Topic: m.Topic + ".dlq",
 		Key:   m.Key,
@@ -570,29 +614,30 @@ func (e *Engine) resolve(ctx context.Context, j *job) {
 	}
 }
 
-func asReject(err error) model.Reject {
-	var r model.Reject
+func asReject(err error) wire.Reject {
+	var r wire.Reject
 	if errors.As(err, &r) {
 		return r
 	}
-	return model.Reject{Code: model.CodeValidation, Message: err.Error()}
+	return wire.Reject{Code: wire.CodeValidation, Message: err.Error()}
 }
 
 // outcomeEvent renders an outcome as an fx.trades event. Rejections and failures
-// carry no data block: the error_code is the answer.
-func outcomeEvent(o model.Outcome) model.Event {
+// carry no data block: the error_code is the answer. Only an OK event can fail to
+// build, because its data block is the one part of it that has to be encoded.
+func outcomeEvent(o model.Outcome) (wire.Event, error) {
 	at := time.Now()
 	switch o.Status {
-	case model.StatusOK:
-		return model.NewEvent(o.Item.Command, o.Item.Account, at, o.Data)
-	case model.StatusRejected:
-		r := model.Reject{Code: o.Code}
+	case wire.StatusOK:
+		return wire.NewEvent(o.Item.Command, o.Item.Account, at, o.Data)
+	case wire.StatusRejected:
+		r := wire.Reject{Code: o.Code}
 		if o.Err != nil {
 			r.Message = o.Err.Error()
 		}
-		return model.RejectedEvent(o.Item.Command, o.Item.Account, at, r)
+		return wire.RejectedEvent(o.Item.Command, o.Item.Account, at, r)
 	default:
-		return model.FailedEvent(o.Item.Command, o.Item.Account, at, o.Err)
+		return wire.FailedEvent(o.Item.Command, o.Item.Account, at, o.Err)
 	}
 }
 

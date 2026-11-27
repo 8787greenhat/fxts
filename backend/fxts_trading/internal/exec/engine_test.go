@@ -12,12 +12,13 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/quote"
 	"github.com/stretchr/testify/require"
 
-	"fxts_trading/internal/broker"
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
-	"fxts_trading/internal/quote"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 // The engine is tested against an Applier that records calls rather than a
@@ -49,7 +50,7 @@ type fakeApplier struct {
 	// unreachable: the drain must not pretend a command succeeded.
 	oneErr error
 	// oneCodes answers the drain with a business refusal for a given order id.
-	oneCodes map[uuid.UUID]model.Code
+	oneCodes map[uuid.UUID]wire.Code
 	// delay makes every batch attempt take that long, which is how a shutdown
 	// budget gets exhausted without a database that is really slow.
 	delay    time.Duration
@@ -78,7 +79,7 @@ func (f *fakeApplier) ApplyOne(ctx context.Context, it model.Item, at model.Quot
 		return model.Outcome{}, f.oneErr
 	}
 	if code, ok := f.oneCodes[it.OrderID]; ok {
-		return model.Rejected(it, model.Rejectf(code, "refused by the drain")), nil
+		return model.Rejected(it, wire.Rejectf(code, "refused by the drain")), nil
 	}
 	return model.OK(it, nil), nil
 }
@@ -154,7 +155,7 @@ func (f *fakeApplier) drainedIDs() []uuid.UUID {
 type fakeProducer struct {
 	mu     sync.Mutex
 	tb     *testing.T
-	events []model.Event
+	events []wire.Event
 	dlq    []broker.Message
 	err    error
 }
@@ -167,7 +168,7 @@ func (p *fakeProducer) Produce(ctx context.Context, msgs []broker.Message) error
 	}
 	for _, m := range msgs {
 		if m.Topic == "fx.trades" {
-			var ev model.Event
+			var ev wire.Event
 			require.NoError(p.tb, json.Unmarshal(m.Value, &ev))
 			p.events = append(p.events, ev)
 		} else {
@@ -179,10 +180,10 @@ func (p *fakeProducer) Produce(ctx context.Context, msgs []broker.Message) error
 
 func (p *fakeProducer) Close() error { return nil }
 
-func (p *fakeProducer) got() []model.Event {
+func (p *fakeProducer) got() []wire.Event {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := make([]model.Event, len(p.events))
+	out := make([]wire.Event, len(p.events))
 	copy(out, p.events)
 	return out
 }
@@ -211,7 +212,7 @@ type harness struct {
 
 func newHarness(t *testing.T, tune func(*Engine)) *harness {
 	t.Helper()
-	applier := &fakeApplier{oneCodes: map[uuid.UUID]model.Code{}}
+	applier := &fakeApplier{oneCodes: map[uuid.UUID]wire.Code{}}
 	prod := &fakeProducer{tb: t}
 	quotes := quote.NewCache()
 	seedQuote(t, quotes, "EURUSD", "1.08500", "1.08512", time.Now().UTC())
@@ -259,7 +260,7 @@ func newHarness(t *testing.T, tune func(*Engine)) *harness {
 // awaitEvents blocks until n status events have been produced. "Eventually" is the
 // wrong word to test with here: the batch window is real, so the assertion has to
 // wait for a flush rather than assume one already happened.
-func (h *harness) awaitEvents(n int) []model.Event {
+func (h *harness) awaitEvents(n int) []wire.Event {
 	h.t.Helper()
 	deadline := time.After(3 * time.Second)
 	for {
@@ -296,9 +297,9 @@ func (h *harness) awaitCalls(n int) []applyCall {
 	}
 }
 
-func (h *harness) byID(events []model.Event, ids []uuid.UUID) []model.Event {
+func (h *harness) byID(events []wire.Event, ids []uuid.UUID) []wire.Event {
 	h.t.Helper()
-	out := make([]model.Event, 0, len(ids))
+	out := make([]wire.Event, 0, len(ids))
 	for _, id := range ids {
 		for _, ev := range events {
 			if ev.CommandID == id {
@@ -319,7 +320,7 @@ func orderMsg(accountID, orderID uuid.UUID, symbol, side string, amount int64) b
 		"side":       side,
 		"amount":     amount,
 	})
-	return commandMsg(model.PlaceOrder, raw, accountID)
+	return commandMsg(wire.PlaceOrder, raw, accountID)
 }
 
 func closeMsg(accountID, orderID, closeID uuid.UUID, source string) broker.Message {
@@ -329,7 +330,7 @@ func closeMsg(accountID, orderID, closeID uuid.UUID, source string) broker.Messa
 		"close_id":   closeID.String(),
 		"order_id":   orderID.String(),
 	})
-	return commandMsgWithSource(model.CloseOrder, raw, accountID, source)
+	return commandMsgWithSource(wire.CloseOrder, raw, accountID, source)
 }
 
 func createMsg(accountID, userID uuid.UUID, balance string) broker.Message {
@@ -338,14 +339,14 @@ func createMsg(accountID, userID uuid.UUID, balance string) broker.Message {
 		"account_id": accountID.String(),
 		"balance":    balance,
 	})
-	return commandMsg(model.CreateAccount, raw, accountID)
+	return commandMsg(wire.CreateAccount, raw, accountID)
 }
 
-func commandMsg(ct model.CommandType, payload json.RawMessage, accountID uuid.UUID) broker.Message {
-	return commandMsgWithSource(ct, payload, accountID, model.SourceUser)
+func commandMsg(ct wire.CommandType, payload json.RawMessage, accountID uuid.UUID) broker.Message {
+	return commandMsgWithSource(ct, payload, accountID, wire.SourceUser)
 }
 
-func commandMsgWithSource(ct model.CommandType, payload json.RawMessage, accountID uuid.UUID, source string) broker.Message {
+func commandMsgWithSource(ct wire.CommandType, payload json.RawMessage, accountID uuid.UUID, source string) broker.Message {
 	raw, _ := json.Marshal(map[string]any{
 		"command_id":   uuid.NewV7().String(),
 		"command_type": string(ct),
@@ -382,7 +383,7 @@ func TestFlushSplitsPlacesThenClosesThenAccounts(t *testing.T) {
 	job := broker.Job{
 		Topic: "fx.orders",
 		Msgs: []broker.Message{
-			closeMsg(accountID, orderID, closeID, model.SourceUser),
+			closeMsg(accountID, orderID, closeID, wire.SourceUser),
 			orderMsg(accountID, orderID, "EURUSD", "BUY", 10),
 			createMsg(newAccount, uuid.NewV7(), "500"),
 		},
@@ -448,7 +449,7 @@ func TestRollbackDrainsEveryItemInArrivalOrder(t *testing.T) {
 
 	accountID := uuid.NewV7()
 	first, second := uuid.NewV7(), uuid.NewV7()
-	h.applier.oneCodes[first] = model.CodeInsufficientQuota
+	h.applier.oneCodes[first] = wire.CodeInsufficientQuota
 
 	place := orderMsg(accountID, first, "EURUSD", "BUY", 10)
 	other := orderMsg(accountID, second, "EURUSD", "SELL", 10)
@@ -462,10 +463,10 @@ func TestRollbackDrainsEveryItemInArrivalOrder(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.byID(h.awaitEvents(2), ids)
-	require.Equal(t, model.StatusRejected, events[0].Status,
+	require.Equal(t, wire.StatusRejected, events[0].Status,
 		"a drained batch keeps per-account order, so the refusal must be answered first")
-	require.Equal(t, string(model.CodeInsufficientQuota), events[0].ErrorCode)
-	require.Equal(t, model.StatusOK, events[1].Status)
+	require.Equal(t, string(wire.CodeInsufficientQuota), events[0].ErrorCode)
+	require.Equal(t, wire.StatusOK, events[1].Status)
 	require.Equal(t, 2, h.applier.drainedCount())
 	require.Len(t, h.applier.snapshot(), 1, "a guard rollback is not retried — retrying cannot change it")
 	require.Equal(t, []uuid.UUID{first, second}, h.applier.drainedIDs(),
@@ -486,7 +487,7 @@ func TestBatchRetriesUntilItSucceeds(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.awaitEvents(1)
-	require.Equal(t, model.StatusOK, events[0].Status,
+	require.Equal(t, wire.StatusOK, events[0].Status,
 		"a transaction that would succeed must not be reported as a failure because the batch was unlucky")
 	require.Len(t, h.applier.snapshot(), 3)
 	require.Zero(t, h.applier.drainedCount(), "a retry that succeeds never drains")
@@ -508,8 +509,8 @@ func TestInfrastructureFailureReportsFailedAfterRetries(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.awaitEvents(1)
-	require.Equal(t, model.StatusFailed, events[0].Status)
-	require.Equal(t, string(model.CodeInternal), events[0].ErrorCode)
+	require.Equal(t, wire.StatusFailed, events[0].Status)
+	require.Equal(t, string(wire.CodeInternal), events[0].ErrorCode)
 	require.Len(t, h.applier.snapshot(), 3, "one attempt per retry")
 	require.Equal(t, 3, h.applier.drainedCount(), "the drain retries too")
 
@@ -542,8 +543,8 @@ func TestPoisonMessagesAreDeadLetteredAndAcked(t *testing.T) {
 	dlq := h.prod.dead()
 	require.Len(t, dlq, 2)
 	require.Equal(t, "fx.orders.dlq", dlq[0].Topic)
-	require.Equal(t, string(model.CodeValidation), dlq[0].Headers["error_code"])
-	require.Equal(t, string(model.CodeUnknownCommand), dlq[1].Headers["error_code"])
+	require.Equal(t, string(wire.CodeValidation), dlq[0].Headers["error_code"])
+	require.Equal(t, string(wire.CodeUnknownCommand), dlq[1].Headers["error_code"])
 	require.Empty(t, h.applier.snapshot(), "nothing unparseable reaches the database")
 	require.Empty(t, h.prod.got(),
 		"an unnameable command has no command_id to answer with, so nothing goes on fx.trades")
@@ -563,8 +564,8 @@ func TestStaleCommandIsRejectedNotDeadLettered(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.byID(h.awaitEvents(1), []uuid.UUID{id})
-	require.Equal(t, model.StatusRejected, events[0].Status)
-	require.Equal(t, string(model.CodeStaleCommand), events[0].ErrorCode)
+	require.Equal(t, wire.StatusRejected, events[0].Status)
+	require.Equal(t, string(wire.CodeStaleCommand), events[0].ErrorCode)
 	require.Empty(t, h.prod.dead(), "a command that is simply old is not poison")
 	require.Equal(t, 1, acked.got())
 	require.Empty(t, h.applier.snapshot())
@@ -583,7 +584,7 @@ func TestFutureTimestampIsRejected(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.byID(h.awaitEvents(1), []uuid.UUID{id})
-	require.Equal(t, string(model.CodeFutureTimestamp), events[0].ErrorCode,
+	require.Equal(t, string(wire.CodeFutureTimestamp), events[0].ErrorCode,
 		"a clock skew of an hour must not become a command that is simply young")
 }
 
@@ -591,8 +592,8 @@ func TestForceCloseRequiresTheRiskEngine(t *testing.T) {
 	h := newHarness(t, nil)
 	accountID, orderID, closeID := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 
-	msg := closeMsg(accountID, orderID, closeID, model.SourceUser)
-	msg.Value = withCommand(t, msg.Value, model.ForceClose)
+	msg := closeMsg(accountID, orderID, closeID, wire.SourceUser)
+	msg.Value = withCommand(t, msg.Value, wire.ForceClose)
 	id := commandID(t, msg)
 
 	job := broker.Job{Topic: "fx.orders", Msgs: []broker.Message{msg},
@@ -600,15 +601,15 @@ func TestForceCloseRequiresTheRiskEngine(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.byID(h.awaitEvents(1), []uuid.UUID{id})
-	require.Equal(t, model.StatusRejected, events[0].Status)
-	require.Equal(t, string(model.CodeValidation), events[0].ErrorCode)
+	require.Equal(t, wire.StatusRejected, events[0].Status)
+	require.Equal(t, string(wire.CodeValidation), events[0].ErrorCode)
 	require.Empty(t, h.applier.snapshot(),
 		"an unauthorized close must not reach the database, where it would take a row lock")
 
 	// The same command from the risk engine is a normal close.
 	h2 := newHarness(t, nil)
-	ok := closeMsg(accountID, orderID, closeID, model.SourceRiskEngine)
-	ok.Value = withCommand(t, ok.Value, model.ForceClose)
+	ok := closeMsg(accountID, orderID, closeID, wire.SourceRiskEngine)
+	ok.Value = withCommand(t, ok.Value, wire.ForceClose)
 	job = broker.Job{Topic: "fx.orders", Msgs: []broker.Message{ok},
 		Commit: func() error { return nil }}
 	require.NoError(t, h2.engine.Handle(context.Background(), job))
@@ -627,7 +628,7 @@ func TestPlaceWithoutAQuoteIsRefused(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.awaitEvents(1)
-	require.Equal(t, string(model.CodeNoQuote), events[0].ErrorCode)
+	require.Equal(t, string(wire.CodeNoQuote), events[0].ErrorCode)
 	require.Empty(t, h.applier.snapshot(), "a command we cannot price must not reach the database")
 }
 
@@ -645,7 +646,7 @@ func TestStaleQuoteIsRefused(t *testing.T) {
 	require.NoError(t, h.engine.Handle(context.Background(), job))
 
 	events := h.awaitEvents(1)
-	require.Equal(t, string(model.CodeQuoteStale), events[0].ErrorCode,
+	require.Equal(t, string(wire.CodeQuoteStale), events[0].ErrorCode,
 		"trading against a price nobody is quoting any more is worse than refusing")
 	require.Empty(t, h.applier.snapshot())
 }
@@ -671,14 +672,15 @@ func counterValue(tb testing.TB, name, code string) float64 {
 	return 0
 }
 
-// fxts_rejections_total is the primary signal (ADR-0010), so it has to count answers,
-// not attempts. A close is priced at validation, again inside the transaction, and
+// fxts_trading_rejections_total is the primary signal (fxts_common/docs/adr/0007), so
+// it has to count answers, not attempts. A close is priced at validation, again
+// inside the transaction, and
 // possibly a third time on the drain; counting each of those would report one refused
 // command as several, which is exactly the difference between a queue that is refusing
 // and one that is refusing twice.
 func TestARefusedCommandIsCountedOnce(t *testing.T) {
 	h := newHarness(t, nil)
-	before := counterValue(t, "fxts_rejections_total", string(model.CodeNoQuote))
+	before := counterValue(t, "fxts_trading_rejections_total", string(wire.CodeNoQuote))
 
 	var msgs []broker.Message
 	for i := 0; i < 6; i++ {
@@ -691,14 +693,14 @@ func TestARefusedCommandIsCountedOnce(t *testing.T) {
 	events := h.awaitEvents(len(msgs))
 	refused := 0
 	for _, ev := range events {
-		if ev.Status == model.StatusRejected {
+		if ev.Status == wire.StatusRejected {
 			refused++
 		}
 	}
 	require.Len(t, events, len(msgs), "one answer per command")
 	require.Equal(t, len(msgs), refused, "every one of them refused for want of a price")
 
-	delta := counterValue(t, "fxts_rejections_total", string(model.CodeNoQuote)) - before
+	delta := counterValue(t, "fxts_trading_rejections_total", string(wire.CodeNoQuote)) - before
 	require.InDelta(t, float64(refused), delta, 0.5,
 		"the counter must match the events actually published, not the lookups that failed")
 }
@@ -709,7 +711,7 @@ func TestCloseIsPricedInsideTheApplyNotFromTheItem(t *testing.T) {
 
 	job := broker.Job{
 		Topic:  "fx.orders",
-		Msgs:   []broker.Message{closeMsg(accountID, orderID, closeID, model.SourceUser)},
+		Msgs:   []broker.Message{closeMsg(accountID, orderID, closeID, wire.SourceUser)},
 		Commit: func() error { return nil },
 	}
 	require.NoError(t, h.engine.Handle(context.Background(), job))
@@ -748,7 +750,7 @@ func TestPlaceIsNotDecidedByAnythingTheEngineRemembers(t *testing.T) {
 	// margin the guard is applied to is computed from it, and nothing else.
 	require.True(t, calls[0].items[0].Margin.IsPositive())
 
-	require.Equal(t, model.StatusOK, events[0].Status)
+	require.Equal(t, wire.StatusOK, events[0].Status)
 }
 
 func TestShutdownAnswersWhatWasAlreadyRead(t *testing.T) {
@@ -774,7 +776,7 @@ func TestShutdownAnswersWhatWasAlreadyRead(t *testing.T) {
 	require.Equal(t, 1, committed)
 
 	events := h.byID(h.prod.got(), []uuid.UUID{id})
-	require.Equal(t, model.StatusOK, events[0].Status,
+	require.Equal(t, wire.StatusOK, events[0].Status,
 		"shutdown must not turn a command the database would have accepted into a failure")
 }
 
@@ -806,7 +808,7 @@ func TestShutdownDoesNotAbortAnInFlightTransaction(t *testing.T) {
 	require.Equal(t, 1, acked.got(),
 		"a transaction that was in flight when the process stopped is allowed to commit")
 	events := h.byID(h.prod.got(), []uuid.UUID{id})
-	require.Equal(t, model.StatusOK, events[0].Status,
+	require.Equal(t, wire.StatusOK, events[0].Status,
 		"shutdown must not turn a command the database would have accepted into a failure")
 }
 
@@ -858,8 +860,8 @@ func TestShutdownLeavesUnfinishedWorkUnacknowledged(t *testing.T) {
 	// The commands we could not finish are answered with the worst news we have,
 	// even though the messages themselves go back to the broker.
 	events := h.awaitEvents(1)
-	require.Equal(t, model.StatusFailed, events[0].Status)
-	require.Equal(t, string(model.CodeInternal), events[0].ErrorCode)
+	require.Equal(t, wire.StatusFailed, events[0].Status)
+	require.Equal(t, string(wire.CodeInternal), events[0].ErrorCode)
 }
 
 func TestProduceFailureDoesNotStopThePartition(t *testing.T) {
@@ -892,7 +894,7 @@ func TestQuoteFromABrokenClockIsDiscarded(t *testing.T) {
 		"quotes":    []map[string]any{{"symbol": "GBPUSD", "bid": "1.26", "ask": "1.2601"}},
 	})
 	require.NoError(t, err)
-	b, err := model.ParseQuoteBatch(raw)
+	b, err := wire.ParseQuoteBatch(raw)
 	require.NoError(t, err)
 
 	applied, discarded := h.quotes.Apply(b, 5*time.Second, now)
@@ -912,7 +914,7 @@ func TestQuoteWorkerIgnoresANewerStampOlderBatch(t *testing.T) {
 		"quotes":    []map[string]any{{"symbol": "EURUSD", "bid": "1.00000", "ask": "1.00010"}},
 	})
 	require.NoError(t, err)
-	b, err := model.ParseQuoteBatch(raw)
+	b, err := wire.ParseQuoteBatch(raw)
 	require.NoError(t, err)
 	applied, discarded := h.quotes.Apply(b, 5*time.Second, now)
 	require.Zero(t, applied)
@@ -935,7 +937,7 @@ func seedQuote(t *testing.T, c *quote.Cache, symbol, bid, ask string, stamp time
 		"quotes":    []map[string]any{{"symbol": symbol, "bid": bid, "ask": ask}},
 	})
 	require.NoError(t, err)
-	b, err := model.ParseQuoteBatch(raw)
+	b, err := wire.ParseQuoteBatch(raw)
 	require.NoError(t, err)
 	applied, _ := c.Apply(b, 5*time.Second, time.Now().UTC())
 	require.Equal(t, 1, applied, "the seed price must actually land in the cache")
@@ -959,7 +961,7 @@ func reStamp(t *testing.T, raw []byte, ts int64) []byte {
 	return out
 }
 
-func withCommand(t *testing.T, raw []byte, ct model.CommandType) []byte {
+func withCommand(t *testing.T, raw []byte, ct wire.CommandType) []byte {
 	t.Helper()
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(raw, &m))

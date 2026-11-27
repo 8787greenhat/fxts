@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/wire"
 
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
@@ -128,7 +129,7 @@ func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) 
 		return model.Outcome{}, err
 	}
 	outcome, err := fn(tctx, tx)
-	if err != nil || outcome.Status != model.StatusOK {
+	if err != nil || outcome.Status != wire.StatusOK {
 		_ = tx.Rollback(tctx)
 		return outcome, err
 	}
@@ -168,35 +169,13 @@ func moneyPairFrom(balance, quota pgtype.Numeric) (moneyPair, error) {
 	if !balance.Valid || !quota.Valid {
 		return moneyPair{}, errors.New("repo: expected two numerics, got a NULL")
 	}
-	b, err := model.FromNumeric(balance)
+	b, err := fromNumeric(balance)
 	if err != nil {
 		return moneyPair{}, err
 	}
-	q, err := model.FromNumeric(quota)
+	q, err := fromNumeric(quota)
 	if err != nil {
 		return moneyPair{}, err
 	}
 	return moneyPair{Balance: b, Quota: q}, nil
 }
-
-// uuidArg is how an id crosses the wire. pgx has no codec for the standard
-// library's uuid.UUID — it is a named [16]byte, not [16]byte — so ids go as
-// pgtype.UUID: the same sixteen bytes, in binary, with no cast for PostgreSQL to
-// perform and no string to parse on the way back.
-func uuidArg(u uuid.UUID) pgtype.UUID {
-	return pgtype.UUID{Bytes: [16]byte(u), Valid: true}
-}
-
-// uuidArgs is the batch form, for the `= ANY($1)` lookups that touch every account
-// or order in a flush with one statement.
-func uuidArgs(us []uuid.UUID) []pgtype.UUID {
-	out := make([]pgtype.UUID, len(us))
-	for i, u := range us {
-		out[i] = uuidArg(u)
-	}
-	return out
-}
-
-// uuidOf reads an id back. Every id column read here is NOT NULL, so there is no
-// NULL case to handle.
-func uuidOf(u pgtype.UUID) uuid.UUID { return uuid.UUID(u.Bytes) }
