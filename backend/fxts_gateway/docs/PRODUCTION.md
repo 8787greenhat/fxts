@@ -36,6 +36,13 @@ Two more things the proxy has to do on this service's behalf, because the proces
   direction, a socket's inbound frames are capped at 4 KiB here and anything larger closes
   the connection — nginx needs no matching limit, since a frame is not a request body.
 
+The operational endpoints are deliberately not in the tree this proxy forwards. `/healthz`,
+`/readyz`, `/metrics` and `/debug/pprof/` answer on `DEBUG_PORT`, 8084, which is a port for a
+monitor rather than for the proxy (`docs/adr/0011`): a caller asking the public host for
+`/metrics` gets this service's own `404 route_not_found`, which is the answer you want.
+Scrape 8084 directly, or behind a location only the monitor can reach — pprof on an interface
+clients can touch is an endpoint that lets anyone spend this process's CPU.
+
 The two streams additionally need their own `location`, because a plain `proxy_pass` forwards
 an upgrade as an ordinary request and answers `200` with a body where `101` is owed:
 
@@ -84,9 +91,11 @@ handshake succeeds nginx tunnels bytes both ways and buffers nothing, so there i
 `proxy_buffering` to set.
 
 `proxy_read_timeout` has to outlast the slowest legitimate request: a login costs a bcrypt
-comparison, and a Pulsar publish can wait up to its 5-second `SendTimeout` when the
-producer's queue is full. The ten-second drain is a shutdown fact, not a request budget, but
-keeping the two near each other keeps a stopped instance from leaving proxies hanging.
+comparison, and a Pulsar publish can wait up to its 5-second `SendTimeout` when the broker
+accepts the message and stops answering — a producer queue that is full fails at once rather
+than waiting, and answers `503` (`docs/adr/0016`). The ten-second drain is a shutdown fact,
+not a request budget, but keeping the two near each other keeps a stopped instance from
+leaving proxies hanging.
 
 ## What is limited, and where
 
@@ -100,7 +109,10 @@ The two stream ceilings are memory ceilings. A socket is a goroutine pair and a 
 up to `WS_SEND_QUEUE_MAX` frames (256 by default), so `WS_MAX_CONNECTIONS` is really a bound
 on how much frame backlog this process may hold — 1000 sockets at their queue limit is a
 lot of frames, and the queue is what keeps a slow client from stalling the consumer instead
-of being a quota to fill.
+of being a quota to fill. `fxts_gateway_stream_rejections_total{reason}` counts each refusal
+by the answer it gave — `slots_full`, `trades_per_user` or `shutting_down` — and
+`fxts_gateway_stream_slots_used` against `stream_slots_max` says how close that ceiling is
+before anyone has to complain about it (`docs/adr/0013`).
 
 The order limit lives here rather than in nginx because a runaway client on that endpoint is
 not costing this service CPU — it is publishing commands another service executes with money
@@ -118,8 +130,10 @@ is the ordinary request line, so a rate-limited client shows up as a burst of th
 2026-11-25T17:04:40.730+08:00 INFO POST /orders status=429 duration=143.19µs
 ```
 
-No user id, and no line saying a bucket was the reason. Which user was refused, and how often,
-is what the `429` counter in `docs/TODO.md`, Metrics, would add.
+No user id, and no line saying a bucket was the reason. `fxts_gateway_order_rate_rejections_total`
+now counts those refusals (`docs/adr/0013`), which makes "is anyone hitting the ceiling?" a
+query — but there is no user label on purpose, so "which user?" is still a log question, and
+the count is per instance: N instances each have their own bucket to spend.
 
 ## The two streams, once they are open
 
@@ -206,7 +220,10 @@ a caller's stream to break across the roll — reconnecting is the client's job.
 `fxts_trading` rejects a command older than 30 seconds or stamped more than 5 seconds ahead,
 so the host publishing them needs NTP: a gateway host 30 seconds behind answers `202 pending`
 for every order and the order never appears in `GET /orders`, because trading rejected it as
-stale and nothing here counts that (`../fxts_trading/docs/DEPLOYING.md`).
+stale. Its `fxts_trading_rejections_total{code="STALE_COMMAND"}` is where that is counted, and
+here it arrives as `WARN stream: cannot use a trade message error=trade event names no
+account` — trading answers a stale command before it reads the payload, so the event names no
+account and this edge has nothing to send to anyone (`docs/DEPLOY.md`).
 
 The gateway's own token checks use its clock for `exp` and `iat`, with a one-second leeway,
 and the refresh purge compares against the same clock that wrote `expires_at` — never
@@ -217,9 +234,10 @@ The quote stream has its own clock rule, and failing it looks like a market that
 a batch stamped more than `WS_QUOTE_MAX_SKEW` (5s) ahead of this process is neither broadcast
 nor kept. A gateway host more than five seconds behind the producer that publishes
 `fx.quotes` therefore drops every batch it reads — sockets stay open, the snapshot is empty,
-and the only sign is `WARN stream: quote batch is stamped in the future` repeating at the
-produce rate. NTP matters on this side too, and for a reason the request path has no: a
-request path that is behind still serves its own tokens correctly.
+and the signs are `WARN stream: quote batch is stamped in the future` repeating at the
+produce rate and `messages_refused_total{topic="fx.quotes"}` climbing beside
+`quote_symbols` staying at `0`. NTP matters on this side too, and for a reason the request
+path has no: a request path that is behind still serves its own tokens correctly.
 
 ## The read pool's ceiling
 
@@ -266,35 +284,60 @@ Two properties worth stating for anyone handling an incident:
 proportional to traffic and run `info` rather than `debug`. No request id reaches the log, so
 a line cannot be quoted back to a client (`docs/TODO.md`, HTTP surface).
 
-## What you cannot see
+## What you can see
 
-No `/metrics`, no `/healthz` (`docs/TODO.md`, Metrics). What is observable is the log, in the
-form `<ts> <LEVEL> <message> key=value`:
+Two surfaces, answering different questions. `/metrics` on `DEBUG_PORT` answers "is this
+instance healthy" and needs no log level; the access log answers "what did this request or
+socket do". Neither answers "what did this caller experience" — there is no user, account or
+symbol label on any series, on purpose, and no request id reaches a log line. Every series is
+`fxts_gateway_`-prefixed and declared in `internal/metrics` (`docs/adr/0013`,
+`fxts_common/docs/adr/0007`); `/healthz` is liveness and `/readyz` readiness
+(`docs/adr/0011`, `fxts_common/docs/adr/0006`). A labelled series appears at its first event,
+so a missing line means "no events of that kind", not "zero of them" — and on Kafka a topic
+this instance never fetched reports no `consumer_lag` line at all (`docs/DEPLOY.md`).
+
+The log is one line per record, `<ts> <LEVEL> <message> key=value`, from the shared logger with
+this service's own redaction of `password` and token fields (`internal/httplog`):
 
 ```
-2026-11-25T16:56:00.276+08:00 INFO POST /auth/login status=401 duration=59.002777ms
-2026-11-25T16:55:46.665+08:00 INFO server: publishing order commands kind=kafka topic=fx.orders
-2026-11-27T13:03:26.827+08:00 INFO stream: trade connection opened user_id=01a21b5e-12e4-793e-9ab6-260a35cd3ccb accounts=1 expires=2026-11-27T05:18:26Z
+2026-11-28T03:01:06.946+08:00 INFO server: publishing order commands kind=kafka topic=fx.orders
+2026-11-28T03:01:06.947+08:00 INFO stream: reading stream=trades
+2026-11-28T03:16:15.559+08:00 INFO POST /auth/login status=401 duration=48.689313ms
+2026-11-28T02:59:19.812+08:00 INFO stream: trade connection opened user_id=01a21e5e-9ede-7c4e-a19d-5da95c6e3eba accounts=1 expires=2026-11-27T19:12:27Z
 ```
+
+| Series | What moving means |
+|---|---|
+| `commands_published_total{type,outcome}` | `outcome="error"` is a command that exists nowhere and a caller told `503 order_publish_failed` (`docs/adr/0003`). The only record a publish leaves, as a number. |
+| `order_rate_rejections_total` | Someone over their per-second budget on this instance. No user label, so who is still a log question. |
+| `stream_rejections_total{reason}` | `slots_full` is `WS_MAX_CONNECTIONS`, `trades_per_user` is `WS_TRADES_MAX_PER_USER`, `shutting_down` is a drain in progress. |
+| `streams_open{stream}`, `stream_slots_used`, `stream_slots_max` | How close the socket ceiling is. `0` on both streams beside a `messages_received_total` that is moving is nobody connected, not a broken consumer. |
+| `frames_dropped_total{stream}` | A client reading slower than its topic produces: frames gone for that caller, stream fine. |
+| `messages_received_total{topic}` | Frozen on one topic while the cluster says this instance's group has lag is this consumer, not the broker. |
+| `messages_refused_total{topic}` | Messages this edge would not forward — account events on `fx.trades`, a batch stamped beyond `WS_QUOTE_MAX_SKEW`, a producer that changed its wire format. A refusal is not a broken stream (`docs/adr/0012`). |
+| `events_duplicated_total` | The broker handed the same message twice and the ring quieted it (`docs/adr/0008`). Climbing says redelivery, not a bug here. |
+| `quote_symbols`, `quote_age_seconds` | `0` symbols is nobody publishing `fx.quotes`; a growing age is a producer that stopped. Both mean a snapshot frame that answers `{"quotes":[]}`. |
+| `consumer_lag{topic}` | How far behind this instance is, read from its own committed position (`docs/adr/0015`). Compare with `rpk group describe` — the metric is one instance's view, the cluster's is the other. |
+| `db_pool_in_use{pool}`, `db_pool_max{pool}` | `trading` pinned at its max is pool exhaustion. `503 trading_unavailable` with `in_use` below `db_pool_max` points above the pool — the read role's own connection limit, or the server — which is why that failure is a `psql` question (`docs/DEPLOY.md`). |
 
 The lines worth alerting on, in the order they matter:
 
 | Signal | What it means |
 |---|---|
-| `ERROR` at startup, then exit 1 | A dependency it refuses to serve without: a missing variable, an unreachable database, missing `gateway_*` views, a missing topic. Restart rather than page — the alternative is a service that answers `202` and publishes nothing. |
-| `503 trading_unavailable` in the request log | The read pool could not answer, and the request line is all you get. The Postgres error behind it — a connection refusal, the role's connection limit, a `42501` from a grant that is wrong — is wrapped by `internal/repo` with its reason, but `ErrTradingDown` is answered from the mapping table and never logged, so tell them apart with `psql` as `fxts_gateway`. |
-| `ERROR service: publish failed` plus `503 order_publish_failed` | The command did not reach the broker and exists nowhere. The client must not assume it was accepted, and cannot retry it with an id. |
+| `ERROR` at startup, then exit 1 | A dependency it refuses to serve without: a missing variable, an unreachable database, missing `gateway_*` views, a missing topic. Restart rather than page — the alternative is a service that answers `202` and publishes nothing. `/readyz` answering connection-refused is the same fact from outside (`docs/adr/0011`). |
+| `503 trading_unavailable` in the request log | The read pool could not answer, and the request line is all you get. The Postgres error behind it — a connection refusal, the role's connection limit, a `42501` from a grant that is wrong — is wrapped by `internal/repo` with its reason, but `ErrTradingDown` is answered from the mapping table and never logged, so tell them apart with `psql` as `fxts_gateway`, and with `db_pool_in_use{pool="trading"}` against its max for the one case that is this process's own pool. |
+| `ERROR service: publish failed` plus `503 order_publish_failed` | The command did not reach the broker and exists nowhere. The client must not assume it was accepted, and cannot retry it with an id. `commands_published_total{outcome="error"}` is the same fact as a rate, which is how a publish path that started failing is noticed before a caller complains (`docs/adr/0016`). |
 | `WARN sweep: cannot purge expired refresh tokens` | A purge tick failed; the next tick tries again. A database that is down is already visible in the request logs, so this line matters when the request logs are fine. |
 | `WARN sweep: batch cap reached, more may remain until the next tick` | More than 50 000 expired rows in one tick. The rest wait for the next tick; the number says `TOKEN_SWEEP_INTERVAL` is too long, not that anything is broken. |
 | `WARN service: ADMIN_USERNAME/ADMIN_PASSWORD not set; no admin account seeded` | No admin exists. Intentional or forgotten, and nothing else distinguishes them (`docs/TODO.md`, Configuration). |
 | `WARN accountctl: not provisioned yet; the command is published and the account is bound` | Trading's consumer had not reached the command inside `provisionWait` (10 s). Nothing is lost: the binding exists, so the account appears in `GET /accounts` once the consumer catches up. Lag is over there, not in this process. |
 | `WARN auth: stale refresh token presented` | Someone presented a refresh token that is not the current one — a client that was logged out, or a second holder of the same token. This is the only line that says anything about a replay (`docs/TODO.md`, "Refresh-token replay detection"). |
-| `429` on `POST /orders` | One user over their per-second budget on this instance: a burst of request lines and nothing naming the user or the bucket. |
-| `WARN stream: a connection is too slow, dropping its oldest frames` | A peer that reads slower than its topic produces. Warned once per connection, with `queue_max`; the total is on the closing line as `dropped=`. Frames are gone for that caller, and the stream itself is fine. |
-| `WARN stream: stopped reading, going back to the broker`, then `WARN stream: cannot start reading` | The consumer died and the process is retrying with a backoff. The sockets stay open and their callers get `stream_paused`; the pair of lines is what tells a broker outage apart from a gateway that has stopped working. |
-| `WARN stream: cannot use a trade message` / `cannot use a quote message` | Trading's wire format changed, or something is publishing to the wrong topic. Frames of that kind reach nobody, and the message is skipped rather than stopping the stream — trading's dead-letter topic is where the payload is (`../fxts_trading/docs/MESSAGES.md`). |
+| `429` on `POST /orders` | One user over their per-second budget on this instance: a burst of request lines and nothing naming the user or the bucket. `order_rate_rejections_total` is the count, and `stream_rejections_total{reason}` is the same idea for the two stream ceilings. |
+| `WARN stream: a connection is too slow, dropping its oldest frames` | A peer that reads slower than its topic produces. Warned once per connection, with `queue_max`; the total is on the closing line as `dropped=` and per stream in `frames_dropped_total{stream}`. Frames are gone for that caller, and the stream itself is fine. |
+| `WARN stream: stopped reading, going back to the broker`, then `WARN stream: cannot start reading` | The consumer died and the process is retrying with a backoff. The sockets stay open and their callers get `stream_paused`; the pair of lines is what tells a broker outage apart from a gateway that has stopped working. Without a log level, `messages_received_total{topic}` frozen while the cluster reports lag for this instance's group says the same thing. |
+| `WARN stream: cannot use a trade message` / `cannot use a quote message` | Trading's wire format changed, or something is publishing to the wrong topic. Frames of that kind reach nobody, and the message is skipped rather than stopping the stream — trading's dead-letter topic is where the payload is (`fxts_common/docs/MESSAGES.md`). `messages_refused_total{topic}` is what bounds the noise (`docs/adr/0012`). |
 | `WARN stream: trade event failed` | An order trading could not process. This line is the only place its text appears: the frame the caller gets carries `error_code` and a fixed sentence, not the infrastructure error behind it. |
-| `WARN stream: quote batch is stamped in the future` / `carries no usable price` | A producer's clock, or a generator that emitted nothing decodable. The batch is dropped rather than broadcast; `WS_QUOTE_MAX_SKEW` is the number being enforced. |
+| `WARN stream: quote batch is stamped in the future` | A producer's clock ahead of this process by more than `WS_QUOTE_MAX_SKEW`: the batch is neither kept nor broadcast, so every socket keeps looking like a market that stopped (`docs/adr/0012`). A batch with no decodable price is refused by the contract instead, as `WARN stream: cannot use a quote message`, and both are counted in `messages_refused_total{topic="fx.quotes"}`. |
 | `WARN stream: drain window closed with streams still open` | Sockets still connected when the shutdown budget ran out. The process exits anyway; the client's reconnect is what makes this whole again. |
 | `stream: connection closed … reason=… dropped=N` | Why a socket ended: `token_expired`, `gateway_shutdown`, `write_failed`, `pong_not_received`, `inbound_frame_too_large`, or `client_closed`. The reason is the difference between a client that refreshed too slowly and a gateway that stopped. |
 
@@ -309,11 +352,11 @@ That is the only record a publish leaves. `command_id` is written here and nowhe
 "what did this user publish at 14:03?" is a log search and not a query
 (`docs/TODO.md`, "Correlating a published command").
 
-The streams have the same shape, and their missing gauges are named in `docs/TODO.md`,
-Metrics: how many sockets are open per stream, and how many frames have been dropped. Both
-exist in this process's memory already — `hub.Counts()` and each connection's drop counter —
-and neither is anywhere a monitor can read. "Are the streams doing anything?" is therefore a
-log question today, and the honest answer to it is the two `stream: reading` lines at startup.
+What the streams do is no longer a log question: `streams_open{stream}`, `stream_slots_used`
+and `stream_slots_max`, `frames_dropped_total{stream}` and `consumer_lag{topic}` are all on
+`/metrics` (`docs/adr/0013`). What has no number is the per-caller view — which socket, which
+account, which frame — and the two `stream: reading` lines at startup remain the only place
+that writes down which group this instance reads under (`docs/adr/0007`).
 
 Everything deliberately absent is in `docs/TODO.md`, and the vocabulary for what is present is
 `GLOSSARY.md`.

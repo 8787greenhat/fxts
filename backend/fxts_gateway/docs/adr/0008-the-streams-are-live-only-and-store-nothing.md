@@ -8,7 +8,7 @@ Status: accepted.
 answers `pending` from the publish ack and nothing comes back, so a refusal —
 `insufficient_quota`, `no_quote`, `quote_stale`, `account_deleted` — is
 indistinguishable from a command nobody consumed. Trading answers every command on
-`fx.trades` (`../fxts_trading/GLOSSARY.md`), so a consumer here can close that gap.
+`fx.trades` (`fxts_trading/GLOSSARY.md`), so a consumer here can close that gap.
 
 The consumer then has to decide what it owns. Options that were available:
 
@@ -49,7 +49,7 @@ service's database, and no per-connection history is kept.
 - `pending` ends when the trade event arrives, and only for a caller that opened the
   stream. A caller that never connects still cannot tell a refusal from a dropped
   command, which `docs/API.md` states rather than implies.
-- Trading publishes at most once per event (`../fxts_trading/docs/adr/0008`), so a
+- Trading publishes at most once per event (`fxts_trading/docs/adr/0008`), so a
   dropped event is also invisible here. `FAILED` followed by `OK` for one command is
   legal, and the last event is the truth — the stream forwards both.
 - No replay means no dedupe ledger that survives a restart: the duplicate ring is

@@ -123,27 +123,28 @@ nobody can query.
 
 ## Metrics
 
-`fxts_trading` exposes `/metrics`; this service exposes nothing, so publish
-failures, rate-limit rejections and trading-read latency are only visible as log
-lines. The counters worth having are publishes by command type and outcome,
-`429`/`403`/`503` counts per endpoint, and the two database pools' in-use
-connections — including the read-only one, whose 20-connection ceiling on the
-`fxts_gateway` role is the limit most likely to be hit first.
+Built: `docs/adr/0013` is the metric set, on `/metrics` on the operational port
+(`docs/adr/0011`), named `fxts_gateway_*` like the other two services
+(`fxts_common/docs/adr/0007`). Publishes by command type and outcome, the rate-limit
+refusal, stream rejections by reason, open sockets and slots spent, frames dropped per
+stream, messages received and refused per topic, duplicated events, quote symbols and
+age, per-topic consumer lag, and both pools' in-use connections — including the
+read-only one, whose 20-connection ceiling on the `fxts_gateway` role is the limit most
+likely to be hit first.
 
-The streams add two more, and both already exist in this process's memory with nowhere
-to be read:
+What is still deliberately not there:
 
-- **open connections per stream** — `hub.Counts()` answers it in-process, and nothing
-  outside the process can ask. Without it, "how close is `WS_MAX_CONNECTIONS`?" is a
-  guess, and the ceiling is the one that refuses upgrades with `503 stream_limit`.
-- **frames dropped per stream** — each connection counts its own drops, reported on its
-  closing log line as `dropped=`. A gauge makes "one client is too slow" and "every
-  client is too slow" different signals; the log lines only say the second one, and
-  only after the connections have ended.
-
-A third, cheap and honest: messages received per topic and messages skipped per topic —
-an undecodable message is a `warn` line today, so a producer changing its format is
-visible only as a flood of identical lines rather than a rate.
+- **Response codes per endpoint.** nginx terminates them and counts them; counting them
+  again here would be a second series to keep true against the first.
+- **Trading-read latency as a histogram.** A slow `GET /orders` is a `duration=` on its
+  request line and nothing else, so "trading's views got slow an hour ago" is answerable
+  only by parsing logs. A `fxts_gateway_trading_read_seconds` histogram would answer it;
+  it is not built because nothing alerts on a latency curve today, and a series nobody
+  reads is a series nobody maintains.
+- **Per-user, per-account, per-symbol labels.** Refused outright (`docs/adr/0013`): this
+  service holds sockets for many users and reads two databases, and a `/metrics` that runs
+  out of memory is a worse failure than not knowing which client drifted. Which client
+  drifted is a log line with a user id in it.
 
 ## Rate limiting
 
@@ -226,18 +227,22 @@ warning line. A first-run admin password handed out on startup, or an explicit
 ## Testing
 
 The service and HTTP layers are covered against in-memory fakes, and the
-repository is covered against real databases when the DSNs are set: `DATABASE_URL`
-for this service's own tables, and `TRADING_DATABASE_URL` plus
-`TRADING_DATABASE_URL_ADMIN` for `internal/repo/views_test.go`, which seeds
-`fxts_trading` as its owner and reads the result back as `fxts_gateway`. Without
-those, the view tests skip rather than pretend. Not covered:
+repository is covered against real databases when `INTEGRATION=1` is set alongside the
+DSNs (`docs/adr/0014`): `DATABASE_URL` for this service's own tables, and
+`TRADING_DATABASE_URL` plus `TRADING_DATABASE_URL_ADMIN` for
+`internal/repo/views_test.go`, which seeds `fxts_trading` as its owner and reads the
+result back as `fxts_gateway`. Without those, the view tests skip rather than pretend —
+and setting the DSNs alone no longer runs them, which is the point of the flag. Not
+covered:
 
-- publishing through a real broker. `internal/broker` is checked at compile time and
-  by its topic probe; no test connects to Kafka or Pulsar, so a driver regression
-  only shows up when the server's startup probe runs,
-- the same for consuming: the hub is tested against a fake feed, so a driver that hands
-  back a message in a shape `internal/model` cannot read is a `warn` line in production
-  rather than a failing test (`docs/PRODUCTION.md`, "What you cannot see"),
+- consuming through a real broker: the hub is tested against a fake feed, so an adapter
+  that hands back a message in a shape `internal/model` cannot read is a `warn` line and a
+  `messages_refused_total` increment in production rather than a failing test here
+  (`docs/PRODUCTION.md`, "What you can see"). The adapters themselves are
+  `fxts_common/broker/kafka` and `fxts_common/broker/pulsar`, and they are tested there
+  against a real cluster — a transport regression lands in the library's suite and reaches
+  this service as a tag bump, so the gap is this repository's own wiring rather than the
+  driver (`docs/adr/0014`),
 - `cmd/accountctl`, including the alias collision that must abort before the
   publish, and the wait for `gateway_accounts` to appear,
 - end-to-end tests against the running server (today that is the manual curl
@@ -261,6 +266,8 @@ those, the view tests skip rather than pretend. Not covered:
 
 ## Logging
 
-`internal/logger` imports `testing` to silence itself under `go test`, which puts
-a test dependency in production code. A build tag or an injected writer would
-remove it; it is cosmetic, so it stayed.
+The shared logger, `fxts_common/logger`, imports `testing` to silence itself under
+`go test` — `testing.Testing()` — which puts a test dependency in production code. A build
+tag or an injected writer would remove it; it is cosmetic, so it stayed. It is no longer
+this repository's to change: the three services now share that one logger, so the fix
+belongs to the module and reaches here as a tag bump.

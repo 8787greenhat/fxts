@@ -222,21 +222,23 @@ Startup checks three things in order, and refuses to serve if any fails: the poo
 connects (`Ping`), the three views exist as views or materialized views, and no
 *table* is standing in for them. A base table named `gateway_accounts` would mean
 somebody copied the shape rather than publishing it, and a copy drifts from the real
-thing in silence. `repo.RequireViews` reports what is missing with the fix — start
-`fxts_trading` once, run its `scripts/readonly-role.sql`.
+thing in silence — so `TradingDB.RequireViews` only accepts `relkind` `v` or `m`, and a
+table is reported as missing, with the fix in the same sentence:
+`repo: fxts_trading's database has no view gateway_accounts, gateway_orders,
+gateway_closes; start fxts_trading once and run its scripts/readonly-role.sql`.
 
 What a request reads:
 
 ```sql
 -- the money state for the caller's own bound accounts
-SELECT account_id::text, balance::text, quota::text, status, created_at
+SELECT account_id, balance::text, quota::text, status, created_at
   FROM gateway_accounts
- WHERE account_id = ANY($1::uuid[]);
+ WHERE account_id = ANY($1);
 
 -- what those accounts currently have locked
-SELECT account_id::text, count(*)::bigint, coalesce(sum(margin), 0)::text
+SELECT account_id, count(*)::bigint, coalesce(sum(margin), 0)::text
   FROM gateway_orders
- WHERE status = 'OPEN' AND account_id = ANY($1::uuid[])
+ WHERE status = 'OPEN' AND account_id = ANY($1)
  GROUP BY account_id;
 ```
 
@@ -246,15 +248,26 @@ cannot be read. An id the view has no row for is simply absent, which is what th
 renders as `provisioned: false` with null money — the gateway bound it, trading has
 not created it yet.
 
+The second statement answers a different question, and its absence means something
+else. A `GROUP BY` reports only the accounts that have an open order, so an account
+with nothing open has no row here — and unlike a missing `gateway_accounts` row, that
+is not a gap in trading's state: it is the true answer, stated as an aggregate that has
+nothing to aggregate. The repository returns what the view grouped, with no entry, and
+the service renders the contract's zero (`"0.0000000000"` and `open_orders: 0`) rather
+than the empty string a missing map entry would produce (`docs/adr/0017`). Seeding one
+entry per requested id in the query instead would make this reader claim a row the view
+does not publish, and would make an id this service never binds answer as an account
+with nothing open.
+
 Order pages join the close in one statement, inside trading:
 
 ```sql
-SELECT o.order_id::text, o.account_id::text, o.symbol, o.side, o.amount,
+SELECT o.order_id, o.account_id, o.symbol, o.side, o.amount,
        o.order_quote::text, o.margin::text, o.status, o.created_at,
        c.close_id::text, c.close_quote::text, c.balance_change::text, c.source, c.created_at
   FROM gateway_orders o
   LEFT JOIN gateway_closes c ON c.order_id = o.order_id
- WHERE o.account_id = ANY($1::uuid[])
+ WHERE o.account_id = ANY($1)
    AND ($2::text = '' OR o.symbol = $2)
    AND ($3::text[] IS NULL OR o.status = ANY($3))
    AND ($4::bigint = 0 OR (o.created_at, o.order_id) < ($4, $5::uuid))
@@ -270,9 +283,9 @@ Orders on a deleted account still appear: history outlives the account.
 
 Money is read as `col::text`. A `numeric(38,10)` cast to text keeps its declared
 scale, so `1000000` comes back as `1000000.0000000000` and no decimal arithmetic or
-float ever enters this path. Timestamps are `bigint` nanoseconds, turned into
-`time.Time` with `time.Unix(0, nanos)` and rendered as RFC 3339 at the API edge
-(`docs/adr/0005`).
+float ever enters this path; the contract's scale is 10 for every service in this
+family (`fxts_common/docs/adr/0005`). Timestamps are `bigint` nanoseconds, turned into
+`time.Time` with `time.Unix(0, nanos)` and rendered as RFC 3339 at the API edge.
 
 A failed read maps to `503 trading_unavailable`, never to an empty list or a missing
 order: an outage must not look like "you have nothing", and `ErrTradingDown` keeps the
@@ -280,9 +293,13 @@ driver's message wrapped for the log while the response stays a code.
 
 ## Ids across the wire
 
-Pgx has no codec for the standard library's `uuid.UUID`, so ids are sent as text
-and parsed back in Go. Every query renders `id::text`. It costs a parse per row
-and keeps the code free of a second UUID library.
+Pgx has no codec for the standard library's `uuid.UUID`, and this service uses the
+standard library's type rather than a second UUID library — so `fxts_common/pguuid` is
+the only thing between them: `pguuid.To` and `pguuid.ToSlice` send an id as
+`pgtype.UUID`, and `pguuid.From`/`MustFrom` read a column back into a `uuid.UUID`. That
+is why the queries above name `account_id` plainly instead of casting it to text, and
+why an id is never re-parsed from a string on the way in or out. A uuid that is not a
+uuid is refused at the edge before any of this runs (`docs/API.md`).
 
 ## Local development
 
@@ -313,9 +330,9 @@ own owner. The gateway reads it as the role that file's `scripts/readonly-role.s
 creates, which exists only after trading has applied its schema once:
 
 ```bash
-cd ../fxts_trading
+# in a fxts_trading checkout
 podman compose up -d postgres
-go run ./cmd/server          # applies the schema, including the gateway_* views
+go run ./cmd/tradingd        # applies the schema, including the gateway_* views
 psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
 ```
 

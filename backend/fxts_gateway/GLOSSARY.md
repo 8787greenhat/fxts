@@ -3,11 +3,13 @@
 The vocabulary this service uses. Code, tests, docs and issue titles use these
 words for these meanings — not synonyms.
 
-Trading's words are borrowed from `../fxts_trading/GLOSSARY.md` rather than
-redefined: a *command*, a *quote*, *margin*, *quota* and *realized PnL* mean here
-what they mean there. Where the two services disagree about a word, this file says
-so, and the disagreement is always at the API edge — this service answers in
-lowercase and in RFC 3339, trading stores uppercase and nanoseconds.
+Trading's words are borrowed from `fxts_trading/GLOSSARY.md`, and the words the whole
+family shares — *command*, *event*, *quote batch*, *result code*, *source*, the topic
+names — are `fxts_common/GLOSSARY.md`'s, rather than redefined here: a *command*, a
+*quote*, *margin*, *quota* and *realized PnL* mean here what they mean there. Where the
+two services disagree about a word, this file says so, and the disagreement is always at
+the API edge — this service answers in lowercase and in RFC 3339, trading stores
+uppercase and nanoseconds.
 
 ## Accounts and ownership
 
@@ -46,7 +48,7 @@ through. Nothing here can delete an account (`docs/TODO.md`).
 
 **Read view** — one of `gateway_accounts`, `gateway_orders`, `gateway_closes`:
 everything this service may read from the other database
-(`../fxts_trading/docs/adr/0012`). A view that does not exist stops this service at
+(`fxts_trading/docs/adr/0012`). A view that does not exist stops this service at
 startup; a view that stops answering during a request answers `503
 trading_unavailable`, never an empty list and never a missing order.
 
@@ -64,10 +66,12 @@ runs, so a view with no `user_id` column is not a hole in it.
 is what makes a suspension stop an order before anything is published, and what
 makes a demotion change the `source` on the command rather than the token.
 
-**Command** — the envelope this service publishes: `command_id`, `command_type`,
-`source`, `timestamp` in nanoseconds, and a payload keyed by `account_id` so one
-account's commands keep their order on one partition. Trading's vocabulary, taken
-from it rather than invented.
+**Command** — the envelope this service publishes, built by `wire.NewCommand`
+(`fxts_common/wire`): `schema_version`, `command_id`, `command_type`, `source`, a
+timestamp in nanoseconds, and a payload keyed by `account_id` so one account's commands
+keep their order on one partition. Trading's vocabulary, taken from the shared contract
+rather than invented, which is what means a source or a command type this edge will emit
+is one trading knows (`docs/adr/0012`).
 
 **Publish** — send one command and wait for the broker's ack. At most once from
 this process: no retry, no outbox, nothing stored (`docs/adr/0003`).
@@ -152,9 +156,53 @@ group or subscription name, and the split into connections happens inside that o
 process. A shared group would hand each instance a fraction of a topic, and a stream
 that is silently partial is not a stream (`docs/adr/0007`).
 
-**Live only** — the streams have no history. An event published while a caller was
-disconnected is gone, and the past is read from `GET /orders` and `GET /accounts`
-(`docs/adr/0008`).
+**Live only** — the streams have no history of their own. No endpoint offers catch-up,
+nothing is stored here, and an event published while a caller was disconnected is not
+something this service will hand to them later (`docs/adr/0008`). The one thing that
+changed with `docs/adr/0015` is that a group now has a committed position, so an instance
+that restarts under the same `INSTANCE_ID` resumes where it stopped and may hand a caller
+what the *topic* still holds from before the gap. That is the broker's memory, not this
+process's, and it is bounded by the topic's retention.
+
+## The process and its surface
+
+**Adapter** — which transport this process actually talks to, chosen once in
+`internal/mq` from `MQ_KIND`: `kafka` or `pulsar`, the same variable and the same values
+`fxts_trading` and `fxts_risk` read. Nothing above `internal/mq` knows which one it got,
+and neither kind is a default — an unset `MQ_KIND` is a deploy that left a variable out
+(`docs/adr/0010`).
+
+**Verified topics** — the set the startup gate confirmed exists on the cluster, which
+every producer and consumer in this process must name a member of. A topic is never
+created here: on Pulsar a topic conjured by a client's metadata fetch arrives
+non-partitioned, which breaks trading's partitioning silently rather than loudly
+(`fxts_common/docs/adr/0003`, `docs/adr/0010`).
+
+**Operational port** — `DEBUG_PORT`, default `8084`: `/healthz`, `/readyz`, `/metrics`
+and `/debug/pprof`. It is not the port a proxy routes, and nothing operational is
+answered on the caller's port (`docs/adr/0011`).
+
+**Liveness** — `/healthz`, which answers 200 whenever the process is running and says
+nothing else. Anything it could report about the market, a restart cannot fix.
+
+**Readiness** — `/readyz`, which answers once startup is genuinely finished: both
+databases answered, the topics verified, both consumers started, the API listening. It is
+withdrawn first on SIGTERM, before the drain window, so an orchestrator rolling this
+process stops sending it work while its streams are still open.
+
+**Consumer lag** — how far behind *this instance* is on a topic, read every
+`metricsInterval`. The number means that rather than "the topic is behind", because the
+groups are per-instance (`docs/adr/0007`), and it only exists because offsets are
+committed at all (`docs/adr/0015`).
+
+**Refused message** — one a stream could not use: undecodable, not a trade, naming no
+account, stamped beyond the skew window. It is counted
+(`fxts_gateway_messages_refused_total{topic}`), logged, and acknowledged anyway —
+retrying a message no decode will ever accept holds the topic behind it.
+
+**Frame** — what a stream sends: `trade_event`, `quote_batch`, `quote_snapshot`,
+`status`. Every frame names itself in `type`, and a frame is not a record of anything:
+`GET /orders` is the record (`docs/adr/0008`).
 
 ## Refusals
 
@@ -162,7 +210,7 @@ disconnected is gone, and the past is read from `GET /orders` and `GET /accounts
 spelling, or which fields a body may name. Answered before anything is read, with
 `422 validation_failed` naming the field. An operator at a terminal is held to the
 same rules as a caller over HTTP, so there is one list rather than two
-(`docs/adr/0006).
+(`docs/adr/0006`).
 
 **Read rule** — a refusal only a lookup can decide: whether the account or order is
 the caller's, whether a name or address is still free, whether the account is live,
@@ -183,11 +231,14 @@ free to break. One that does not decode is a field rule answered before a page i
 read. Absent on the last page, and there is no offset or page number — trading keeps
 writing while a client pages, and an offset can repeat or skip.
 
-**Money** — `numeric(38,10)` read as `col::text` and answered as a JSON string with
-ten decimals. No float and no decimal arithmetic anywhere on the path. `amount` is
-the exception, being integer units of an order rather than money. A quote's `ask` and
-`bid` are money too: they cross the quote stream as strings taken from the message's
-own text, never parsed as a float.
+**Money** — `numeric(38,10)` read as `col::text` and answered as a JSON string with ten
+decimals, which is the contract's fixed scale (`fxts_common/docs/adr/0005`). On the
+streams it is `wire.Money`, an exact decimal parsed from the message and rendered back
+with `wire.Text` — never a float (`docs/adr/0012`). `amount` is the exception, being
+integer units of an order rather than money, and `wire.MaxAmount` is its ceiling on both
+this API and trading's. A quote's `ask` and `bid` are the producer's own text: they
+cross the quote stream as written, so this edge does not forward its own rounding of a
+price it did not set.
 
 **Timestamp** — `bigint` nanoseconds in trading's views and in its topic messages,
 `timestamptz` in this service's own rows, `time.Time` in Go, and RFC 3339 at the API
@@ -225,5 +276,7 @@ no symbol existence. This service holds no account state, so any number it could
 check against is a copy that may be wrong in either direction, and trading's guard
 is the one that decides.
 
-**Metrics** — there are none. A publish failure, a `429`, or a slow trading read is
-a log line only (`docs/TODO.md`).
+**Metrics** — the counters and gauges on `/metrics`, named `fxts_gateway_*`. The three
+that matter are the ways this service fails quietly: a stream-slot ceiling nobody can see
+from outside, frames dropped to a client that stopped reading, and a consumer that stopped
+being handed messages (`docs/adr/0013`). No per-user, per-account or per-symbol labels.

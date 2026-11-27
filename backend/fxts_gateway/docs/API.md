@@ -5,6 +5,35 @@ instead of answering. nginx sits in front and terminates TLS; the gateway itself
 reads `X-Forwarded-For` or `X-Forwarded-Proto` — and an upgrade needs a proxy block that
 passes it through (`docs/PRODUCTION.md`).
 
+Nothing below is reachable on the operational port. `PORT` (default 8080) is the caller's
+port and answers every route documented here; `DEBUG_PORT` (default 8084) is the
+operator's, and serves only `/healthz` — liveness, `ok` — `/readyz` — `ready`, or
+`not ready` while the process drains — `/metrics`, and `/debug/pprof/`
+(`docs/adr/0011`, `fxts_common/docs/adr/0006`, `fxts_common/docs/adr/0007`). The two share
+no router, so asking the caller's port for `/healthz` is an unknown route like any other:
+
+```
+HTTP/1.1 404 Not Found
+{"error":{"code":"route_not_found","message":"no route matches this request"}}
+```
+
+That is deliberate rather than an oversight: an endpoint a caller can reach is an endpoint
+a caller can hammer, and what lives on the other port answers questions about this process
+rather than about a request.
+
+Timestamps are RFC 3339, and they do not all end the same way — not in the offset, and not
+in the digits. Anything built from trading's bigint nanoseconds — every `GET /orders`
+timestamp, every frame on both streams — is rendered in UTC with nine fractional digits and
+ends in `Z`. A timestamp read from this service's own `timestamptz` columns — a user's
+`created_at` and `updated_at`, an account's `created_at` — has the microsecond precision
+that column stores and is rendered in the process's own zone, which is `TZ` in its
+environment, or the host's when it is unset. The same account, on the same database,
+answered `"2026-11-28T03:38:41.604349+08:00"` from a process that inherited this host's
+zone and `"2026-11-27T19:38:41.604349Z"` from one run with `TZ=UTC`. The instant is the same
+either way, so parse the string rather than assuming a trailing `Z` or nine decimals — and
+set `TZ` deliberately in a deployment, because it also decides how the log lines that
+explain a request are stamped (`docs/DEPLOY.md`).
+
 ## Content type
 
 Requests with a body must send `Content-Type: application/json`. A wrong type is
@@ -37,7 +66,7 @@ comparison, no publish (`docs/adr/0006`). What needs a lookup comes after, and i
 The access token goes in `Authorization: Bearer <access_token>` on every
 `/users/me`, `/accounts`, `/orders` and `/ws/` route, and lives for 15 minutes. On the
 two `/ws/` routes it is only ever read from the upgrade request — a stream has no later
-request to re-check it on, so the connection ends when the token does (`docs/API.md`).
+request to re-check it on, so the connection ends when the token does (`docs/PRODUCTION.md`).
 The refresh token belongs only to `POST /auth/refresh` and `POST /auth/logout`, in the
 JSON body; it is not a bearer token and presenting it as one gets `401 token_invalid`.
 
@@ -76,17 +105,18 @@ the startup seed.
 {"username": "alice", "password": "correct horse battery", "email": "Alice@Example.com"}
 ```
 
-`201` with the account view:
+`201` with the account view, verbatim from a live run on 2026-11-28 in a process running
+`TZ=Asia/Shanghai`:
 
 ```json
 {
-  "id": "01a202ba-db7d-7422-9a48-72b9239f4ee4",
+  "id": "01a21e8e-4ae5-7606-8b74-be5370e15c0e",
   "username": "alice",
   "email": "Alice@Example.com",
   "role": "user",
   "status": "active",
-  "created_at": "2026-11-22T10:04:11Z",
-  "updated_at": "2026-11-22T10:04:11Z"
+  "created_at": "2026-11-28T03:49:31.494459+08:00",
+  "updated_at": "2026-11-28T03:49:31.494459+08:00"
 }
 ```
 
@@ -182,21 +212,46 @@ accounts first is `docs/TODO.md`, not this release.
 
 ### GET /accounts
 
-`accounts:read`. `200` with every trading account the caller owns, newest first:
+`accounts:read`. `200` with every trading account the caller owns, newest first. Two
+captures from a live run on 2026-11-28 of the same account, before and after its only order
+was closed; the long id is shortened with `…` and nothing else is edited. With something
+open — the margin is what that order locks, and `quota` is what is left to commit:
 
 ```json
 {
   "items": [
     {
-      "account_id": "01a202ba-db7d-7422-9a48-72b9239f4ee4",
-      "alias": "Main account",
+      "account_id": "01a21e84-…",
+      "alias": "docs3",
       "status": "active",
-      "balance": "998500.0000000000",
-      "quota": "998350.0000000000",
-      "open_orders": 2,
-      "used_margin": "150.0000000000",
+      "balance": "1000003.3700000000",
+      "quota": "999842.4840000000",
+      "open_orders": 1,
+      "used_margin": "160.8860000000",
       "provisioned": true,
-      "created_at": "2026-11-22T10:04:11Z"
+      "created_at": "2026-11-28T03:38:41.604349+08:00"
+    }
+  ]
+}
+```
+
+With nothing open — the same account after the close, where the aggregate has no row to
+report and this API answers the contract's zero rather than an empty string
+(`docs/adr/0017`):
+
+```json
+{
+  "items": [
+    {
+      "account_id": "01a21e84-…",
+      "alias": "docs3",
+      "status": "active",
+      "balance": "1000009.8800000000",
+      "quota": "1000009.8800000000",
+      "open_orders": 0,
+      "used_margin": "0.0000000000",
+      "provisioned": true,
+      "created_at": "2026-11-28T03:38:41.604349+08:00"
     }
   ]
 }
@@ -206,14 +261,17 @@ accounts first is `docs/TODO.md`, not this release.
 `?include_deleted=true`. There is no pagination: one user has a handful of accounts,
 and the list is not a history.
 
-Money is a decimal string with `fxts_trading`'s 10 fixed decimals, never a number.
-`balance` and `quota` are what trading holds — quota is what the account may still
-commit, its balance minus the margin still locked — while `open_orders` and
-`used_margin` are aggregated over that account's open positions. When all four are
-`null` and `provisioned` is `false`, the gateway owns the binding but `fxts_trading`
-has not created the account yet — the binding was written and the `CREATE_ACCOUNT`
-command has not been applied, or trading refused it. The account still appears,
-because the binding and the alias belong to the caller either way.
+Money is a decimal string at the contract's fixed 10 decimals
+(`fxts_common/docs/adr/0005`), never a number. `balance` and `quota` are what trading
+holds — quota is what the account may still commit, its balance minus the margin still
+locked — while `open_orders` and `used_margin` are aggregated over that account's open
+positions, and an account with nothing open reports `0` and `"0.0000000000"`: trading
+publishes orders rather than aggregates, so there is no aggregate row to be missing, and
+zero margin is the true statement (`docs/adr/0017`). When all four are `null` and
+`provisioned` is `false`, the gateway owns the binding but `fxts_trading` has not created
+the account yet — the binding was written and the `CREATE_ACCOUNT` command has not been
+applied, or trading refused it. The account still appears, because the binding and the
+alias belong to the caller either way.
 
 `GET /accounts` reads trading's database on every request. If that read fails the
 answer is `503 trading_unavailable`; it is never a partial list.
@@ -239,33 +297,37 @@ status, or touch its money (`docs/adr/0002`), and there is no `POST /accounts` a
 
 ### GET /orders
 
-`orders:read`. One page of the caller's order history, newest first, oldest page last:
+`orders:read`. One page of the caller's order history, newest first, oldest page last.
+Verbatim from a live run on 2026-11-28 — one entry on a page of `limit=1`, so there is a
+cursor, and a closed order whose close arrived in the same entry:
 
 ```json
 {
   "items": [
     {
-      "order_id": "01a202c0-3f7d-7a11-8b42-1c7d9a55e0f3",
-      "account_id": "01a202ba-db7d-7422-9a48-72b9239f4ee4",
-      "symbol": "EURUSD",
+      "order_id": "01a21e8e-8fae-7939-b5d1-b1742084c847",
+      "account_id": "01a21e84-6044-704b-9808-72fb4949b1af",
+      "symbol": "GBPUSD",
       "side": "buy",
       "amount": 1000,
       "status": "closed",
-      "open_price": "1.0845000000",
-      "margin": "108.4500000000",
-      "created_at": "2026-11-22T10:05:02Z",
+      "open_price": "1.6088600000",
+      "margin": "160.8860000000",
+      "created_at": "2026-11-27T19:49:49.102693468Z",
       "close": {
-        "close_id": "01a202d8-91aa-7e03-92c1-4b0f6e2c88d1",
+        "close_id": "01a21e8e-c8ef-7d66-b6fa-3f62ba356ceb",
         "source": "GATEWAY_USER",
-        "close_price": "1.0872000000",
-        "balance_change": "2.7000000000",
-        "created_at": "2026-11-22T11:00:00Z"
+        "close_price": "1.6153700000",
+        "balance_change": "6.5100000000",
+        "created_at": "2026-11-27T19:50:03.759941703Z"
       }
     }
   ],
-  "next_cursor": "MTc5NTM0MTkwMjAwMDAwMDAwMDowMWEyMDJjMC0zZjdkLTdhMTEtOGI0Mi0xYzdkOWE1NWUwZjM"
+  "next_cursor": "MTc5NTgwODk4OTEwMjY5MzQ2ODowMWEyMWU4ZS04ZmFlLTc5MzktYjVkMS1iMTc0MjA4NGM4NDc"
 }
 ```
+
+The last page answers `"next_cursor": null` rather than leaving the field out.
 
 `status` is `open` or `closed` — an order the gateway published that trading has not
 applied yet has no row here, because there is nothing to report about it. `close` is
@@ -322,9 +384,9 @@ Each action accepts exactly its own fields. A `place` that carries `order_id`, o
 `close` that carries `symbol`, `side` or `amount`, is `422 validation_failed` naming
 the field: quietly ignoring a field would leave the caller believing a request the
 gateway did not make. `symbol` is 6 to 9 uppercase letters, `side` is `buy` or `sell`,
-and `amount` is a positive integer no larger than 1000000000 — `fxts_trading`'s rules,
-checked before the command is published so a bad order fails with a message instead of
-landing in a dead-letter queue.
+and `amount` is a positive integer no larger than 1000000000 — the contract's rules
+(`fxts_common/wire`, `fxts_common/docs/adr/0005`), checked before the command is published so a
+bad order fails with a message instead of landing in a dead-letter queue.
 
 `account_id` must be the caller's own, and for a close `order_id` must be an order on
 that account. Both answer `404` — `account_not_found` and `order_not_found` — for
@@ -339,6 +401,7 @@ What leaves the gateway is one command envelope, published to `TOPIC_ORDERS` key
 
 ```json
 {
+  "schema_version": 1,
   "command_id": "01a202e1-…",
   "command_type": "PLACE_ORDER",
   "source": "GATEWAY_USER",
@@ -357,8 +420,10 @@ What leaves the gateway is one command envelope, published to `TOPIC_ORDERS` key
 `command_id` is a fresh UUIDv7 per publish attempt, is never stored, and is never sent
 to the caller. The message key is `account_id`, which is what keeps one account's
 commands in order on one partition — the same rule `fxts_trading`'s consumers rely on.
-A close sends the same envelope with `command_type: "CLOSE_ORDER"` and a payload of
-`user_id`, `account_id`, `close_id` and `order_id`, where `close_id` is minted here.
+The envelope itself is the shared module's type rather than a shape this service
+declares (`fxts_common/wire`, `fxts_common/docs/adr/0004`). A close sends the same
+envelope with `command_type: "CLOSE_ORDER"` and a payload of `user_id`, `account_id`,
+`close_id` and `order_id`, where `close_id` is minted here.
 
 `timestamp` is nanoseconds on this host's clock, and `fxts_trading` refuses a command
 older than `CMD_MAX_AGE` (30s) or stamped more than `CMD_MAX_SKEW` (5s) ahead, so a
@@ -382,7 +447,7 @@ and nowhere else. There is no token in a query parameter, because a URL lands in
 access logs, and no first-frame handshake, because a stream that has not been
 authenticated has already been opened. A browser's `WebSocket` cannot set that header, so
 these two endpoints are for services and clients that control their own request headers —
-not for pages (`docs/AUTH.md`, `docs/adr/0007`).
+not for pages (`docs/AUTH.md`, `docs/adr/0008`).
 
 A refusal before the upgrade is the same JSON envelope as every other endpoint: an
 upgrade that is refused answers a status, not a `101` that then streams nothing. Once the
@@ -417,9 +482,13 @@ Every frame names itself, so a caller never has to remember which endpoint it op
 
 Timestamps are RFC 3339 with nanoseconds, in UTC. Money — `order_quote`, `margin`,
 `close_quote`, `balance_change`, `margin_returned`, `balance_after`, `quota_after`,
-`ask`, `bid` — is a JSON **string**, with the decimals exactly as the producer wrote them.
-A JSON float would re-round them, and this API never does that to money
-(`docs/adr/0006`).
+`ask`, `bid` — is a JSON **string**, never a number: a JSON float would re-round it, and
+this API never does that to money (`fxts_common/docs/adr/0005`). The two stream
+spellings differ on purpose. A trade event's money is this edge's rendering of the exact
+decimal the contract's parser produced, at the contract's fixed 10 decimals, so a
+producer that wrote `1.23` crosses as `"1.2300000000"`. A quote's `ask` and `bid` keep
+the producer's own text instead, so `1.0840` crosses as `"1.0840"` rather than as this
+gateway's rounding of a price it did not set (`docs/adr/0012`).
 
 ### GET /ws/trades
 
@@ -435,31 +504,39 @@ the honest answer about a user with nothing of theirs in the topic, not an error
 Only order commands are streamed — `place_order`, `close_order`, `force_close`. An account
 command is not a trade, and `GET /accounts` is already the answer about an account.
 
+Three frames from a live run on 2026-11-28, with `fxts_trading`'s `cmd/loadgen` producing
+quotes: one place that took effect, the close of that same order, and a place trading
+refused. Long ids are shortened with `…`; nothing else is edited:
+
 ```json
-{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "place_order",
- "timestamp": "2026-11-27T05:00:25.39970822Z", "status": "ok",
- "data": {"order_id": "01a21b60-…", "symbol": "EURUSD", "side": "buy", "amount": 1000,
-          "order_quote": "1.2002400000", "margin": "120.0240000000"}}
+{"type": "trade_event", "account_id": "01a21e84-…", "command_type": "place_order",
+ "timestamp": "2026-11-27T19:40:07.949790401Z", "status": "ok",
+ "data": {"order_id": "01a21e85-ac10-…", "symbol": "EURUSD", "side": "buy", "amount": 1000,
+          "order_quote": "2.5934600000", "margin": "259.3460000000"}}
 ```
 
 A close carries the money that came back, and `balance_after` and `quota_after` only when
 trading read them. `close_id` is the close's own id, not the order's:
 
 ```json
-{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "close_order",
- "timestamp": "2026-11-27T05:00:30.492495816Z", "status": "ok",
- "data": {"close_id": "01a21b60-5f87-…", "order_id": "01a21b60-579a-…", "symbol": "EURUSD",
-          "close_quote": "1.2002400000", "balance_change": "0.0000000000",
-          "margin_returned": "120.0240000000", "balance_after": "1000000.0000000000",
-          "quota_after": "999759.9520000000"}}
+{"type": "trade_event", "account_id": "01a21e84-…", "command_type": "close_order",
+ "timestamp": "2026-11-27T19:40:13.309674497Z", "status": "ok",
+ "data": {"close_id": "01a21e85-bfcb-…", "order_id": "01a21e85-ac10-…", "symbol": "EURUSD",
+          "close_quote": "2.5968300000", "balance_change": "3.3700000000",
+          "margin_returned": "259.3460000000", "balance_after": "1000003.3700000000",
+          "quota_after": "1000003.3700000000"}}
 ```
 
 ```json
-{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "place_order",
- "timestamp": "2026-11-27T05:23:07.152920388Z", "status": "rejected",
- "error_code": "insufficient_quota",
- "error": "INSUFFICIENT_QUOTA: quota 999759.952 below the 120024000 account 01a21b5e-… needs for this batch"}
+{"type": "trade_event", "account_id": "01a21e84-…", "command_type": "place_order",
+ "timestamp": "2026-11-27T19:39:21.590135474Z", "status": "rejected",
+ "error_code": "quote_stale",
+ "error": "QUOTE_STALE: quote for EURUSD is 7m46.053s old"}
 ```
+
+That last one is what a producer that stopped publishing looks like from a socket: trading
+answers with the quote it no longer trusts, and the refusal is a frame rather than a
+`503` on the request that published the command (`docs/adr/0003`).
 
 `status` is `ok`, `rejected` or `failed`:
 
@@ -470,7 +547,7 @@ trading read them. `close_id` is the close's own id, not the order's:
 | `failed`   | trading could not process it; `error` is fixed text, `error_code` names the cause |
 
 `error_code` is present whenever trading gave one, lowercased into this API's spelling
-(`INSUFFICIENT_QUOTA` becomes `insufficient_quota`). A rejection's `error` is trading's own
+(`QUOTE_STALE` becomes `quote_stale`, as above). A rejection's `error` is trading's own
 sentence, passed through unchanged — which means it repeats the uppercase code inside the
 prose, because that sentence is a message rather than an enum. A failure's `error` is the
 fixed `"the order could not be processed"`, because what trading returns there is a database
@@ -508,20 +585,23 @@ can point at a market.
 Every connection receives every batch — the same rule as `fxts_trading`'s own quote
 consumer, where one instance's batch is not another's to skip (`docs/adr/0007`).
 
-Two entries from each, verbatim from a local run where `fxts_trading`'s `cmd/loadgen` was
-publishing eight symbols:
+Two frames from a local run on 2026-11-28 where `fxts_trading`'s `cmd/loadgen` was publishing
+eight symbols; long entries are cut short and nothing else is edited:
 
 ```json
 {"type": "quote_snapshot", "quotes": [
-  {"symbol": "AUDUSD", "ask": "2.20739", "bid": "2.20651", "timestamp": "2026-11-27T05:01:18.347612515Z"},
-  {"symbol": "EURUSD", "ask": "1.20024", "bid": "1.19976", "timestamp": "2026-11-27T05:01:18.347612515Z"}]}
+  {"symbol": "AUDUSD", "ask": "2.7417700000", "bid": "2.7406700000", "timestamp": "2026-11-27T19:31:26.936851232Z"},
+  {"symbol": "EURUSD", "ask": "1.3565600000", "bid": "1.3560100000", "timestamp": "2026-11-27T19:31:26.936851232Z"}, …]}
 ```
 
 ```json
-{"type": "quote_batch", "timestamp": "2026-11-27T05:01:18.546623688Z", "quotes": [
-  {"symbol": "EURUSD", "ask": "1.20024", "bid": "1.19976"},
-  {"symbol": "GBPUSD", "ask": "2.23879", "bid": "2.23789"}]}
+{"type": "quote_batch", "timestamp": "2026-11-27T19:31:27.13600567Z", "quotes": [
+  {"symbol": "EURUSD", "ask": "1.3567100000", "bid": "1.3561700000"},
+  {"symbol": "GBPUSD", "ask": "2.1463700000", "bid": "2.1455100000"}, …]}
 ```
+
+The prices are ten decimals because that is what the producer sent and this edge forwards its
+text rather than its own rendering (`docs/adr/0012`).
 
 The snapshot is the first frame, and it is what saves a caller from waiting a whole batch
 interval to learn the current price. Each entry carries its own timestamp, because the
@@ -532,11 +612,18 @@ an outage gets the symbols the next batch will price, not a week of prices it mi
 mistake for the market. An empty `quotes` array is therefore a normal first frame —
 nothing in `fxts_trading` publishes `fx.quotes` except its own `cmd/loadgen`.
 
-A batch is broadcast as it arrived, after the same drops `fxts_trading` makes: a symbol
-that is not 6 to 9 uppercase letters, a price that is not a positive decimal, a symbol
-named twice in one batch keeping its first entry. A batch stamped more than
-`WS_QUOTE_MAX_SKEW` (default 5s) ahead of this process is neither broadcast nor kept — that
-is a producer's clock being wrong, not a price.
+A batch is broadcast as it arrived, after the checks the shared contract makes before it
+reaches this process: a symbol that is not 6 to 9 uppercase letters is dropped, as is a price
+that is not a positive decimal — spelled as JSON text or as a number, both accepted, with
+`null` refused rather than read as zero (`fxts_common/wire`). A batch with no usable quote left
+in it is refused outright rather than broadcast as an empty snapshot: a producer that renamed a
+field looks like a broken producer, not like a market that went quiet
+(`fxts_common/docs/adr/0005`). A symbol named twice in one batch keeps its first entry, which
+is this edge's own rule rather than the contract's, because a contract that deduped silently
+would hide a producer quoting one symbol twice (`docs/adr/0012`). A batch stamped more than
+`WS_QUOTE_MAX_SKEW` (default 5s) ahead of this process is neither broadcast nor kept — that is
+a producer's clock being wrong, not a price. Each of those refusals is one `WARN` and one
+`fxts_gateway_messages_refused_total{topic="fx.quotes"}` (`docs/adr/0013`).
 
 Nothing here is a source of truth. The snapshot is a broadcast buffer that is allowed to be
 wrong for as long as the next batch takes to arrive; the record of what a price was stays
@@ -563,9 +650,10 @@ unknown `type` values keeps working when a fourth one is added.
 
 ### From trading's wire to this API
 
-The topics are `fxts_trading`'s dialect — uppercase enums, nanoseconds, money as strings,
-`schema_version`, `command_id`, `source`. This API is not that dialect, and the translation
-happens here rather than asking every caller to do it (`docs/adr/0006`, `docs/adr/0008`):
+The topics are the contract's dialect — uppercase enums, nanoseconds, money as strings,
+`schema_version`, `command_id`, `source` (`fxts_common/docs/MESSAGES.md`). This API is not that
+dialect, and the translation happens here rather than asking every caller to do it
+(`docs/adr/0006`, `docs/adr/0012`):
 
 | On `fx.trades`          | In a `trade_event` frame                                     |
 | ----------------------- | ------------------------------------------------------------- |
@@ -579,10 +667,17 @@ happens here rather than asking every caller to do it (`docs/adr/0006`, `docs/ad
 | `source`, `schema_version` | absent — another service's provenance and version claim    |
 | `data` field names      | unchanged: `order_id`, `close_id`, `order_quote`, `margin`, … |
 
-`fx.quotes` prices cross as strings taken from the message's own text, never parsed as a
-float, so `1.0840` arrives as `"1.0840"` and not `1.084`. `schema_version` is read rather
-than checked: a gateway that refused a newer version would stop streaming the moment
-trading added one.
+`fx.quotes` prices cross as strings taken from the message's own text, never parsed as a float,
+so `1.0840` arrives as `"1.0840"` and not `1.084`.
+
+What refuses a message is decided in two places. The contract does the structural part — JSON,
+a `schema_version` this family has not reached, a `command_type` or `status` it has never heard
+of, an id that is not a uuid — and it refuses outright rather than guessing at a newer shape
+(`fxts_common/docs/adr/0004`). This edge adds the two things only a stream has to know: that an
+account command is not a trade, and that an event naming no account has no connection to be
+sent to (`docs/adr/0012`). Every refusal is one `WARN` and one counted message, never a closed
+socket — `docs/DEPLOY.md`, "Consuming the two live streams", has both lines and what their
+counts mean.
 
 ## Errors
 

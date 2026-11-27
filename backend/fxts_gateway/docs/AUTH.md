@@ -263,19 +263,24 @@ a topic after accepting the order.
 | `ADMIN_PASSWORD`       | no       | none      | startup seed only                                 |
 | `LOG_LEVEL`            | no       | `info`    | `debug`, `info`, `warn`, `error`                  |
 
-`config.Load` reads these plus the trading and message-queue variables —
+`config.Load` reads these plus the trading and platform variables —
 `TRADING_DATABASE_URL` (required, the read-only DSN), `TRADING_DB_MAX_CONNS`
-(default 5), `MQ_KIND`, `KAFKA_BROKERS`, `PULSAR_URL`, `TOPIC_ORDERS`,
-`TOPIC_ACCOUNTS`, `TOPIC_TRADES`, `TOPIC_QUOTES`, `ORDER_RATE_PER_USER_PER_SEC`
-(default 5), and the stream knobs `INSTANCE_ID`, `GROUP_TRADES`, `GROUP_QUOTES`,
+(default 5), `MQ_KIND`, `KAFKA_BROKERS`, `PULSAR_URL`, `PULSAR_ADMIN_URL`,
+`DEBUG_PORT` (default `8084`), `TOPIC_ORDERS`, `TOPIC_ACCOUNTS`, `TOPIC_TRADES`,
+`TOPIC_QUOTES`, `ORDER_RATE_PER_USER_PER_SEC` (default 5), and the stream knobs
+`INSTANCE_ID`, `GROUP_TRADES`, `GROUP_QUOTES`,
 `WS_MAX_CONNECTIONS`, `WS_TRADES_MAX_PER_USER`, `WS_SEND_QUEUE_MAX`,
 `WS_PING_INTERVAL`, `WS_QUOTE_MAX_AGE` and `WS_QUOTE_MAX_SKEW`. `.env.example`
 documents each one, `docs/DATABASE.md` explains the read pool, and `docs/DEPLOY.md`
-explains what the broker owes the two consumer groups. `MQ_KIND` and the topics are
-not checked by `Load`, because the auth and account endpoints work without a broker:
-the two processes that publish call `config.RequireMQ`, and `cmd/server` additionally
-requires `TOPIC_ORDERS`, `TOPIC_TRADES` and `TOPIC_QUOTES` while `cmd/accountctl`
-requires `TOPIC_ACCOUNTS`. Any of those missing stops the process at startup.
+explains what the broker owes the two consumer groups. `Load` reads the broker block
+without requiring it, then both binaries call `config.RequireMQ` before they can
+answer anything — a gateway that cannot publish would answer `POST /orders` with
+`503` forever, which is worse than not running (`docs/adr/0010`). The four topic names
+default to the contract's, so a deployment that names nothing publishes and streams
+what `fxts_trading` already uses; the gate then asks the broker whether each name this
+process touches exists — `TOPIC_ORDERS`, `TOPIC_TRADES` and `TOPIC_QUOTES` for
+`cmd/server`, `TOPIC_ACCOUNTS` for `cmd/accountctl` — and a missing one stops the
+process at startup, as does naming `MQ_KIND` without the endpoints that kind needs.
 
 The two keys have no fallback on purpose. A default secret committed to a
 repository is a secret in the repository, and anyone who can read the source
@@ -294,8 +299,8 @@ invalidates every issued token, and the old one must stay available until the
 `"***"` before anything is written. Tokens are only ever logged as a user id.
 Multipart bodies are skipped entirely.
 
-A published command logs one `info` line with `command_id`, `user_id`,
-`account_id` and `order_id`. None of those are secrets and none are credentials,
-and they are the whole record of a publish: `command_id` is never stored, so this
-line is what a maintainer has when an order never appeared in trading
-(`docs/adr/0003`, `docs/TODO.md`).
+A published command logs one `info` line with `topic`, `command_id`, `command_type`,
+`source`, `user_id` and `account_id`, plus `order_id` for the two order commands.
+None of those are secrets and none are credentials, and they are the whole record of
+a publish: `command_id` is never stored, so this line is what a maintainer has when an
+order never appeared in trading (`docs/adr/0003`, `docs/TODO.md`).
