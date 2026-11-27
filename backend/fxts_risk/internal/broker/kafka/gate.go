@@ -11,10 +11,15 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+
+	"fxts_risk/internal/broker"
 )
 
 // Gate checks that the broker is reachable and that every topic this service
-// needs already exists, and returns an error naming what is missing.
+// needs already exists, and returns an error naming what is missing. When they
+// all exist it returns them as the set a Producer or Consumer may use
+// (broker.Topics), which is what makes those refuse a name nobody created instead
+// of asking the broker for one.
 //
 // It runs once at startup and nothing else. A risk engine that starts without a
 // price feed or without somewhere to send a close is a process that looks healthy
@@ -24,18 +29,18 @@ import (
 // Partition counts are deliberately not checked. The topics are trading's to
 // create and the contract says what they carry, not how they are spread; a
 // partition count that changed would make this gate fail on a correct cluster.
-func Gate(ctx context.Context, brokers []string, topics []string) error {
+func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topics, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequestTimeoutOverhead(10*time.Second),
 	)
 	if err != nil {
-		return fmt.Errorf("kafka: connect: %w", err)
+		return nil, fmt.Errorf("kafka: connect: %w", err)
 	}
 	defer client.Close()
 
 	if err := client.Ping(ctx); err != nil {
-		return fmt.Errorf("kafka: broker unreachable at %s: %w", strings.Join(brokers, ","), err)
+		return nil, fmt.Errorf("kafka: broker unreachable at %s: %w", strings.Join(brokers, ","), err)
 	}
 
 	req := kmsg.NewMetadataRequest()
@@ -47,11 +52,11 @@ func Gate(ctx context.Context, brokers []string, topics []string) error {
 	}
 	resp, err := client.Request(ctx, &req)
 	if err != nil {
-		return fmt.Errorf("kafka: topic metadata: %w", err)
+		return nil, fmt.Errorf("kafka: topic metadata: %w", err)
 	}
 	mr, ok := resp.(*kmsg.MetadataResponse)
 	if !ok {
-		return errors.New("kafka: unexpected metadata response")
+		return nil, errors.New("kafka: unexpected metadata response")
 	}
 
 	byName := make(map[string]int16, len(mr.Topics))
@@ -74,9 +79,9 @@ func Gate(ctx context.Context, brokers []string, topics []string) error {
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return fmt.Errorf("kafka: topics do not exist: %s — they are created by fxts_trading's compose, and auto-creation is off so this service cannot conjure them", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by fxts_trading's compose before this service starts, and nothing here creates them", strings.Join(missing, ", "))
 	}
-	return nil
+	return broker.NewTopics(topics...), nil
 }
 
 // codeName renders a Kafka protocol error code as its name. kerr holds the whole

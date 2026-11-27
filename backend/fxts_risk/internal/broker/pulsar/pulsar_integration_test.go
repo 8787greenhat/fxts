@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,10 +106,14 @@ func subscription(t *testing.T, kind, adminURL, topic string) string {
 // default interval would only add admin traffic nobody is asserting on.
 func subscribeForTest(t *testing.T, url, adminURL, topic, sub string, keyShared, fromEarliest bool) *Consumer {
 	t.Helper()
+	// Every test that calls this has already gated topic, so the set it subscribes
+	// with is the one the broker confirmed; nothing here can subscribe a name the
+	// test did not check.
 	c, err := NewConsumer(ConsumerOptions{
 		URL:          url,
 		AdminURL:     adminURL,
 		Topic:        topic,
+		Verified:     broker.NewTopics(topic),
 		Subscription: sub,
 		KeyShared:    keyShared,
 		FromEarliest: fromEarliest,
@@ -131,6 +139,16 @@ func dropSubscription(t *testing.T, adminURL, topic, sub string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	require.NoError(t, DropSubscription(ctx, adminURL, topic, sub))
+}
+
+// requireGate is the startup gate with its assertion folded in: a test that needs a
+// topic has already said so, and what comes back is the set it may use — the same
+// hand-off cmd/riskd makes between Gate and its producers and consumers.
+func requireGate(t *testing.T, ctx context.Context, adminURL string, topics ...string) *broker.Topics {
+	t.Helper()
+	verified, err := Gate(ctx, adminURL, topics)
+	require.NoError(t, err)
+	return verified
 }
 
 // wireCommand is a published command as it arrives, read here rather than through
@@ -161,14 +179,14 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, adminURL, []string{topic}))
+	verified := requireGate(t, ctx, adminURL, topic)
 
 	accountID := uuid.NewV7()
 	orderID := uuid.NewV7()
 	closeID := uuid.NewV7()
 	commandID := uuid.NewV7()
 
-	prod, err := NewProducer(url)
+	prod, err := NewProducer(url, verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 
@@ -388,7 +406,9 @@ func idOf(m broker.Message) string {
 func publishDeltas(t *testing.T, ctx context.Context, url, topic, run string, keys []uuid.UUID, n int) {
 	t.Helper()
 
-	prod, err := NewProducer(url)
+	// The topic was gated by the test that calls this, which is what a producer is
+	// built from in a running process.
+	prod, err := NewProducer(url, broker.NewTopics(topic))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 
@@ -417,7 +437,7 @@ func TestAnAcknowledgedMessageIsNotDeliveredAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, adminURL, []string{topic}))
+	requireGate(t, ctx, adminURL, topic)
 	sub := subscription(t, "resume", adminURL, topic)
 	run := uuid.NewV7().String()
 	keys := []uuid.UUID{uuid.NewV7(), uuid.NewV7()}
@@ -482,7 +502,7 @@ func TestANackedMessageComesBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, adminURL, []string{topic}))
+	requireGate(t, ctx, adminURL, topic)
 
 	sub := subscription(t, "nack", adminURL, topic)
 	cons := subscribeForTest(t, url, adminURL, topic, sub, true, false)
@@ -540,7 +560,7 @@ func TestKeySharedRoutesOneAccountToOneConsumer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, adminURL, []string{topic}))
+	requireGate(t, ctx, adminURL, topic)
 
 	sub := subscription(t, "key-shared", adminURL, topic)
 	run := uuid.NewV7().String()
@@ -595,7 +615,7 @@ func TestLagIsTheBacklogTheBrokerReports(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, adminURL, []string{topic}))
+	requireGate(t, ctx, adminURL, topic)
 
 	sub := subscription(t, "lag", adminURL, topic)
 	cons := subscribeForTest(t, url, adminURL, topic, sub, true, false)
@@ -675,4 +695,80 @@ func waitClosed(t *testing.T, done chan struct{}) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the consumer did not stop within 10s of its context being cancelled")
 	}
+}
+
+// Nothing in this service creates a topic. On Pulsar that is not a thing a client
+// can decline: pulsar-client-go v0.21.0 has no option for it, and a namespace whose
+// policy allows auto-creation answers a producer or a subscribe for a missing topic
+// by creating one — measured against this broker, where both created a topic and
+// neither reported an error. So the rule is this process refusing to ask, and it is
+// measured here: the gate refuses a name nobody created, what the gate verified
+// refuses it too without reaching the broker, and the namespace has the topics it had
+// before and no more.
+func TestNothingHereCreatesATopic(t *testing.T) {
+	url, adminURL := integrationPulsar(t)
+	topic := integrationTopic(t, "TOPIC_ORDERS", defaultOrders)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	name, err := ParseTopic(topic)
+	require.NoError(t, err)
+
+	// A name unique to this run, so "it is not there afterwards" cannot be a
+	// leftover of somebody else's run.
+	missing := "fx-risk-does-not-create-" + uuid.NewV7().String()
+
+	before := topicsIn(t, ctx, adminURL, name.Tenant, name.Namespace)
+	require.NotContains(t, strings.Join(before, "\n"), missing,
+		"the probe topic is not there to begin with")
+
+	verified := requireGate(t, ctx, adminURL, topic)
+
+	_, err = Gate(ctx, adminURL, []string{missing})
+	require.ErrorContains(t, err, missing,
+		"a topic nobody created is a fatal startup error, not a topic this service makes")
+
+	prod, err := NewProducer(url, verified)
+	require.NoError(t, err)
+	err = prod.Produce(ctx, []broker.Message{{Topic: missing, Key: "k", Value: []byte("close")}})
+	require.NoError(t, prod.Close())
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+
+	_, err = NewConsumer(ConsumerOptions{
+		URL:          url,
+		AdminURL:     adminURL,
+		Topic:        missing,
+		Verified:     verified,
+		Subscription: "fxts-risk-no-create-" + uuid.NewV7().String(),
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+
+	after := topicsIn(t, ctx, adminURL, name.Tenant, name.Namespace)
+	require.NotContains(t, strings.Join(after, "\n"), missing,
+		"neither the topic nor a partition of it was made, by the gate or the producer or the subscribe")
+	for _, existing := range before {
+		require.Contains(t, after, existing, "what existed before is still there")
+	}
+}
+
+// topicsIn is the broker's own list of topic names in a namespace, which is what
+// "nothing was created" has to be measured against. Pulsar 5.0.1 lists them at the
+// persistent-topic path — `topics` and `topics-list` answer 404 on this broker — and
+// lists a partitioned topic as its partitions, which is why the assertion above
+// searches the joined list for a name rather than comparing one entry per topic.
+func topicsIn(t *testing.T, ctx context.Context, adminURL, tenant, namespace string) []string {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		adminURL+"/admin/v2/persistent/"+url.PathEscape(tenant)+"/"+url.PathEscape(namespace), nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var names []string
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&names))
+	sort.Strings(names)
+	return names
 }

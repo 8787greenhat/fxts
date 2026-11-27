@@ -93,8 +93,18 @@ func (g *gateServer) markDeleted(topic string) {
 func TestGatePassesWhenEveryTopicExists(t *testing.T) {
 	g := newGateServer(t, "fx.orders", "fx.quotes", "fx.trades")
 
-	require.NoError(t, Gate(context.Background(), g.url(),
-		[]string{"fx.orders", "fx.quotes", "fx.trades"}))
+	verified, err := Gate(context.Background(), g.url(),
+		[]string{"fx.orders", "fx.quotes", "fx.trades"})
+	require.NoError(t, err)
+	// The set is what a Producer or Consumer is built with, so what the gate
+	// checked is what those are allowed to use: both spellings of a name are in it,
+	// because the names come from config and adapters may be handed either.
+	for _, name := range []string{"fx.orders", "fx.quotes", "fx.trades",
+		"persistent://public/default/fx.orders", "persistent://public/default/fx.quotes",
+		"persistent://public/default/fx.trades"} {
+		require.True(t, verified.Has(name), name)
+	}
+	require.False(t, verified.Has("fx.unknown"), "a topic nobody created is not in the set")
 	require.Equal(t, []string{
 		"/admin/v2/brokers/health",
 		"/admin/v2/persistent/public/default/fx.orders/partitions",
@@ -110,7 +120,7 @@ func TestGateRefusesADeletedTopic(t *testing.T) {
 	g := newGateServer(t, "fx.orders", "fx.quotes", "fx.trades")
 	g.markDeleted("fx.quotes")
 
-	err := Gate(context.Background(), g.url(), []string{"fx.orders", "fx.quotes", "fx.trades"})
+	_, err := Gate(context.Background(), g.url(), []string{"fx.orders", "fx.quotes", "fx.trades"})
 	require.ErrorContains(t, err, "persistent://public/default/fx.quotes")
 	require.NotContains(t, err.Error(), "fx.orders")
 }
@@ -121,7 +131,7 @@ func TestGateRefusesADeletedTopic(t *testing.T) {
 func TestGateNamesEveryMissingTopic(t *testing.T) {
 	g := newGateServer(t, "fx.trades")
 
-	err := Gate(context.Background(), g.url(), []string{"fx.quotes", "fx.trades", "fx.orders"})
+	_, err := Gate(context.Background(), g.url(), []string{"fx.quotes", "fx.trades", "fx.orders"})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "persistent://public/default/fx.orders")
 	require.ErrorContains(t, err, "persistent://public/default/fx.quotes")
@@ -137,7 +147,7 @@ func TestGateRefusesAnUnreachableAdminWithoutNamingTopics(t *testing.T) {
 	g := newGateServer(t, "fx.orders")
 	g.unwell = true
 
-	err := Gate(context.Background(), g.url(), []string{"fx.orders"})
+	_, err := Gate(context.Background(), g.url(), []string{"fx.orders"})
 	require.ErrorContains(t, err, "Broker is not initialized")
 	require.NotContains(t, err.Error(), "fx.orders",
 		"an admin that cannot be asked is not evidence that a topic is missing")
@@ -149,7 +159,7 @@ func TestGateRefusesAnUnreachableAdminWithoutNamingTopics(t *testing.T) {
 func TestGateRefusesAnUnparseableTopicName(t *testing.T) {
 	g := newGateServer(t)
 
-	err := Gate(context.Background(), g.url(), []string{"non-persistent://public/default/fx.quotes"})
+	_, err := Gate(context.Background(), g.url(), []string{"non-persistent://public/default/fx.quotes"})
 	require.ErrorContains(t, err, "not a persistent topic")
 	require.Equal(t, []string{"/admin/v2/brokers/health"}, g.paths(),
 		"a typo is refused before the broker is asked about it")

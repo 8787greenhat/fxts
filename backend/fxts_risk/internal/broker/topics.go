@@ -1,0 +1,49 @@
+package broker
+
+import "errors"
+
+// ErrTopicNotVerified says a topic this service was asked to publish to or
+// subscribe was never confirmed to exist. It names the remedy because the person
+// reading it needs to know who creates topics: fxts_trading's one-shot, or an
+// operator — never this process.
+var ErrTopicNotVerified = errors.New("topic does not exist and this service does not create topics: create it before starting (docs/adr/0005)")
+
+// Topics is the set of names a Gate confirmed already exist on the broker.
+//
+// It is carried into a Producer because asking a broker for a topic is how topics
+// get created by accident, and neither transport lets this process decline on its
+// own. Kafka creates a topic when the broker has auto-creation switched on, which
+// is the cluster-wide setting a development broker runs with. Pulsar's Go client
+// offers no client-side option at all: `pulsar.ProducerOptions` in
+// pulsar-client-go v0.21.0 has no field for it, so the decision belongs to the
+// namespace's policy — and that policy also carries a topic type, so a topic
+// conjured here would be non-partitioned while fx.orders and fx.trades are
+// partitioned (docs/adr/0006). Refusing locally is the only way this service can
+// guarantee the rule rather than depend on the broker's config.
+//
+// The rule it enforces is the startup contract in docs/adr/0005: the topics exist
+// before this process starts, and a missing one is a fatal error rather than a
+// topic this service makes.
+type Topics struct {
+	names map[string]struct{}
+}
+
+// NewTopics is the set for names. A running process gets one back from Gate;
+// building one by hand is what a test does when there is no broker to ask.
+func NewTopics(names ...string) *Topics {
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	return &Topics{names: set}
+}
+
+// Has reports whether name is in the set. A nil receiver knows nothing, which is
+// the state of a producer that was never gated: it publishes nothing anywhere.
+func (t *Topics) Has(name string) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.names[name]
+	return ok
+}

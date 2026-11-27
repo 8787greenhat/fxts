@@ -5,7 +5,9 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"fxts_risk/internal/broker"
 	"fxts_risk/internal/model"
@@ -83,14 +86,15 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, brokers, []string{topic}))
+	verified, err := Gate(ctx, brokers, []string{topic})
+	require.NoError(t, err)
 
 	accountID := uuid.NewV7()
 	orderID := uuid.NewV7()
 	closeID := uuid.NewV7()
 	commandID := uuid.NewV7()
 
-	prod, err := NewProducer(brokers)
+	prod, err := NewProducer(brokers, verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 
@@ -114,6 +118,7 @@ func TestForceCloseSurvivesTheBroker(t *testing.T) {
 		Brokers:      brokers,
 		Group:        "fxts-risk-close-roundtrip-" + commandID.String(),
 		Topics:       []string{topic},
+		Verified:     verified,
 		FromEarliest: true,
 		MaxPoll:      200,
 		QueueSize:    8,
@@ -182,22 +187,101 @@ func TestCommittedOffsetsAreResumed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	require.NoError(t, Gate(ctx, brokers, []string{topic}))
+	verified, err := Gate(ctx, brokers, []string{topic})
+	require.NoError(t, err)
 	group := "fxts-risk-offset-test-" + uuid.NewV7().String()
 
 	// Round one: read from the start and commit, the way the trade consumer does.
 	committed := newOffsets()
-	readOnce(t, ctx, brokers, group, topic, true, committed.add)
+	readOnce(t, ctx, brokers, verified, group, topic, true, committed.add)
 	require.NotEmpty(t, committed.all(), "the topic holds messages, or this test proves nothing")
 
 	// Round two: the same group joining again sees nothing it already committed.
 	// AtEnd is irrelevant here — a group with committed offsets resumes from them.
 	again := newOffsets()
-	readOnce(t, ctx, brokers, group, topic, false, again.add)
+	readOnce(t, ctx, brokers, verified, group, topic, false, again.add)
 
 	require.Empty(t, again.all(),
 		"a group that committed %d records across %d jobs must not be handed them again",
 		committed.count(), committed.jobs())
+}
+
+// Nothing in this service creates a topic. On Kafka that rule usually belongs to
+// the broker's auto-creation setting rather than to anything the client says, so it
+// is measured against a real cluster here: the gate refuses a name nobody created,
+// a producer built from what the gate verified refuses that name without asking the
+// broker for it, and the cluster has the topics it had before this service touched
+// it and no more.
+func TestNothingHereCreatesATopic(t *testing.T) {
+	brokers := integrationBrokers(t)
+	topic := integrationOrdersTopic(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// A name unique to this run, so "it is not there afterwards" cannot be a
+	// leftover of somebody else's run.
+	missing := "fxts-risk-does-not-create-" + uuid.NewV7().String()
+
+	before, err := topicNames(ctx, brokers)
+	require.NoError(t, err)
+	require.NotContains(t, before, missing, "the probe topic is not there to begin with")
+
+	verified, err := Gate(ctx, brokers, []string{topic})
+	require.NoError(t, err)
+
+	_, err = Gate(ctx, brokers, []string{missing})
+	require.ErrorContains(t, err, missing,
+		"a topic nobody created is a fatal startup error, not a topic this service makes")
+
+	prod, err := NewProducer(brokers, verified)
+	require.NoError(t, err)
+	err = prod.Produce(ctx, []broker.Message{{Topic: missing, Key: "k", Value: []byte("close")}})
+	require.NoError(t, prod.Close())
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+
+	_, err = NewConsumer(ConsumerOptions{
+		Brokers:  brokers,
+		Group:    "fxts-risk-no-create-" + uuid.NewV7().String(),
+		Topics:   []string{missing},
+		Verified: verified,
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+
+	after, err := topicNames(ctx, brokers)
+	require.NoError(t, err)
+	require.NotContains(t, after, missing,
+		"the broker was never asked for it, so nothing was created")
+	for _, name := range before {
+		require.Contains(t, after, name, "what existed before is still there")
+	}
+}
+
+// topicNames is the cluster's whole topic list, which is what "nothing was created"
+// has to be measured against.
+func topicNames(ctx context.Context, brokers []string) ([]string, error) {
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RequestTimeoutOverhead(10*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+
+	req := kmsg.NewMetadataRequest()
+	resp, err := client.Request(ctx, &req)
+	if err != nil {
+		return nil, err
+	}
+	mr, ok := resp.(*kmsg.MetadataResponse)
+	if !ok {
+		return nil, errors.New("kafka: unexpected metadata response")
+	}
+	var names []string
+	for _, t := range mr.Topics {
+		if t.Topic != nil && t.ErrorCode == 0 {
+			names = append(names, *t.Topic)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // offsets is what one round of readOnce collected. A consumer gives every partition
@@ -258,14 +342,15 @@ func offsetOf(m broker.Message) (int64, bool) {
 // readOnce joins a group for a few seconds and stops it, which is how a restart is
 // modelled: the process ends, the group's committed offsets are what the next one
 // starts from.
-func readOnce(t *testing.T, ctx context.Context, brokers []string, group, topic string,
-	fromEarliest bool, onJob func(broker.Job)) {
+func readOnce(t *testing.T, ctx context.Context, brokers []string, verified *broker.Topics,
+	group, topic string, fromEarliest bool, onJob func(broker.Job)) {
 	t.Helper()
 
 	cons, err := NewConsumer(ConsumerOptions{
 		Brokers:      brokers,
 		Group:        group,
 		Topics:       []string{topic},
+		Verified:     verified,
 		FromEarliest: fromEarliest,
 		MaxPoll:      50,
 		QueueSize:    4,

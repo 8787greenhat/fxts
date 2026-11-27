@@ -80,29 +80,32 @@ func (c *consumers) lag() map[string]int64 {
 }
 
 // brokerGate refuses to start without a broker that answers and three topics that
-// already exist (docs/adr/0005). Each transport asks in its own way, and both
-// decline to conjure a topic nobody created.
-func brokerGate(ctx context.Context, topics []string) error {
+// already exist (docs/adr/0005). Each transport asks in its own way, and neither
+// conjures a topic nobody created. What it returns is the set the producers and
+// consumers are built with, so nothing in this process can touch a name that was
+// not checked here.
+func brokerGate(ctx context.Context, topics []string) (*broker.Topics, error) {
 	switch config.BrokerKind {
 	case config.BrokerKafka:
 		return kafka.Gate(ctx, config.KafkaBrokers, topics)
 	case config.BrokerPulsar:
 		return pulsar.Gate(ctx, config.PulsarAdminURL, topics)
 	}
-	return fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
+	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.BrokerKind)
 }
 
-// newProducer connects the broker this process publishes FORCE_CLOSE to.
-func newProducer() (broker.Producer, error) {
+// newProducer connects the broker this process publishes FORCE_CLOSE to. It can
+// publish only to what the gate verified.
+func newProducer(verified *broker.Topics) (broker.Producer, error) {
 	switch config.BrokerKind {
 	case config.BrokerKafka:
-		p, err := kafka.NewProducer(config.KafkaBrokers)
+		p, err := kafka.NewProducer(config.KafkaBrokers, verified)
 		if err != nil {
 			return nil, fmt.Errorf("riskd: producer: %w", err)
 		}
 		return p, nil
 	case config.BrokerPulsar:
-		p, err := pulsar.NewProducer(config.PulsarURL)
+		p, err := pulsar.NewProducer(config.PulsarURL, verified)
 		if err != nil {
 			return nil, fmt.Errorf("riskd: producer: %w", err)
 		}
@@ -114,14 +117,16 @@ func newProducer() (broker.Producer, error) {
 // newConsumers builds the two subscriptions for the transport MQ_KIND names. The
 // two kinds differ in shape — a Kafka group of partitions versus a Pulsar
 // subscription of keys — and agree on the two facts that matter here: fx.quotes is
-// read whole by this instance, and fx.trades is read once.
-func newConsumers(engine *risk.Engine) (*consumers, error) {
+// read whole by this instance, and fx.trades is read once. Both subscribe only
+// what the gate verified.
+func newConsumers(engine *risk.Engine, verified *broker.Topics) (*consumers, error) {
 	switch config.BrokerKind {
 	case config.BrokerKafka:
 		quotes, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers: config.KafkaBrokers,
-			Group:   config.GroupQuotes,
-			Topics:  []string{config.TopicQuotes},
+			Brokers:  config.KafkaBrokers,
+			Group:    config.GroupQuotes,
+			Topics:   []string{config.TopicQuotes},
+			Verified: verified,
 			// Prices are absolute and last-wins makes a replay harmless, so reading
 			// the topic from the start means the first pass has prices rather than an
 			// empty cache and a book full of Unpriced accounts.
@@ -131,9 +136,10 @@ func newConsumers(engine *risk.Engine) (*consumers, error) {
 			return nil, fmt.Errorf("riskd: quote consumer: %w", err)
 		}
 		trades, err := kafka.NewConsumer(kafka.ConsumerOptions{
-			Brokers: config.KafkaBrokers,
-			Group:   config.GroupTrades,
-			Topics:  []string{config.TopicTrades},
+			Brokers:  config.KafkaBrokers,
+			Group:    config.GroupTrades,
+			Topics:   []string{config.TopicTrades},
+			Verified: verified,
 			// A replay of close deltas would credit the same balance twice against a
 			// snapshot that already contains those closes, so this group starts at the
 			// committed offset, or at the end when it has none.
@@ -153,6 +159,7 @@ func newConsumers(engine *risk.Engine) (*consumers, error) {
 			URL:      config.PulsarURL,
 			AdminURL: config.PulsarAdminURL,
 			Topic:    config.TopicQuotes,
+			Verified: verified,
 			// A subscription name only this instance uses is how broadcast works on
 			// Pulsar: the Go client has no Broadcast type, so every instance needs its
 			// own cursor over the whole topic.
@@ -167,6 +174,7 @@ func newConsumers(engine *risk.Engine) (*consumers, error) {
 			URL:          config.PulsarURL,
 			AdminURL:     config.PulsarAdminURL,
 			Topic:        config.TopicTrades,
+			Verified:     verified,
 			Subscription: config.GroupTrades,
 			// Key_Shared routes an account's events to one consumer, which is what
 			// keeps one account's deltas in the order trading wrote them.
@@ -202,7 +210,8 @@ func run() error {
 	defer stop()
 
 	topics := []string{config.TopicOrders, config.TopicQuotes, config.TopicTrades}
-	if err := brokerGate(ctx, topics); err != nil {
+	verified, err := brokerGate(ctx, topics)
+	if err != nil {
 		return err
 	}
 
@@ -219,7 +228,7 @@ func run() error {
 		return err
 	}
 
-	prod, err := newProducer()
+	prod, err := newProducer(verified)
 	if err != nil {
 		return err
 	}
@@ -258,7 +267,7 @@ func run() error {
 		TopicOrders:      config.TopicOrders,
 	}, view, cache, prod, db)
 
-	cons, err := newConsumers(engine)
+	cons, err := newConsumers(engine, verified)
 	if err != nil {
 		return err
 	}

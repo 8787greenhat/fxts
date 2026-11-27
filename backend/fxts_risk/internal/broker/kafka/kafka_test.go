@@ -112,10 +112,49 @@ func TestGateNamesTheBrokerItCouldNotReach(t *testing.T) {
 	addr := probe.Addr().String()
 	require.NoError(t, probe.Close())
 
-	err = Gate(context.Background(), []string{addr}, []string{"fx.quotes"})
+	_, err = Gate(context.Background(), []string{addr}, []string{"fx.quotes"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), addr, "the message has to say which address failed")
 	require.Contains(t, err.Error(), "broker unreachable")
+}
+
+// A producer only publishes to what the gate verified. A broker configured to
+// create topics on demand must not be able to answer this service's first send by
+// making a topic nobody created, so the refusal happens here rather than on the
+// wire — and a test with no broker to lie to proves it.
+func TestProducerRefusesATopicItDidNotVerify(t *testing.T) {
+	p, err := NewProducer([]string{"127.0.0.1:9092"}, broker.NewTopics("fx.orders"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, p.Close()) }()
+
+	err = p.Produce(context.Background(), []broker.Message{
+		{Topic: "fx.orders", Key: "a", Value: []byte("close")},
+		{Topic: "fx.quotes", Key: "b", Value: []byte("close")},
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified,
+		"the whole burst is refused, so a stopped-out account's closes are not half-sent")
+	require.ErrorContains(t, err, "fx.quotes")
+}
+
+// Building a producer without the gate's set is a wiring mistake, and it is
+// reported at construction rather than as a producer that refuses everything it
+// is later asked to send.
+func TestProducerNeedsTheVerifiedTopics(t *testing.T) {
+	_, err := NewProducer([]string{"127.0.0.1:9092"}, nil)
+	require.ErrorContains(t, err, "needs the topics Gate verified")
+}
+
+// Subscribing a group to a name nobody created is the other way a topic gets
+// made, and a broker with auto-creation on answers it by creating one.
+func TestConsumerRefusesATopicItDidNotVerify(t *testing.T) {
+	_, err := NewConsumer(ConsumerOptions{
+		Brokers:  []string{"127.0.0.1:9092"},
+		Group:    "fxts-risk-test-group",
+		Topics:   []string{"fx.trades"},
+		Verified: broker.NewTopics("fx.orders"),
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+	require.ErrorContains(t, err, "fx.trades")
 }
 
 // A Job's Commit is the service's decision, so the seam must hand the handler a
@@ -123,9 +162,10 @@ func TestGateNamesTheBrokerItCouldNotReach(t *testing.T) {
 // the service would silently never advance.
 func TestConsumerLagStartsEmpty(t *testing.T) {
 	c, err := NewConsumer(ConsumerOptions{
-		Brokers: []string{"127.0.0.1:9092"},
-		Group:   "fxts-risk-test-group",
-		Topics:  []string{"fx.trades"},
+		Brokers:  []string{"127.0.0.1:9092"},
+		Group:    "fxts-risk-test-group",
+		Topics:   []string{"fx.trades"},
+		Verified: broker.NewTopics("fx.trades"),
 	})
 	require.NoError(t, err)
 	require.NoError(t, c.Close())

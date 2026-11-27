@@ -51,14 +51,18 @@ type transport struct {
 	// kind is named in the failure messages, so a test that timed out says which
 	// broker it was waiting on.
 	kind string
-	gate func(ctx context.Context, topics []string) error
+
+	// gate is the startup gate, and what it returns is the set everything else in
+	// this run is built with — the same hand-off cmd/riskd makes, so the test cannot
+	// reach a topic the gate did not check.
+	gate func(ctx context.Context, topics []string) (*broker.Topics, error)
 
 	// newReader subscribes fx.trades under a throwaway name. On Kafka that is a group
 	// nothing else uses; on Pulsar it is a subscription of the same kind, and a
 	// subscription is the broker's, so the reader registers its own removal.
-	newReader func(ctx context.Context, topic, name string) (broker.Consumer, error)
+	newReader func(ctx context.Context, topic, name string, verified *broker.Topics) (broker.Consumer, error)
 
-	newProducer func() (broker.Producer, error)
+	newProducer func(verified *broker.Topics) (broker.Producer, error)
 }
 
 func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp transport) {
@@ -76,19 +80,22 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 		brokers := splitBrokers(envOr("KAFKA_BROKERS", defaultTestBrokers))
 		tp = transport{
 			kind: "kafka",
-			gate: func(ctx context.Context, topics []string) error {
+			gate: func(ctx context.Context, topics []string) (*broker.Topics, error) {
 				return kafka.Gate(ctx, brokers, topics)
 			},
-			newReader: func(_ context.Context, topic, name string) (broker.Consumer, error) {
+			newReader: func(_ context.Context, topic, name string, verified *broker.Topics) (broker.Consumer, error) {
 				return kafka.NewConsumer(kafka.ConsumerOptions{
 					Brokers:   brokers,
 					Group:     name,
 					Topics:    []string{topic},
+					Verified:  verified,
 					MaxPoll:   100,
 					QueueSize: 8,
 				})
 			},
-			newProducer: func() (broker.Producer, error) { return kafka.NewProducer(brokers) },
+			newProducer: func(verified *broker.Topics) (broker.Producer, error) {
+				return kafka.NewProducer(brokers, verified)
+			},
 		}
 
 	case "pulsar":
@@ -96,10 +103,10 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 		adminURL := envOr("PULSAR_ADMIN_URL", defaultTestPulsarAdmin)
 		tp = transport{
 			kind: "pulsar",
-			gate: func(ctx context.Context, topics []string) error {
+			gate: func(ctx context.Context, topics []string) (*broker.Topics, error) {
 				return pulsar.Gate(ctx, adminURL, topics)
 			},
-			newReader: func(_ context.Context, topic, name string) (broker.Consumer, error) {
+			newReader: func(_ context.Context, topic, name string, verified *broker.Topics) (broker.Consumer, error) {
 				// Registered before subscribing so it runs last: the broker refuses to
 				// delete a subscription while a consumer is connected to it, and the
 				// test's consumer is closed by a defer that runs before t.Cleanup. A
@@ -115,6 +122,7 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 					URL:          url,
 					AdminURL:     adminURL,
 					Topic:        topic,
+					Verified:     verified,
 					Subscription: name,
 					// Key_Shared, as the service's own trade subscription is, so the answer
 					// arrives in the order trading wrote it. Latest rather than from the
@@ -127,7 +135,9 @@ func requireStack(t *testing.T) (dbURL, tradesTopic, ordersTopic string, tp tran
 					LagInterval: time.Hour,
 				})
 			},
-			newProducer: func() (broker.Producer, error) { return pulsar.NewProducer(url) },
+			newProducer: func(verified *broker.Topics) (broker.Producer, error) {
+				return pulsar.NewProducer(url, verified)
+			},
 		}
 
 	default:
@@ -177,7 +187,8 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	require.NoError(t, tp.gate(ctx, []string{ordersTopic, tradesTopic}))
+	verified, err := tp.gate(ctx, []string{ordersTopic, tradesTopic})
+	require.NoError(t, err)
 
 	db, err := repo.Open(ctx, dbURL, 4)
 	require.NoError(t, err)
@@ -201,7 +212,7 @@ func TestForceCloseEndToEnd(t *testing.T) {
 	// A throwaway cursor, named for this run: this test is not the service's trade
 	// consumer, and on Pulsar a subscription name is the broker's, so a name reused
 	// across runs would inherit where an earlier run stopped.
-	cons, err := tp.newReader(ctx, tradesTopic, "fxts-risk-e2e-"+uuid.NewV7().String())
+	cons, err := tp.newReader(ctx, tradesTopic, "fxts-risk-e2e-"+uuid.NewV7().String(), verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cons.Close()) }()
 
@@ -235,7 +246,7 @@ func TestForceCloseEndToEnd(t *testing.T) {
 		CommandID: commandID, AccountID: target.AccountID, CloseID: closeID, OrderID: target.OrderID,
 	}.Marshal()
 
-	prod, err := tp.newProducer()
+	prod, err := tp.newProducer(verified)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, prod.Close()) }()
 

@@ -18,6 +18,8 @@ package kafka
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"hash/fnv"
 	"sync"
 	"time"
@@ -33,6 +35,11 @@ type ConsumerOptions struct {
 	Brokers []string
 	Group   string
 	Topics  []string
+	// Verified is the set of topics Gate confirmed exist. Subscribing to a name
+	// outside it is refused here: a broker configured to create topics on demand
+	// would answer a group that subscribes an unknown name by creating it, and
+	// this service is not the one that creates topics (broker.Topics).
+	Verified *broker.Topics
 	// FromEarliest replays the topic on first join, when the group has no
 	// committed offsets. Quotes want that: prices are absolute and last-wins
 	// makes a replay harmless. Events do not — a replay of close deltas would
@@ -155,6 +162,11 @@ func (w *partitionWorker) submit(job broker.Job, ctx context.Context) bool {
 }
 
 func NewConsumer(o ConsumerOptions) (*Consumer, error) {
+	for _, t := range o.Topics {
+		if !o.Verified.Has(t) {
+			return nil, fmt.Errorf("kafka: subscribe %s as group %s: %w", t, o.Group, broker.ErrTopicNotVerified)
+		}
+	}
 	if o.MaxPoll <= 0 {
 		o.MaxPoll = 200
 	}
@@ -401,15 +413,27 @@ func headers(r *kgo.Record) map[string]string {
 // re-send of the same decision.
 type Producer struct {
 	client *kgo.Client
+
+	// verified is the set of topics Gate confirmed exist. A message naming a topic
+	// outside it is refused before the broker is contacted, so this producer never
+	// asks for a topic — which is the only way the rule holds whatever the cluster
+	// is configured to do (broker.Topics).
+	verified *broker.Topics
 }
 
-// NewProducer connects a producer that cannot create topics.
+// NewProducer connects a producer that publishes only to the topics verified — the
+// ones Gate confirmed already exist (docs/adr/0005).
 //
-// Auto-creation stays off: trading turns it on only so its dead-letter topics can
-// appear on first use, and this service publishes no dead letters. A topic this
-// service publishes to that does not exist is a misconfiguration, and the honest
+// Refusing locally rather than relying on the cluster's auto-creation setting is
+// the difference between this service not creating topics and not being the one
+// that happens to create them: auto-creation is a broker-wide setting, trading
+// turns it on so its own dead-letter topics can appear on first use, and a topic
+// this service publishes to that does not exist is a misconfiguration whose honest
 // answer is an error, not a new empty topic nobody consumes.
-func NewProducer(brokers []string) (*Producer, error) {
+func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
+	if verified == nil {
+		return nil, errors.New("kafka: producer needs the topics Gate verified")
+	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ProduceRequestTimeout(10*time.Second),
@@ -427,16 +451,22 @@ func NewProducer(brokers []string) (*Producer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Producer{client: client}, nil
+	return &Producer{client: client, verified: verified}, nil
 }
 
 // Produce sends every message and waits for the broker to acknowledge them.
 //
 // The caller leaves the offsets uncommitted on a failure, so the same decision is
-// re-made from the same records: no internal retry means no half-sent burst.
+// re-made from the same records: no internal retry means no half-sent burst. A
+// message naming a topic Gate did not verify fails the whole burst before the
+// broker is contacted — sending part of a stopped-out account's closes to a topic
+// nobody created would be worse than sending none of them.
 func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
 	recs := make([]*kgo.Record, 0, len(msgs))
 	for _, m := range msgs {
+		if !p.verified.Has(m.Topic) {
+			return fmt.Errorf("kafka: produce %s: %w", m.Topic, broker.ErrTopicNotVerified)
+		}
 		r := &kgo.Record{Topic: m.Topic, Key: []byte(m.Key), Value: m.Value}
 		for k, v := range m.Headers {
 			r.Headers = append(r.Headers, kgo.RecordHeader{Key: k, Value: []byte(v)})

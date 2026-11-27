@@ -352,6 +352,22 @@ func TestNewConsumerRefusesWhatItCannotReport(t *testing.T) {
 	require.ErrorContains(t, err, "topic name is empty")
 }
 
+// Subscribing to a name nobody created is the other way this process could make a
+// topic: Pulsar answers a subscribe to a missing topic by creating it, with the
+// namespace's policy deciding its type. The refusal is before any connection, so a
+// misconfiguration is reported as itself rather than as a broker error.
+func TestNewConsumerRefusesATopicItDidNotVerify(t *testing.T) {
+	_, err := NewConsumer(ConsumerOptions{
+		URL:          "pulsar://127.0.0.1:6650",
+		AdminURL:     "http://127.0.0.1:8082",
+		Topic:        "fx.trades",
+		Verified:     broker.NewTopics("fx.orders"),
+		Subscription: "fxts-risk-trades",
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+	require.ErrorContains(t, err, "persistent://public/default/fx.trades")
+}
+
 // The wire's metadata is what the engine reasons with: the key is the account an
 // event belongs to when the payload omits it, and the publish time is what staleness
 // is measured against.
@@ -537,8 +553,13 @@ func (f *producerFactory) producer(topic string) *fakeProducer {
 }
 
 // testProducer builds a Producer that creates fakes instead of contacting a broker.
+// The topics it verifies are the ones these tests send to.
 func testProducer(factory *producerFactory) *Producer {
-	return &Producer{create: factory.create, byTopic: map[string]producerHandle{}}
+	return &Producer{
+		verified: broker.NewTopics("fx.orders", "fx.quotes"),
+		create:   factory.create,
+		byTopic:  map[string]producerHandle{},
+	}
 }
 
 // closeOn is a one-message burst. Every producer test needs a message that names a
@@ -570,6 +591,35 @@ func TestProducerKeepsOneProducerPerTopic(t *testing.T) {
 		"the key is what routes the command to the partition trading reads in order")
 	require.Equal(t, map[string]string{"schema": "order-command-v1"}, sent[0].Properties)
 	require.Equal(t, []byte(`{"kind":"FORCE_CLOSE"}`), sent[0].Payload)
+}
+
+// A broker creates a topic the moment a producer asks for one nobody created, and
+// pulsar-client-go offers no way to decline the offer, so the refusal has to be
+// here: a topic outside the set the gate verified never reaches the broker.
+func TestProducerRefusesATopicItDidNotVerify(t *testing.T) {
+	factory := newProducerFactory(nil)
+	p := testProducer(factory)
+
+	err := p.Produce(context.Background(), []broker.Message{
+		{Topic: "fx.orders", Value: []byte("close")},
+		{Topic: "fx.unknown", Value: []byte("close")},
+	})
+	require.ErrorIs(t, err, broker.ErrTopicNotVerified)
+	require.ErrorContains(t, err, "fx.unknown")
+	require.Nil(t, factory.producer("fx.unknown"),
+		"no producer was created for it, so the broker was never offered a topic to make")
+	require.Empty(t, factory.counts(),
+		"the whole burst is refused rather than the unverified message inside it: the other "+
+			"message is the same account's close, and sending it now means sending it again "+
+			"when the unacked records are re-decided")
+}
+
+// Building a producer without the gate's set is a wiring mistake, and it is
+// reported at construction rather than as a producer that refuses everything it is
+// later asked to send.
+func TestNewProducerNeedsTheVerifiedTopics(t *testing.T) {
+	_, err := NewProducer("pulsar://127.0.0.1:6650", nil)
+	require.ErrorContains(t, err, "needs the topics Gate verified")
 }
 
 // A burst stops out an account by closing every position in it. A send that stopped

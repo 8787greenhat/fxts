@@ -60,6 +60,11 @@ type ConsumerOptions struct {
 	// fx.trades consumer is the quiet failure that metric exists to catch.
 	AdminURL string
 	Topic    string
+	// Verified is the set of topics Gate confirmed exist. Subscribing to a name
+	// outside it is refused here rather than sent to the broker: Pulsar answers a
+	// subscribe to a topic that does not exist by creating it, so this is the only
+	// place that rule can be enforced (broker.Topics).
+	Verified *broker.Topics
 	// Subscription is shared for fx.trades and per-instance for fx.quotes, which
 	// is the whole difference between splitting a topic and broadcasting one.
 	Subscription string
@@ -201,6 +206,10 @@ func consumerOptions(o ConsumerOptions) pulsar.ConsumerOptions {
 // NewConsumer subscribes, which creates the subscription if it does not exist
 // yet. Nothing is received until Start, so a subscription that exists before the
 // decision loop is running holds its backlog on the broker rather than in here.
+//
+// A topic that Gate did not verify is refused before a client is built: on Pulsar
+// a subscribe to a name nobody created creates that name, and this service is not
+// the one that creates topics.
 func NewConsumer(o ConsumerOptions) (*Consumer, error) {
 	name, err := ParseTopic(o.Topic)
 	if err != nil {
@@ -208,6 +217,9 @@ func NewConsumer(o ConsumerOptions) (*Consumer, error) {
 	}
 	if o.AdminURL == "" {
 		return nil, fmt.Errorf("pulsar: admin URL is required to report %s's backlog for %s", o.Subscription, name)
+	}
+	if !o.Verified.Has(o.Topic) {
+		return nil, fmt.Errorf("pulsar: subscribe %s as %s: %w", name, o.Subscription, broker.ErrTopicNotVerified)
 	}
 	interval := o.LagInterval
 	if interval <= 0 {
@@ -395,6 +407,12 @@ func (c *Consumer) Close() error {
 type Producer struct {
 	client pulsar.Client
 
+	// verified is the set of topics Gate confirmed exist. A topic outside it is
+	// refused here, before the broker is contacted, because Pulsar answers a
+	// producer for a name nobody created by creating it and this client offers no
+	// way to decline (broker.Topics).
+	verified *broker.Topics
+
 	// create binds a producer to a topic. It is a field rather than a call on the
 	// client because that call needs a broker: everything this adapter decides
 	// about producers — caching one per topic, and dropping only the ones the
@@ -405,19 +423,32 @@ type Producer struct {
 	byTopic map[string]producerHandle
 }
 
-func NewProducer(url string) (*Producer, error) {
+// NewProducer connects a producer that publishes only to the topics verified —
+// the ones Gate confirmed already exist (docs/adr/0005). Without that set there is
+// nothing safe to publish to, so building one is an error rather than a producer
+// that conjures topics on its first send.
+func NewProducer(url string, verified *broker.Topics) (*Producer, error) {
+	if verified == nil {
+		return nil, errors.New("pulsar: producer needs the topics Gate verified")
+	}
 	client, err := pulsar.NewClient(clientOptions(url))
 	if err != nil {
 		return nil, fmt.Errorf("pulsar: client: %w", err)
 	}
 	return &Producer{
-		client:  client,
-		create:  func(o pulsar.ProducerOptions) (producerHandle, error) { return client.CreateProducer(o) },
-		byTopic: map[string]producerHandle{},
+		client:   client,
+		verified: verified,
+		create:   func(o pulsar.ProducerOptions) (producerHandle, error) { return client.CreateProducer(o) },
+		byTopic:  map[string]producerHandle{},
 	}, nil
 }
 
 func producerOptions(topic string) pulsar.ProducerOptions {
+	// Nothing here can stop the broker from creating a topic on this producer's
+	// first use: pulsar-client-go v0.21.0 has no field for it, and the decision
+	// belongs to the namespace's policy — which also decides the topic's type, so
+	// a topic conjured here would come out non-partitioned. Producer's verified set
+	// is what keeps that path from ever being reached.
 	return pulsar.ProducerOptions{
 		Topic:                   topic,
 		SendTimeout:             5 * time.Second,
@@ -434,12 +465,17 @@ func producerOptions(topic string) pulsar.ProducerOptions {
 }
 
 // producerFor returns the producer bound to topic, creating it on first use and
-// reusing it after that. A producer the client gave up on is not returned here:
+// reusing it after that. A topic Gate did not verify is refused here without
+// asking the broker, which is the difference between this service publishing to a
+// topic and creating one. A producer the client gave up on is not returned here:
 // Produce drops those with forget, and only those, so the next send of that topic
 // reaches a fresh producer.
 func (p *Producer) producerFor(topic string) (producerHandle, error) {
 	if topic == "" {
 		return nil, errors.New("pulsar: message carries no topic")
+	}
+	if !p.verified.Has(topic) {
+		return nil, fmt.Errorf("pulsar: %s: %w", topic, broker.ErrTopicNotVerified)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -474,13 +510,29 @@ func producerGone(err error) bool {
 }
 
 // Produce sends every message once, on the topic the message names, and returns
-// the first send error. Every message is still sent after a failure, as on Kafka:
-// an account stopped out has every position closed in one burst, and a burst that
-// stopped at the first error would close half an account.
+// the first send error. Every message is still sent after a send failure, as on
+// Kafka: an account stopped out has every position closed in one burst, and a burst
+// that stopped at the first error would close half an account.
+//
+// A topic Gate did not verify is the exception, and it fails the whole burst before
+// anything is sent — the same rule as on Kafka. Half a burst is not half a decision
+// here: the messages that would have gone out are the same account's other closes,
+// and the caller re-decides the unacked records, so a partial send means the same
+// closes sent twice rather than an account closed once.
 //
 // The caller leaves the batch unacknowledged on a failure, so the same decision is
 // re-made from the same records. There is no retry in here.
 func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
+	for _, m := range msgs {
+		if m.Topic == "" {
+			// A wiring mistake, not a topic nobody created: it says the caller
+			// built a message without saying where it goes.
+			return errors.New("pulsar: message carries no topic")
+		}
+		if !p.verified.Has(m.Topic) {
+			return fmt.Errorf("pulsar: produce %s: %w", m.Topic, broker.ErrTopicNotVerified)
+		}
+	}
 	var firstErr error
 	for _, m := range msgs {
 		pr, err := p.producerFor(m.Topic)
