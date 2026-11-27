@@ -4,8 +4,8 @@ import "errors"
 
 // ErrTopicNotVerified says a topic the service was asked to publish to or
 // subscribe was never confirmed to exist. It names the remedy because the person
-// reading it needs to know who creates topics: fxts_trading's one-shot, or an
-// operator — never the process.
+// reading it needs to know who creates topics: a one-shot job in the deploy
+// stack, or an operator — never the process.
 var ErrTopicNotVerified = errors.New("topic does not exist and the service does not create topics: create it before starting (fxts_common/docs/adr/0003)")
 
 // Topics is the set of names a Gate confirmed already exist on the broker.

@@ -11,8 +11,8 @@ import (
 )
 
 // The topics this family publishes to and consumes from. They are identity, not
-// configuration: the names say who owns what, and the one-shot in fxts_trading's
-// compose is what creates them (fxts_common/docs/adr/0003).
+// configuration: the names say who owns what, and a one-shot in the deploy stack
+// creates them (fxts_common/docs/adr/0003).
 //
 // A service still takes its topic names from its own environment. The constants are
 // the defaults it falls back to, and for a service that only consumes —

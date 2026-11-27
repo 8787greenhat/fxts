@@ -1,5 +1,5 @@
-// Package logger provides the process-wide structured logger, sharing
-// fxts_trading's house style: one line per record,
+// Package logger provides the process-wide structured logger, in the house style
+// this family's services share: one line per record,
 //
 //	2026-11-26T14:02:11.014+08:00 INFO risk.evaluate accounts=41 breaches=2
 //
