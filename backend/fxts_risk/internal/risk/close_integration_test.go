@@ -239,7 +239,9 @@ func TestForceCloseEndToEnd(t *testing.T) {
 		}
 	}
 
-	require.Equal(t, wire.ForceClose, answer.CommandType,
+	// An event spells its command type as text, while the constant is a CommandType:
+	// asserting the text is what the wire actually carried.
+	require.Equal(t, string(wire.ForceClose), answer.CommandType,
 		"trading answers the command that was sent, under the name it was sent as")
 	require.Equal(t, wire.SourceRiskEngine, answer.Source,
 		"the source is what records why the position was closed")
