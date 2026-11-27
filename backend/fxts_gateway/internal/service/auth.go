@@ -148,6 +148,40 @@ func (a *Auth) VerifyAccessToken(header string) (uuid.UUID, []string, error) {
 	return claims.UserID, claims.Scope, nil
 }
 
+// StreamGrant is what a live stream needs from a token: whose connection this is,
+// what it may watch, and when the token stops being true. The last one is the
+// reason this exists alongside VerifyAccessToken — a stream outlives the token that
+// opened it, so it has to know when to end itself rather than wait for a request
+// that will never come.
+type StreamGrant struct {
+	UserID    uuid.UUID
+	Scopes    []string
+	ExpiresAt time.Time
+}
+
+// VerifyStreamToken resolves an Authorization header for a websocket upgrade. It
+// is VerifyAccessToken plus the expiry, and the same stateless read: a stream that
+// re-read the users table per message would spend a database round trip on every
+// frame for a rule the token already carries.
+//
+// A suspended user's token still verifies until it expires, exactly as it does for
+// every other endpoint (docs/adr/0004). The upgrade is where this service checks
+// liveness for a stream, because there is no later request to check on.
+func (a *Auth) VerifyStreamToken(header string) (StreamGrant, error) {
+	raw, err := bearerToken(header)
+	if err != nil {
+		return StreamGrant{}, err
+	}
+	claims, err := parseSignedToken(raw, config.JwtKey)
+	if err != nil {
+		return StreamGrant{}, err
+	}
+	if claims.TokenType != "access" {
+		return StreamGrant{}, ErrTokenInvalid
+	}
+	return StreamGrant{UserID: claims.UserID, Scopes: claims.Scope, ExpiresAt: claims.ExpiresAt.Time}, nil
+}
+
 // Login checks the credentials and issues a fresh pair, evicting whatever
 // refresh token the user held before.
 //

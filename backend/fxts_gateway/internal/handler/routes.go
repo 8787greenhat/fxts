@@ -7,7 +7,12 @@ import "net/http"
 // POST /orders is limited in-process, per user, by the handler itself before it
 // calls internal/service, because a runaway client there publishes commands another
 // service executes rather than merely querying.
-func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler) *http.ServeMux {
+//
+// The two /ws/ paths are registered as GET: an upgrade is a GET, and the handlers
+// refuse one that does not actually carry Upgrade: websocket. nginx needs its own
+// location for them — see docs/PRODUCTION.md — because a proxy timeout shorter than
+// the ping interval cuts a stream that has nothing to say.
+func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler, ws *WSHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /users", users.Create)
@@ -25,6 +30,9 @@ func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, ord
 
 	mux.HandleFunc("GET /orders", orders.List)
 	mux.HandleFunc("POST /orders", orders.Submit)
+
+	mux.HandleFunc("GET /ws/trades", ws.Trades)
+	mux.HandleFunc("GET /ws/quotes", ws.Quotes)
 
 	return mux
 }

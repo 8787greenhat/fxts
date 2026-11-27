@@ -16,8 +16,10 @@ import (
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"
 	"fxts_gateway/internal/logger"
+	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 )
 
 // shutdownTimeout bounds how long in-flight requests may finish after SIGINT or
@@ -42,6 +44,29 @@ func run() error {
 		return err
 	}
 	orderTopic, err := config.OrderTopic()
+	if err != nil {
+		return err
+	}
+	// The two topics the live streams read are checked here as well, for the same
+	// reason as the one this service publishes: a gateway that starts against a
+	// topic nobody created answers 101 Switching Protocols and then streams nothing,
+	// which is the worst possible failure for a caller — it looks like it worked.
+	tradesTopic, err := config.TradesTopic()
+	if err != nil {
+		return err
+	}
+	quotesTopic, err := config.QuotesTopic()
+	if err != nil {
+		return err
+	}
+	// The group names are checked before anything connects: a gateway pointed at a
+	// name in fxts_trading's namespace would be consuming that service's own
+	// messages, and every stream would be silently partial.
+	tradesGroup, err := config.TradesGroup()
+	if err != nil {
+		return err
+	}
+	quotesGroup, err := config.QuotesGroup()
 	if err != nil {
 		return err
 	}
@@ -81,6 +106,12 @@ func run() error {
 	if err := requireTopic(ctx, producer, orderTopic); err != nil {
 		return err
 	}
+	if err := requireTopic(ctx, producer, tradesTopic); err != nil {
+		return err
+	}
+	if err := requireTopic(ctx, producer, quotesTopic); err != nil {
+		return err
+	}
 
 	users := repo.NewUsers(db)
 	tokens := repo.NewTokens(db)
@@ -99,6 +130,39 @@ func run() error {
 		return err
 	}
 
+	hub := stream.NewHub(stream.Limits{
+		MaxConnections:   config.WSMaxConnections,
+		MaxTradesPerUser: config.WSTradesMaxPerUser,
+		SendQueueMax:     config.WSSendQueueMax,
+		QuoteMaxAge:      config.WSQuoteMaxAge,
+		QuoteMaxSkew:     config.WSQuoteMaxSkew,
+	})
+
+	mqKind := broker.Kind(config.MQKind)
+	streamOptions := func(topic, group string) broker.ConsumerOptions {
+		return broker.ConsumerOptions{
+			KafkaBrokers: config.KafkaBrokers,
+			PulsarURL:    config.PulsarURL,
+			Topic:        topic,
+			Group:        group,
+		}
+	}
+
+	// The two consumers start before the listener: a stream opened one second after
+	// startup should already be seeing the topic, and a broker that cannot be
+	// subscribed to is reported as a paused stream rather than as a first connection
+	// that got nothing.
+	tradesDone := make(chan struct{})
+	quotesDone := make(chan struct{})
+	go runStream(ctx, hub, model.StreamTrades, hub.Trades,
+		func() (broker.Consumer, error) {
+			return broker.NewConsumer(mqKind, streamOptions(tradesTopic, tradesGroup))
+		}, tradesDone)
+	go runStream(ctx, hub, model.StreamQuotes, hub.Quotes,
+		func() (broker.Consumer, error) {
+			return broker.NewConsumer(mqKind, streamOptions(quotesTopic, quotesGroup))
+		}, quotesDone)
+
 	mux := handler.Routes(
 		handler.NewAuthHandler(authService),
 		handler.NewUserHandler(userService, authService),
@@ -106,8 +170,16 @@ func run() error {
 		// The order ceiling belongs to the HTTP layer: an over-limit POST /orders is
 		// refused here, before the request reaches the service that would publish it.
 		handler.NewOrderHandler(orderService, authService, handler.NewRateLimiter(config.OrderRatePerUserPerSec, nil)),
+		handler.NewWSHandler(authService, userService, accountService, hub, config.WSPingInterval),
 	)
 	logger.L.Info("server: publishing order commands", "kind", config.MQKind, "topic", orderTopic)
+	logger.L.Info("server: streaming trade events",
+		"kind", config.MQKind, "topic", tradesTopic, "group", tradesGroup,
+		"max_connections", config.WSMaxConnections, "trades_per_user", config.WSTradesMaxPerUser,
+		"send_queue", config.WSSendQueueMax, "ping", config.WSPingInterval.String())
+	logger.L.Info("server: streaming quote batches",
+		"kind", config.MQKind, "topic", quotesTopic, "group", quotesGroup,
+		"quote_max_age", config.WSQuoteMaxAge.String())
 
 	// The sweep runs on the request pool but not on the request path. Joining it
 	// below is what stops it from reaching a pool that has already been closed.
@@ -121,8 +193,15 @@ func run() error {
 	}
 
 	server := &http.Server{
-		Addr:    net.JoinHostPort(config.Host, config.Port),
-		Handler: logger.RequestLogger(handler.JSONErrors(mux)),
+		Addr: net.JoinHostPort(config.Host, config.Port),
+		// ReadHeaderTimeout bounds a slowloris-style request. It does not apply to an
+		// upgraded connection — headers are already read by then — so a stream is
+		// bounded instead by the pong deadline in internal/handler, which is what
+		// ends a socket whose peer vanished without a close frame. ReadTimeout and
+		// WriteTimeout stay unwritten: either one would kill a stream that has
+		// nothing to say (docs/TODO.md).
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           logger.RequestLogger(handler.JSONErrors(mux)),
 	}
 
 	serveErr := make(chan error, 1)
@@ -141,10 +220,22 @@ func run() error {
 		logger.L.Info("server: shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		serveResult = server.Shutdown(shutdownCtx)
+		// The streams end first, inside the same window. An upgraded connection is
+		// only finished when its handler returns, and server.Shutdown waits for
+		// exactly that — so ending the hub here is what turns SIGTERM into a close
+		// frame each caller can read, rather than a socket that vanishes mid-frame.
+		// It also refuses a new upgrade, which is the right answer while leaving.
+		if err := hub.Shutdown(shutdownCtx); err != nil {
+			serveResult = err
+		}
+		if err := server.Shutdown(shutdownCtx); err != nil && serveResult == nil {
+			serveResult = err
+		}
 	}
 
 	<-sweepDone
+	<-tradesDone
+	<-quotesDone
 	if errors.Is(serveResult, http.ErrServerClosed) {
 		return nil
 	}

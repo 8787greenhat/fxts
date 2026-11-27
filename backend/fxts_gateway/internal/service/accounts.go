@@ -30,6 +30,27 @@ func NewAccounts(bindings bindingStore, trading tradingReader) *Accounts {
 	return &Accounts{bindings: bindings, trading: trading}
 }
 
+// OwnedIDs reports the account ids the caller owns, as they appear on the wire:
+// canonical lowercase uuids. Unlike List it reads only this service's bindings, so
+// it costs one query and never touches fxts_trading's database — which is what a
+// websocket upgrade can afford before it answers 101. Deleted accounts are
+// included: an account that was torn down can still be closing an order, and not
+// streaming that would hide the one event a caller most wants.
+//
+// A user with no bindings gets an empty list, not an error: GET /ws/trades for
+// such a user is a stream that says nothing, which is the truth.
+func (s *Accounts) OwnedIDs(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	bindings, err := s.bindings.ListByUser(ctx, userID)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	ids := make([]string, len(bindings))
+	for i, b := range bindings {
+		ids[i] = b.AccountID.String()
+	}
+	return ids, nil
+}
+
 // List reports every account the caller owns, newest first.
 //
 // Deleted accounts are left out unless includeDeleted is set: a deleted account is

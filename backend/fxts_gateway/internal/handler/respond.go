@@ -17,6 +17,7 @@ import (
 
 	"fxts_gateway/internal/logger"
 	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 )
 
 // maxBodyBytes caps a request body. Auth payloads are a few hundred bytes, and
@@ -46,11 +47,21 @@ func respondError(w http.ResponseWriter, status int, code, message string) {
 	respondJSON(w, status, errorEnvelope{Error: errorFields{Code: code, Message: message}})
 }
 
+// respondRetryableError answers one of the two stream ceilings. Both say that this
+// process is full rather than that the caller is wrong, and neither is something a
+// client can time on its own: it has no way to know when a slot frees. One second is
+// not a measured number, it is "retry on the next thing you were going to do anyway".
+func respondRetryableError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Retry-After", "1")
+	respondError(w, status, code, message)
+}
+
 // respondServiceErr maps a failure onto a status and a code: a validation error this
-// package raised, or an error internal/service returned. Anything unrecognized is an
-// internal error: the detail goes to the logs, not to the client. The one failure a
-// request can hit without reaching the service is the rate limit, and that answers
-// through respondTooManyRequests rather than here.
+// package raised, an error internal/service returned, or internal/stream's refusal
+// to take another connection. Anything unrecognized is an internal error: the detail
+// goes to the logs, not to the client. The one failure a request can hit without
+// reaching the service is the rate limit, and that answers through
+// respondTooManyRequests rather than here.
 func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *ValidationError
 
@@ -96,6 +107,19 @@ func respondServiceErr(w http.ResponseWriter, r *http.Request, err error) {
 		respondError(w, http.StatusServiceUnavailable, "trading_unavailable", "the trading database is not reachable")
 	case errors.Is(err, service.ErrPublishFailed):
 		respondError(w, http.StatusServiceUnavailable, "order_publish_failed", "the order command could not be published")
+	// The stream refusals come from internal/stream rather than a service: they are
+	// this process being full or leaving, which is a status a caller can retry
+	// rather than a decision about what it is allowed to see. The two ceilings carry
+	// a Retry-After; the shutdown one does not, because the right answer to it is a
+	// different instance rather than a later attempt at this one.
+	case errors.Is(err, stream.ErrShuttingDown):
+		respondError(w, http.StatusServiceUnavailable, "gateway_shutting_down", "this gateway is shutting down")
+	case errors.Is(err, stream.ErrLimit):
+		respondRetryableError(w, http.StatusServiceUnavailable, "stream_limit",
+			"this gateway has every stream slot in use; another instance may have one free")
+	case errors.Is(err, stream.ErrUserLimit):
+		respondRetryableError(w, http.StatusTooManyRequests, "too_many_streams",
+			"this user already has every trade stream this gateway allows")
 	default:
 		logger.L.Error("handler: request failed", "path", r.URL.Path, "error", err.Error())
 		respondError(w, http.StatusInternalServerError, "internal_error", "internal error")

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+
+	"fxts_gateway/internal/logger"
 )
 
 // kafka is the Kafka/Redpanda producer. One client for the whole process, since
@@ -119,6 +122,124 @@ func headersOf(headers map[string]string) []kgo.RecordHeader {
 	out := make([]kgo.RecordHeader, 0, len(headers))
 	for name, value := range headers {
 		out = append(out, kgo.RecordHeader{Key: name, Value: []byte(value)})
+	}
+	return out
+}
+
+// kafkaConsumerPollMax caps one poll. It bounds how many messages one Job can
+// carry, which bounds how long one fan-out can take.
+const kafkaConsumerPollMax = 200
+
+// kafkaConsumer reads one topic under a group named after this instance.
+//
+// Offsets are never committed. Auto-commit is disabled rather than simply left
+// alone, because franz-go would otherwise advance the group's position the moment
+// it fetches — a position this service has no use for and would then be
+// responsible for keeping true.
+type kafkaConsumer struct {
+	client *kgo.Client
+	group  string
+}
+
+func newKafkaConsumer(o ConsumerOptions) (Consumer, error) {
+	if len(o.KafkaBrokers) == 0 {
+		return nil, errors.New("broker: a kafka consumer needs KAFKA_BROKERS")
+	}
+
+	client, err := kgo.NewClient(
+		kgo.SeedBrokers(o.KafkaBrokers...),
+		kgo.ConsumerGroup(o.Group),
+		kgo.ConsumeTopics(o.Topic),
+		// The tail: a group that has never committed anything starts where the
+		// topic ends, which is what a live stream is. franz-go would otherwise
+		// begin at the topic's start for a brand-new group.
+		kgo.ConsumeStartOffset(kgo.NewOffset().AtEnd()),
+		kgo.DisableAutoCommit(),
+		kgo.RequestTimeoutOverhead(10*time.Second),
+		kgo.RetryBackoffFn(backoffFor),
+		// A partition the group loses needs nothing here: nothing was ever
+		// committed, so whoever owns it next reads it from wherever they started.
+	)
+	if err != nil {
+		return nil, fmt.Errorf("broker: cannot build the kafka consumer: %w", err)
+	}
+	return &kafkaConsumer{client: client, group: o.Group}, nil
+}
+
+// Start polls until ctx is cancelled, handing each poll to handler inline. The
+// handler is a fan-out that never blocks, so there is no worker pool to build
+// here: a slow fan-out would hold up one poll, and the queue behind each
+// connection is what absorbs it.
+func (c *kafkaConsumer) Start(ctx context.Context, handler Handler) error {
+	for {
+		fetches := c.client.PollRecords(ctx, kafkaConsumerPollMax)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if fetches.IsClientClosed() {
+			return nil
+		}
+		fetches.EachError(func(topic string, partition int32, err error) {
+			logger.L.Warn("broker: kafka fetch failed",
+				"topic", topic, "partition", partition, "group", c.group, "error", err.Error())
+		})
+
+		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			if len(p.Records) == 0 {
+				return
+			}
+			job := Job{
+				Topic:     p.Topic,
+				Partition: p.Partition,
+				Msgs:      inboundOf(p.Records),
+				// Nothing to store: "acknowledged" here means the fan-out is done.
+				Commit: func() error { return nil },
+			}
+			if err := handler(ctx, job); err != nil {
+				logger.L.Warn("broker: stream handler failed",
+					"topic", job.Topic, "partition", job.Partition, "error", err.Error())
+			}
+		})
+	}
+}
+
+func (c *kafkaConsumer) Close() error {
+	c.client.Close()
+	return nil
+}
+
+// backoffFor is the backoff curve fxts_trading's clients use: a broker that is
+// unreachable should cost a growing pause rather than a spinning poll loop.
+func backoffFor(attempt int) time.Duration {
+	d := time.Duration(1<<uint(attempt)) * 50 * time.Millisecond
+	if d > 2*time.Second {
+		return 2 * time.Second
+	}
+	return d
+}
+
+// inboundOf renders records as Inbound messages, in the order the broker gave them.
+func inboundOf(records []*kgo.Record) []Inbound {
+	out := make([]Inbound, 0, len(records))
+	for _, r := range records {
+		out = append(out, Inbound{
+			Topic:       r.Topic,
+			Key:         string(r.Key),
+			Value:       r.Value,
+			Headers:     headersOfRecord(r.Headers),
+			PublishTime: r.Timestamp,
+		})
+	}
+	return out
+}
+
+func headersOfRecord(headers []kgo.RecordHeader) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(headers))
+	for _, kv := range headers {
+		out[kv.Key] = string(kv.Value)
 	}
 	return out
 }

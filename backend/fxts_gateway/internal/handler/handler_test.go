@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 )
 
 // stubAuth answers token checks without signing anything, so the tests cover the
@@ -27,6 +29,11 @@ type stubAuth struct {
 	refreshPair model.TokenPair
 	refreshErr  error
 	logoutErr   error
+	// streamExpiresAt is when a stream grant stops being true. Only a test about a
+	// stream ending on its own sets it; everything else gets an hour, so a stream
+	// under test is never closed by its token by accident.
+	streamExpiresAt time.Time
+	streamErr       error
 
 	loginCalls int
 	loginReq   model.Credential
@@ -52,6 +59,24 @@ func (s *stubAuth) VerifyAccessToken(string) (uuid.UUID, []string, error) {
 		return s.userID, model.ScopesForRole(model.RoleUser), nil
 	}
 	return s.userID, s.scopes, nil
+}
+
+// VerifyStreamToken answers with the same identity and scopes, plus an expiry the
+// stub chooses rather than one it signs: the handler's rule about a stream outliving
+// its token is about what it does with the expiry, not about how it was verified.
+func (s *stubAuth) VerifyStreamToken(string) (service.StreamGrant, error) {
+	if s.streamErr != nil {
+		return service.StreamGrant{}, s.streamErr
+	}
+	scopes := s.scopes
+	if scopes == nil {
+		scopes = model.ScopesForRole(model.RoleUser)
+	}
+	expires := s.streamExpiresAt
+	if expires.IsZero() {
+		expires = time.Now().Add(time.Hour)
+	}
+	return service.StreamGrant{UserID: s.userID, Scopes: scopes, ExpiresAt: expires}, nil
 }
 
 // stubUsers answers the account operations with canned values and errors.
@@ -105,11 +130,21 @@ type stubAccounts struct {
 	listErr error
 	account model.AccountResponse
 	rename  error
+	// owned is what a trade stream is allowed to show: the account ids as they
+	// appear on the wire, which is the only thing the fan-out routes by.
+	owned    []string
+	ownedErr error
 
 	listCalls      int
 	renameCalls    int
+	ownedCalls     int
 	includeDeleted bool
 	renameReq      model.RenameAccountRequest
+}
+
+func (s *stubAccounts) OwnedIDs(_ context.Context, _ uuid.UUID) ([]string, error) {
+	s.ownedCalls++
+	return s.owned, s.ownedErr
 }
 
 func (s *stubAccounts) List(_ context.Context, _ uuid.UUID, includeDeleted bool) (model.AccountList, error) {
@@ -164,6 +199,10 @@ type api struct {
 	accounts *stubAccounts
 	orders   *stubOrders
 	limiter  *RateLimiter
+	hub      *stream.Hub
+	// wsPing is how often a stream probes its peer. Zero means no probe, which is
+	// what every test that is not about a dead client wants.
+	wsPing time.Duration
 }
 
 // orderRateTest is the ceiling newAPI wires in for tests that are not about rate
@@ -171,8 +210,21 @@ type api struct {
 // the limit replaces it — see ratelimit_test.go.
 const orderRateTest = 100
 
-// newAPI builds the api with every seam present. The limiter is part of that:
-// POST /orders spends it, so an api without one would not be the router main builds.
+// wsLimits are the hub's bounds newAPI wires in: roomy enough that no test reaches
+// them by accident, and small enough that a test about a limit can lower one.
+func wsLimits() stream.Limits {
+	return stream.Limits{
+		MaxConnections:   100,
+		MaxTradesPerUser: 10,
+		SendQueueMax:     16,
+		QuoteMaxAge:      time.Second,
+		QuoteMaxSkew:     5 * time.Second,
+	}
+}
+
+// newAPI builds the api with every seam present. The limiter and the hub are part of
+// that: POST /orders spends the first and GET /ws/trades spends the second, so an api
+// without them would not be the router main builds.
 func newAPI(auth *stubAuth, users *stubUsers) *api {
 	return &api{
 		auth:     auth,
@@ -180,6 +232,7 @@ func newAPI(auth *stubAuth, users *stubUsers) *api {
 		accounts: &stubAccounts{},
 		orders:   &stubOrders{},
 		limiter:  NewRateLimiter(orderRateTest, nil),
+		hub:      stream.NewHub(wsLimits()),
 	}
 }
 
@@ -189,6 +242,7 @@ func (a *api) router() http.Handler {
 		NewUserHandler(a.users, a.auth),
 		NewAccountHandler(a.accounts, a.auth),
 		NewOrderHandler(a.orders, a.auth, a.limiter),
+		NewWSHandler(a.auth, a.users, a.accounts, a.hub, a.wsPing),
 	))
 }
 

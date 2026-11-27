@@ -1,9 +1,11 @@
-// Package broker is the message-publishing seam. The gateway only ever publishes:
-// order commands and account provisioning go out, nothing comes back in this slice.
+// Package broker is the transport seam. The gateway publishes commands and
+// consumes the topics that answer them: order commands and account provisioning
+// go out, trade events and quote batches come in as the two live streams.
 //
-// Everything above this package speaks broker.Message. Which driver answers —
-// Kafka/Redpanda or Pulsar — is chosen by MQ_KIND, exactly as fxts_trading chooses
-// its own, and neither of them may know which one it got.
+// Everything above this package speaks broker.Message on the way out and
+// broker.Inbound on the way in. Which driver answers — Kafka/Redpanda or Pulsar —
+// is chosen by MQ_KIND, exactly as fxts_trading chooses its own, and neither of
+// them may know which one it got.
 package broker
 
 import (

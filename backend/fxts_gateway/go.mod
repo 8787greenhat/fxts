@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/apache/pulsar-client-go v0.21.0
+	github.com/coder/websocket v1.8.15
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/twmb/franz-go v1.22.3

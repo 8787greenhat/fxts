@@ -21,6 +21,10 @@ type AuthService interface {
 	// verify a token they issued, which is a claim about the token, not about a
 	// permission. See docs/adr/0004.
 	VerifyAccessToken(header string) (uuid.UUID, []string, error)
+
+	// VerifyStreamToken is VerifyAccessToken plus the token's expiry: a stream
+	// outlives the token that opened it, so it has to know when to end itself.
+	VerifyStreamToken(header string) (service.StreamGrant, error)
 }
 
 // requireScope resolves the Authorization header and checks one scope. Every

@@ -81,15 +81,19 @@ deployment (`docs/TODO.md`).
 **Command id** — a fresh UUIDv7 per publish attempt, logged once and never stored
 or returned. Trading's idempotency key is the payload's natural key
 (`order_id`/`close_id`), not this, so a client that never received its `202` has
-nothing to retry with and a resent request is a second order.
+nothing to retry with and a resent request is a second order. The trade stream uses
+it to quiet an exact duplicate and still never sends it: a caller matches an event
+to its own request with `order_id` or `close_id`, which is the only key it was ever
+given (`docs/adr/0008`).
 
 **Order id** — a UUIDv7 this service mints for a place, and the caller's own for a
 close. Minting it here is the whole reason `POST /orders` can answer `202`: the
 client has nothing to offer, and trading needs a key it can deduplicate on.
 
 **Pending** — the only status `POST /orders` can honestly answer: the command
-reached a topic. A rejection by trading looks identical from here until the
-`fx.trades` consumer in `docs/TODO.md` exists.
+reached a topic. It ends when that command's *trade event* arrives on the caller's
+trade stream. A caller that never opened one still cannot tell a refusal from an
+order nobody consumed, which is the whole reason the stream exists.
 
 **Source** — who published: `GATEWAY_USER`, `GATEWAY_ADMIN` or `ACCOUNTCTL`, read
 from `users.role` on this service's own database at publish time — never from a
@@ -121,6 +125,37 @@ write. Reads of one's own record still answer; every write refuses with
 `403 user_suspended`, including refresh, which refuses *before* rotating so that
 lifting a suspension does not require a new login.
 
+## Live streams
+
+**Trade event** — one answer from `fx.trades`, translated for this edge: `ok`,
+`rejected` or `failed`, lowercase enums, RFC 3339, money as strings. It is trading
+answering a command, not a second record of it — `GET /orders` stays the record.
+"Complete", "fill" and "status update" are not this word: `ok` means the command took
+effect, so an order that opened and an order that closed are different events with the
+same status.
+
+**Trade stream** — `/ws/trades`: one caller's own trade events, and nothing else.
+Which events are its own is decided by the bindings it had when the connection opened
+(`docs/adr/0007`); no account event, no other user's order, no history.
+
+**Quote stream** — `/ws/quotes`: every quote batch, to every connection, with no scope
+asked of it. A quote belongs to nobody, so the token on this stream only says which
+person a connection is answering to — it grants nothing.
+
+**Quote snapshot** — the freshest quote this process has seen for each symbol, younger
+than the freshness window, sent once when a connection opens. It is a broadcast buffer
+and not a cache: it holds no one's money and answers nothing about an account. A
+symbol it has never seen is simply absent, which is honest rather than a price of zero.
+
+**Fan-out** — every instance of this service receives every message, under its own
+group or subscription name, and the split into connections happens inside that one
+process. A shared group would hand each instance a fraction of a topic, and a stream
+that is silently partial is not a stream (`docs/adr/0007`).
+
+**Live only** — the streams have no history. An event published while a caller was
+disconnected is gone, and the past is read from `GET /orders` and `GET /accounts`
+(`docs/adr/0008`).
+
 ## Refusals
 
 **Field rule** — a refusal decided from the value alone: its shape, its length, its
@@ -150,15 +185,20 @@ writing while a client pages, and an offset can repeat or skip.
 
 **Money** — `numeric(38,10)` read as `col::text` and answered as a JSON string with
 ten decimals. No float and no decimal arithmetic anywhere on the path. `amount` is
-the exception, being integer units of an order rather than money.
+the exception, being integer units of an order rather than money. A quote's `ask` and
+`bid` are money too: they cross the quote stream as strings taken from the message's
+own text, never parsed as a float.
 
-**Timestamp** — `bigint` nanoseconds in trading's views, `timestamptz` in this
-service's own rows, `time.Time` in Go, and RFC 3339 at the API edge for both.
+**Timestamp** — `bigint` nanoseconds in trading's views and in its topic messages,
+`timestamptz` in this service's own rows, `time.Time` in Go, and RFC 3339 at the API
+edge for all three — HTTP responses and both streams alike.
 
-**Status** — lowercase at this API: `active`, `deleted`, `open`, `closed`,
-`pending`. Trading stores the first four uppercase, and the translation happens at
-the seam rather than in a query. `?status=` accepts `open` and `closed` only,
-because `pending` is not a row anything can filter on.
+**Status** — lowercase at this API: `active`, `deleted`, `open`, `closed`, `pending`,
+`ok`, `rejected`, `failed`. Trading stores the first five uppercase and the last three
+as `OK`/`REJECTED`/`FAILED`, and the translation happens at the seam rather than in a
+query. `?status=` accepts `open` and `closed` only, because `pending` is not a row
+anything can filter on and no stream takes a filter. `ok` says the command took
+effect — an order opened, or a close applied — never that a position is gone.
 
 ## Deliberately not in this vocabulary
 
@@ -169,12 +209,12 @@ a caller has no idempotency key to supply and nothing to retry with
 **Account status here** — the gateway stores none. `account_bindings` has no status
 column: `active`/`deleted` is trading's fact about the account, read from the view.
 
-**Cache** — there is none. A read that reaches trading reads trading, so a balance
-is as fresh as the view and an outage is visible immediately instead of being
-answered from stale data.
-
-**`fx.trades`** — this service does not consume it, so nothing here knows whether a
-command succeeded or was rejected.
+**Cache** — none for trading's money: a read that reaches trading reads trading, so a
+balance is as fresh as the view and an outage is visible immediately instead of being
+answered from stale data. The streams hold a broadcast buffer instead — a *quote
+snapshot* and the command ids of the last events — which stores nobody's state, is not
+consulted by any read, and is allowed to be wrong about the market for as long as the
+next batch takes to arrive.
 
 **`DELETE_ACCOUNT`** — trading has no such command, which is why no account can be
 unbound and `DELETE /users/me` answers `409 accounts_exist` rather than deleting a
