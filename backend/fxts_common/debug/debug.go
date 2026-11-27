@@ -103,7 +103,10 @@ func (s *Server) Serve(ctx context.Context, budget time.Duration) error {
 	if err != nil {
 		return err
 	}
-	logger.L.Info("debug server listening", "addr", s.addr)
+	// The address the listener reports, not the one this process asked for: a port
+	// written as a service name resolves to a number, and the line an operator
+	// reads has to say which number got bound (fxts_common/docs/adr/0006).
+	logger.L.Info("debug server listening", "addr", ln.Addr().String())
 
 	done := make(chan struct{})
 	go func() {
