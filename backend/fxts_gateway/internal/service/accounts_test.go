@@ -65,6 +65,40 @@ func TestAccountsList(t *testing.T) {
 	}
 }
 
+// TestAccountsListReportsZeroMargin: trading publishes orders, not aggregates, so
+// an account with nothing open has no aggregate row at all. The empty string a
+// missing row would render is not a money value, and a caller that parses money
+// cannot tell it from a bad producer (`docs/adr/0017`).
+func TestAccountsListReportsZeroMargin(t *testing.T) {
+	user := uuid.New()
+	bindings, trading := newFakeBindings(), newFakeTrading()
+	created := time.Date(2026, 3, 2, 1, 0, 0, 0, time.UTC)
+
+	accountID := accountWith(t, user, bindings, trading, "Nothing open", created)
+	delete(trading.totals, accountID)
+
+	list, err := NewAccounts(bindings, trading).List(context.Background(), user, false)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("got %d accounts, want 1", len(list.Items))
+	}
+	item := list.Items[0]
+	if got := derefString(item.UsedMargin); got != "0.0000000000" {
+		t.Errorf("used_margin = %q, want the contract's zero at its fixed 10 decimals", got)
+	}
+	if derefInt(item.OpenOrders) != 0 {
+		t.Errorf("open_orders = %d, want 0", derefInt(item.OpenOrders))
+	}
+	if item.Balance == nil || item.Quota == nil {
+		t.Error("balance/quota disappeared for an account fxts_trading has a row for")
+	}
+	if !item.Provisioned {
+		t.Error("provisioned = false for an account fxts_trading has a row for")
+	}
+}
+
 // TestAccountsListIsNewestFirst: a user with several accounts sees the newest one
 // first, which is the order the query gives and the only one worth pinning.
 func TestAccountsListIsNewestFirst(t *testing.T) {

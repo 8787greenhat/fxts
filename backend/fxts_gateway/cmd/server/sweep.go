@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
 )
 
 const (

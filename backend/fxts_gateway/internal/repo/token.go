@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/pguuid"
 )
 
 // Tokens is the refresh_tokens table: at most one active row per user.
@@ -28,7 +29,7 @@ func (t *Tokens) Store(ctx context.Context, jti string, userID uuid.UUID, expire
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (user_id) DO UPDATE
 		     SET jti = EXCLUDED.jti, expires_at = EXCLUDED.expires_at, created_at = now()`,
-		jti, userID.String(), expiresAt)
+		jti, pguuid.To(userID), expiresAt)
 	if err != nil {
 		return fmt.Errorf("repo: cannot store refresh token: %w", err)
 	}
@@ -47,7 +48,7 @@ func (t *Tokens) Rotate(ctx context.Context, presentedJTI, nextJTI string, userI
 		 INSERT INTO refresh_tokens (jti, user_id, expires_at)
 		 SELECT $3::text, user_id, $4::timestamptz FROM swapped
 		 RETURNING 1`,
-		presentedJTI, userID.String(), nextJTI, expiresAt).Scan(&one)
+		presentedJTI, pguuid.To(userID), nextJTI, expiresAt).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -70,7 +71,7 @@ func (t *Tokens) DeleteByJTI(ctx context.Context, jti string) error {
 // DeleteByUser revokes every token the user holds, used when a password
 // changes. Account deletion relies on the ON DELETE CASCADE instead.
 func (t *Tokens) DeleteByUser(ctx context.Context, userID uuid.UUID) error {
-	_, err := t.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID.String())
+	_, err := t.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, pguuid.To(userID))
 	if err != nil {
 		return fmt.Errorf("repo: cannot revoke refresh tokens: %w", err)
 	}

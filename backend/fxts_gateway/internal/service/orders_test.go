@@ -9,6 +9,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
@@ -66,20 +68,20 @@ func TestSubmitPlacePublishesTheWireContract(t *testing.T) {
 	if string(msg.msg.Key) != accountID.String() {
 		t.Errorf("key = %q, want the account id so one account's commands stay ordered", string(msg.msg.Key))
 	}
-	if msg.env.CommandType != model.CmdPlaceOrder {
-		t.Errorf("command_type = %q, want %s", msg.env.CommandType, model.CmdPlaceOrder)
+	if msg.env.CommandType != wire.PlaceOrder {
+		t.Errorf("command_type = %q, want %s", msg.env.CommandType, wire.PlaceOrder)
 	}
-	if msg.env.Source != model.SourceGatewayUser {
-		t.Errorf("source = %q, want %s", msg.env.Source, model.SourceGatewayUser)
+	if msg.env.Source != wire.SourceGatewayUser {
+		t.Errorf("source = %q, want %s", msg.env.Source, wire.SourceGatewayUser)
 	}
-	if msg.env.Timestamp <= 0 || msg.env.Timestamp < time.Now().Add(-time.Minute).UnixNano() {
+	if msg.env.Timestamp <= 0 || msg.env.Timestamp < wire.Nano(time.Now().Add(-time.Minute).UnixNano()) {
 		t.Errorf("timestamp = %d, want the live clock in nanoseconds", msg.env.Timestamp)
 	}
-	if msg.env.CommandID == "" || msg.env.CommandID == res.OrderID {
+	if msg.env.CommandID == uuid.Nil() || msg.env.CommandID.String() == res.OrderID {
 		t.Errorf("command_id = %q, want a fresh id distinct from the order id", msg.env.CommandID)
 	}
 
-	var payload model.PlaceOrderPayload
+	var payload wire.PlaceOrderPayload
 	msg.payload(t, &payload)
 	if payload.UserID != userID || payload.AccountID != accountID || payload.OrderID != orderID {
 		t.Errorf("payload ids = %+v, want user %v account %v order %v", payload, userID, accountID, orderID)
@@ -129,8 +131,8 @@ func TestSubmitSourceFollowsTheLiveRole(t *testing.T) {
 		role string
 		want string
 	}{
-		{model.RoleUser, model.SourceGatewayUser},
-		{model.RoleAdmin, model.SourceGatewayAdmin},
+		{model.RoleUser, wire.SourceGatewayUser},
+		{model.RoleAdmin, wire.SourceGatewayAdmin},
 	} {
 		userID, accountID := uuid.New(), uuid.New()
 		orders, bindings, _, pub := newOrderService()
@@ -234,7 +236,7 @@ func TestSubmitSpellsTheAPIsWordsForTheTopic(t *testing.T) {
 
 		req := model.OrderCommandRequest{
 			Action: model.ActionPlace, AccountID: accountID, Symbol: "EURUSD",
-			Side: tc.side, Amount: model.MaxOrderAmount,
+			Side: tc.side, Amount: wire.MaxAmount,
 		}
 		result, err := orders.Submit(ctx, userID, req)
 		if err != nil {
@@ -244,9 +246,9 @@ func TestSubmitSpellsTheAPIsWordsForTheTopic(t *testing.T) {
 			t.Errorf("result = %+v, want pending with the minted order id", result)
 		}
 
-		var payload model.PlaceOrderPayload
+		var payload wire.PlaceOrderPayload
 		pub.one(t).payload(t, &payload)
-		if payload.Side != tc.want || payload.Symbol != "EURUSD" || payload.Amount != model.MaxOrderAmount {
+		if payload.Side != tc.want || payload.Symbol != "EURUSD" || payload.Amount != wire.MaxAmount {
 			t.Errorf("payload = %+v, want %s at the ceiling on EURUSD", payload, tc.want)
 		}
 	}
@@ -357,10 +359,10 @@ func TestSubmitCloseMintsItsOwnCloseID(t *testing.T) {
 	}
 
 	msg := pub.one(t)
-	if msg.env.CommandType != model.CmdCloseOrder {
-		t.Errorf("command_type = %q, want %s", msg.env.CommandType, model.CmdCloseOrder)
+	if msg.env.CommandType != wire.CloseOrder {
+		t.Errorf("command_type = %q, want %s", msg.env.CommandType, wire.CloseOrder)
 	}
-	var payload model.CloseOrderPayload
+	var payload wire.CloseOrderPayload
 	msg.payload(t, &payload)
 	if payload.OrderID != orderID || payload.AccountID != accountID || payload.UserID != userID {
 		t.Errorf("payload = %+v, want order %v on account %v for user %v", payload, orderID, accountID, userID)

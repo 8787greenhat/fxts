@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -56,6 +55,15 @@ func (d *DB) Close() {
 	d.Pool.Close()
 }
 
+// PoolStats reports the connections this pool has handed out and the ceiling on it,
+// which is what /metrics publishes for both pools. A pool that is at its ceiling is
+// a request that is waiting rather than a request that is slow, and nothing else in
+// these logs says which.
+func (d *DB) PoolStats() (inUse, maxConns int32) {
+	s := d.Pool.Stat()
+	return s.AcquiredConns(), s.MaxConns()
+}
+
 // gatewayViews are the views fxts_trading publishes for this service to read, and
 // the only objects the read-only role can see. Naming them here is what lets a
 // misconfigured deployment fail at startup instead of on a user's first request:
@@ -87,6 +95,16 @@ func OpenTrading(ctx context.Context, dsn string, maxConns int) (*TradingDB, err
 		return nil, fmt.Errorf("repo: cannot reach fxts_trading's database: %w", err)
 	}
 	return &TradingDB{Pool: pool}, nil
+}
+
+// PoolStats is DB.PoolStats for the read-only pool. It is the one worth watching:
+// the role fxts_trading grants has its own ceiling of 20 connections
+// (fxts_trading's scripts/readonly-role.sql), so this pool can be refused by the
+// database at a number below TRADING_DB_MAX_CONNS, and the only sign of that is
+// a request waiting.
+func (t *TradingDB) PoolStats() (inUse, maxConns int32) {
+	s := t.Pool.Stat()
+	return s.AcquiredConns(), s.MaxConns()
 }
 
 // RequireViews reports which published views are missing. A base table is not
@@ -130,17 +148,6 @@ func (t *TradingDB) RequireViews(ctx context.Context) error {
 
 func (t *TradingDB) Close() {
 	t.Pool.Close()
-}
-
-// parseID parses an id that crossed the wire as text. repo renders uuid columns as
-// text because pgx has no codec for the standard library's uuid.UUID, and parses
-// them back here rather than in the callers.
-func parseID(what string, raw string) (uuid.UUID, error) {
-	id, err := uuid.Parse(raw)
-	if err != nil {
-		return uuid.UUID{}, fmt.Errorf("repo: %s is not a uuid: %w", what, err)
-	}
-	return id, nil
 }
 
 // ErrNoUser is returned when a row lookup or update finds nothing.

@@ -8,7 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/pguuid"
 )
 
 // GatewayReader reads the three views fxts_trading publishes for this service.
@@ -37,7 +39,9 @@ type TradingAccount struct {
 
 // OpenTotals is what an account currently has locked, summed from gateway_orders.
 // The view publishes orders, not aggregates, so this is the arithmetic the
-// published contract leaves to the reader.
+// published contract leaves to the reader. UsedMargin is money text at the
+// contract's scale, and an account with nothing open has no entry at all: zero is
+// the service's answer to make, not this one (`docs/adr/0017`).
 type OpenTotals struct {
 	OpenOrders int64
 	UsedMargin string
@@ -54,12 +58,12 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 	if len(accountIDs) == 0 {
 		return map[uuid.UUID]TradingAccount{}, nil
 	}
-	ids := textIDs(accountIDs)
+	ids := pguuid.ToSlice(accountIDs)
 
 	rows, err := g.pool.Query(ctx,
-		`SELECT account_id::text, balance::text, quota::text, status, created_at
+		`SELECT account_id, balance::text, quota::text, status, created_at
 		 FROM gateway_accounts
-		 WHERE account_id = ANY($1::uuid[])`,
+		 WHERE account_id = ANY($1)`,
 		ids)
 	if err != nil {
 		return nil, tradingErr(err)
@@ -70,14 +74,12 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 	for rows.Next() {
 		var (
 			account TradingAccount
-			idText  string
+			id      pgtype.UUID
 		)
-		if err := rows.Scan(&idText, &account.Balance, &account.Quota, &account.Status, &account.CreatedAt); err != nil {
+		if err := rows.Scan(&id, &account.Balance, &account.Quota, &account.Status, &account.CreatedAt); err != nil {
 			return nil, tradingErr(err)
 		}
-		if account.AccountID, err = parseID("gateway_accounts.account_id", idText); err != nil {
-			return nil, err
-		}
+		account.AccountID = pguuid.MustFrom(id)
 		out[account.AccountID] = account
 	}
 	if err := rows.Err(); err != nil {
@@ -87,18 +89,19 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 }
 
 // OpenTotalsByAccount reports how many orders are still open per account, and the
-// margin those orders still hold. Accounts with nothing open are absent, which is
-// the same answer as zero: the service renders zero either way.
+// margin those orders still hold. An account with nothing open has no row to group,
+// so it is absent here — and the service answers zero for it, never an empty string
+// (`docs/adr/0017`).
 func (g *GatewayReader) OpenTotalsByAccount(ctx context.Context, accountIDs []uuid.UUID) (map[uuid.UUID]OpenTotals, error) {
 	if len(accountIDs) == 0 {
 		return map[uuid.UUID]OpenTotals{}, nil
 	}
-	ids := textIDs(accountIDs)
+	ids := pguuid.ToSlice(accountIDs)
 
 	rows, err := g.pool.Query(ctx,
-		`SELECT account_id::text, count(*)::bigint, coalesce(sum(margin), 0)::text
+		`SELECT account_id, count(*)::bigint, coalesce(sum(margin), 0)::text
 		 FROM gateway_orders
-		 WHERE status = 'OPEN' AND account_id = ANY($1::uuid[])
+		 WHERE status = 'OPEN' AND account_id = ANY($1)
 		 GROUP BY account_id`,
 		ids)
 	if err != nil {
@@ -110,20 +113,16 @@ func (g *GatewayReader) OpenTotalsByAccount(ctx context.Context, accountIDs []uu
 	for rows.Next() {
 		var (
 			totals OpenTotals
-			idText string
+			id     pgtype.UUID
 			margin string
 		)
-		if err := rows.Scan(&idText, &totals.OpenOrders, &margin); err != nil {
+		if err := rows.Scan(&id, &totals.OpenOrders, &margin); err != nil {
 			return nil, tradingErr(err)
-		}
-		id, err := parseID("gateway_orders.account_id", idText)
-		if err != nil {
-			return nil, err
 		}
 		// sum() of an empty group is NULL, which coalesce turns into zero with the
 		// same 10-decimal shape as every other money value here.
 		totals.UsedMargin = margin
-		out[id] = totals
+		out[pguuid.MustFrom(id)] = totals
 	}
 	if err := rows.Err(); err != nil {
 		return nil, tradingErr(err)
@@ -181,11 +180,11 @@ func (g *GatewayReader) Orders(ctx context.Context, q OrdersQuery) ([]TradingOrd
 	}
 
 	rows, err := g.pool.Query(ctx, ordersSQL,
-		textIDs(q.AccountIDs),
+		pguuid.ToSlice(q.AccountIDs),
 		q.Symbol,
 		q.Statuses,
 		q.KeyNanos,
-		q.KeyOrderID.String(),
+		pguuid.To(q.KeyOrderID),
 		q.Limit,
 	)
 	if err != nil {
@@ -197,9 +196,9 @@ func (g *GatewayReader) Orders(ctx context.Context, q OrdersQuery) ([]TradingOrd
 	for rows.Next() {
 		var (
 			order      TradingOrder
-			orderID    string
-			accountID  string
-			closeID    *string
+			orderID    pgtype.UUID
+			accountID  pgtype.UUID
+			closeID    pgtype.UUID
 			closePrice *string
 			balance    *string
 			source     *string
@@ -214,19 +213,13 @@ func (g *GatewayReader) Orders(ctx context.Context, q OrdersQuery) ([]TradingOrd
 			return nil, tradingErr(err)
 		}
 
-		if order.OrderID, err = parseID("gateway_orders.order_id", orderID); err != nil {
-			return nil, err
-		}
-		if order.AccountID, err = parseID("gateway_orders.account_id", accountID); err != nil {
-			return nil, err
-		}
-		if closeID != nil {
-			id, err := parseID("gateway_closes.close_id", *closeID)
-			if err != nil {
-				return nil, err
-			}
+		order.OrderID = pguuid.MustFrom(orderID)
+		order.AccountID = pguuid.MustFrom(accountID)
+		// The close's columns are NULL together when the LEFT JOIN found no close
+		// row, which is an open order rather than a close with no numbers.
+		if closeID.Valid {
 			order.Close = &TradingClose{
-				CloseID:       id,
+				CloseID:       pguuid.MustFrom(closeID),
 				ClosePrice:    deref(closePrice),
 				BalanceChange: deref(balance),
 				Source:        deref(source),
@@ -248,46 +241,35 @@ func (g *GatewayReader) Orders(ctx context.Context, q OrdersQuery) ([]TradingOrd
 // not exist. See docs/adr/0002.
 func (g *GatewayReader) OrderAccount(ctx context.Context, orderID uuid.UUID) (uuid.UUID, error) {
 	var (
-		accountID string
+		accountID pgtype.UUID
 		err       error
 	)
 	err = g.pool.QueryRow(ctx,
-		`SELECT account_id::text FROM gateway_orders WHERE order_id = $1`,
-		orderID.String()).Scan(&accountID)
+		`SELECT account_id FROM gateway_orders WHERE order_id = $1`,
+		pguuid.To(orderID)).Scan(&accountID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.UUID{}, ErrNoOrder
 		}
 		return uuid.UUID{}, tradingErr(err)
 	}
-	return parseID("gateway_orders.account_id", accountID)
+	return pguuid.MustFrom(accountID), nil
 }
 
-// ordersSQL is the whole read: the user's accounts, optionally narrowed, pageed by
+// ordersSQL is the whole read: the user's accounts, optionally narrowed, paged by
 // keyset. gateway_closes.order_id is unique, so the join adds at most one close.
 const ordersSQL = `
-	SELECT o.order_id::text, o.account_id::text, o.symbol, o.side, o.amount,
+	SELECT o.order_id, o.account_id, o.symbol, o.side, o.amount,
 	       o.order_quote::text, o.margin::text, o.status, o.created_at,
 	       c.close_id::text, c.close_quote::text, c.balance_change::text, c.source, c.created_at
 	FROM gateway_orders o
 	LEFT JOIN gateway_closes c ON c.order_id = o.order_id
-	WHERE o.account_id = ANY($1::uuid[])
+	WHERE o.account_id = ANY($1)
 	  AND ($2::text = '' OR o.symbol = $2)
 	  AND ($3::text[] IS NULL OR o.status = ANY($3))
 	  AND ($4::bigint = 0 OR (o.created_at, o.order_id) < ($4, $5::uuid))
 	ORDER BY o.created_at DESC, o.order_id DESC
 	LIMIT $6`
-
-// textIDs renders ids as text for the array parameter. pgx has no codec for
-// uuid.UUID, but it does send []string as text[] and the cast to uuid[] is the
-// database's job.
-func textIDs(ids []uuid.UUID) []string {
-	out := make([]string, len(ids))
-	for i, id := range ids {
-		out[i] = id.String()
-	}
-	return out
-}
 
 func deref[T any](v *T) T {
 	var zero T

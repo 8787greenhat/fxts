@@ -5,7 +5,9 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
@@ -51,17 +53,19 @@ type tradingReader interface {
 	OrderAccount(ctx context.Context, orderID uuid.UUID) (uuid.UUID, error)
 }
 
-// publisher is the message seam. broker.Producer implements it: one topic, one
-// message, and no batching — a command is worth a round trip of its own.
+// publisher is the message seam. broker.Producer implements it: a batch of
+// messages, sent once, with no retry here — a command is worth a round trip of its
+// own, and a failed publish is a decision this service re-makes on the next request
+// rather than one it silently repeats (fxts_common/docs/adr/0008).
 type publisher interface {
-	Publish(ctx context.Context, topic string, msg broker.Message) error
+	Produce(ctx context.Context, msgs []broker.Message) error
 }
 
 // command is one thing to publish. Source is not a caller's input: it is the
 // publisher's answer to "who is sending this", derived from a role read from this
 // service's own database, which is what keeps it true after a demotion.
 type command struct {
-	Type      string
+	Type      wire.CommandType
 	Source    string
 	UserID    uuid.UUID
 	AccountID uuid.UUID
@@ -75,6 +79,9 @@ type command struct {
 // service makes goes through here, so there is one place that decides what a
 // command looks like on the wire and what gets logged about it.
 type commandPublisher struct {
-	pub   publisher
-	clock func() time.Time
+	pub publisher
+}
+
+func newCommandPublisher(pub publisher) *commandPublisher {
+	return &commandPublisher{pub: pub}
 }

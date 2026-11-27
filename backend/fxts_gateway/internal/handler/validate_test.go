@@ -7,6 +7,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
 )
@@ -251,14 +253,14 @@ func TestValidateSideAnswersTheAPIsWord(t *testing.T) {
 }
 
 func TestValidateAmount(t *testing.T) {
-	for _, in := range []int64{1, 1000, model.MaxOrderAmount} {
+	for _, in := range []int64{1, 1000, wire.MaxAmount} {
 		if got, err := ValidateAmount(in); err != nil || got != in {
 			t.Errorf("ValidateAmount(%d) = %d %v, want accepted", in, got, err)
 		}
 	}
 	// Zero and negative amounts are not "no order": a command with an amount trading
 	// cannot fill is a rejected order nobody sees.
-	for _, in := range []int64{0, -1, -1000, model.MaxOrderAmount + 1} {
+	for _, in := range []int64{0, -1, -1000, wire.MaxAmount + 1} {
 		if _, err := ValidateAmount(in); !isValidation(err) || !strings.Contains(err.Error(), "amount") {
 			t.Errorf("ValidateAmount(%d) = %v, want a failure naming amount", in, err)
 		}
@@ -323,22 +325,28 @@ func TestValidateLimit(t *testing.T) {
 	}
 }
 
+// The answers are the contract's rendering, not the text that was typed: a seed of
+// "1000" and one of "1000.0000000000" are the same money, and what reaches the topic
+// is the fixed-scale spelling fxts_trading's own producers use
+// (fxts_common/docs/adr/0005).
 func TestValidateBalance(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"1000", "1000"},
-		{"  1000  ", "1000"},
+		{"1000", "1000.0000000000"},
+		{"  1000  ", "1000.0000000000"},
 		{"1000.0000000000", "1000.0000000000"}, // trading's 10 fixed decimals
-		{"0", "0"},                             // a zero seed is a real account with nothing in it
-		{"0.5", "0.5"},
+		{"0", "0.0000000000"},                  // a zero seed is a real account with nothing in it
+		{"0.5", "0.5000000000"},
+		{"1000000000", "1000000000.0000000000"}, // the contract's ceiling is allowed
 	} {
 		got, err := ValidateBalance(tc.in)
-		if err != nil || got != tc.want {
-			t.Errorf("ValidateBalance(%q) = %q %v, want %q", tc.in, got, err, tc.want)
+		if err != nil || wire.Text(got.Money) != tc.want {
+			t.Errorf("ValidateBalance(%q) = %q %v, want %q", tc.in, wire.Text(got.Money), err, tc.want)
 		}
 	}
 	// The seed becomes quota as well as balance, so a malformed one is a broken
 	// account rather than a typo: this is cmd/accountctl's only chance to catch it.
-	for _, in := range []string{"", "   ", "-1", "-0.5", "1.", ".5", "1e3", "1,000", "abc", "1.00000000000", repeat('9', 29)} {
+	for _, in := range []string{"", "   ", "-1", "-0.5", "1.", ".5", "1e3", "1,000", "abc", "1.00000000000",
+		"1000000001", repeat('9', 29)} {
 		if _, err := ValidateBalance(in); !isValidation(err) || !strings.Contains(err.Error(), "balance") {
 			t.Errorf("ValidateBalance(%q) = %v, want a failure naming balance", in, err)
 		}

@@ -2,67 +2,61 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
+
+	"fxts_gateway/internal/metrics"
 	"fxts_gateway/internal/model"
 )
 
-func newCommandPublisher(pub publisher, clock func() time.Time) *commandPublisher {
-	if clock == nil {
-		clock = time.Now
-	}
-	return &commandPublisher{pub: pub, clock: clock}
-}
-
 // publish sends one command and waits for the broker's ack.
 //
-// command_id is minted here, fresh, and never returned: it is the key
-// fxts_trading uses to answer "duplicate", not a handle a client retries with. A
-// caller that never saw its 202 has nothing to correlate a retry against, so a
+// command_id is minted by fxts_common's wire, fresh, and never returned: it is the
+// key fxts_trading uses to answer "duplicate", not a handle a client retries with.
+// A caller that never saw its 202 has nothing to correlate a retry against, so a
 // resent request is a second order — see docs/adr/0003.
+//
+// The timestamp is the contract's own, stamped from this process's clock at the
+// moment the command is built: a gateway that stamped it differently is a gateway
+// whose commands trading answers as STALE_COMMAND.
 func (p *commandPublisher) publish(ctx context.Context, topic string, c command) error {
-	payload, err := json.Marshal(c.Payload)
+	cmd, err := wire.NewCommand(c.Type, c.Source, c.Payload)
 	if err != nil {
-		return fmt.Errorf("service: cannot render the %s payload: %w", c.Type, err)
+		return fmt.Errorf("service: cannot build the %s command: %w", c.Type, err)
 	}
-
-	commandID := uuid.NewV7()
-	env := model.Envelope{
-		CommandID:   commandID.String(),
-		CommandType: c.Type,
-		Source:      c.Source,
-		Timestamp:   p.clock().UnixNano(),
-		Payload:     payload,
-	}
-	value, err := env.Bytes()
+	value, err := cmd.Marshal()
 	if err != nil {
+		metrics.Publish(string(c.Type), "failed")
 		return fmt.Errorf("service: cannot render the %s envelope: %w", c.Type, err)
 	}
 
 	// The key is the account id, which is what keeps one account's commands in
 	// order on one partition — the same rule fxts_trading's consumers rely on.
 	msg := broker.Message{
-		Key:     []byte(c.AccountID.String()),
+		Topic:   topic,
+		Key:     c.AccountID.String(),
 		Value:   value,
-		Headers: broker.EnvelopeHeaders(env, c.AccountID),
+		Headers: commandHeaders(cmd, c.AccountID),
 	}
 
-	if err := p.pub.Publish(ctx, topic, msg); err != nil {
+	if err := p.pub.Produce(ctx, []broker.Message{msg}); err != nil {
+		metrics.Publish(string(c.Type), "failed")
 		logger.L.Error("service: publish failed",
-			"topic", topic, "command_id", commandID.String(), "command_type", c.Type,
+			"topic", topic, "command_id", cmd.CommandID.String(), "command_type", string(c.Type),
 			"user_id", c.UserID.String(), "account_id", c.AccountID.String(), "error", err.Error())
 		return fmt.Errorf("%w: %w", ErrPublishFailed, err)
 	}
+	metrics.Publish(string(c.Type), "published")
 
 	fields := []any{
 		"topic", topic,
-		"command_id", commandID.String(),
-		"command_type", c.Type,
+		"command_id", cmd.CommandID.String(),
+		"command_type", string(c.Type),
 		"source", c.Source,
 		"user_id", c.UserID.String(),
 		"account_id", c.AccountID.String(),
@@ -74,15 +68,32 @@ func (p *commandPublisher) publish(ctx context.Context, topic string, c command)
 	return nil
 }
 
+// commandHeaders are the metadata carried alongside the command bytes: what the
+// command is, who issued it, and when it was stamped. fxts_trading parses the value
+// and does not need these, but a human reading the topic does — and the account id
+// is the message key, so this is where the key and the header cannot drift. The
+// source is the caller's role as this service last read it, which is where a
+// command's provenance comes from. See docs/adr/0004.
+func commandHeaders(cmd wire.Command, accountID uuid.UUID) map[string]string {
+	return map[string]string{
+		"command_id":   cmd.CommandID.String(),
+		"command_type": string(cmd.CommandType),
+		"source":       cmd.Source,
+		"account_id":   accountID.String(),
+		"timestamp":    cmd.Timestamp.Time().UTC().Format(time.RFC3339Nano),
+	}
+}
+
 // sourceForRole is the whole source vocabulary this service can produce. Unknown
 // roles are an error rather than a guess: recording a made-up source would put a
-// lie in fxts_trading's audit trail.
+// lie in fxts_trading's audit trail. The names are the contract's, so a demotion and
+// a suspension answer the same words trading checks (docs/adr/0004).
 func sourceForRole(role string) (string, error) {
 	switch role {
 	case model.RoleUser:
-		return model.SourceGatewayUser, nil
+		return wire.SourceGatewayUser, nil
 	case model.RoleAdmin:
-		return model.SourceGatewayAdmin, nil
+		return wire.SourceGatewayAdmin, nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrRoleUnknown, role)
 	}

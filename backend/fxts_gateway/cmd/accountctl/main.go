@@ -19,10 +19,12 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"
-	"fxts_gateway/internal/logger"
+	"fxts_gateway/internal/mq"
 	"fxts_gateway/internal/repo"
 	"fxts_gateway/internal/service"
 )
@@ -30,7 +32,9 @@ import (
 const (
 	// defaultBalance is the seed a new account starts with, in quote currency.
 	// Trading seeds quota from the same number, so this is also what the account
-	// can commit on its first order.
+	// can commit on its first order. It is text rather than a decimal literal
+	// because the flag is text: handler.ValidateBalance is what turns it into the
+	// contract's money, and it is the same rule POST /orders answers a bad amount with.
 	defaultBalance = "1000000"
 
 	// provisionWait is how long to watch for fxts_trading to consume the command.
@@ -61,10 +65,6 @@ func run() error {
 		return err
 	}
 	if err := config.RequireMQ(); err != nil {
-		return err
-	}
-	topic, err := config.AccountTopic()
-	if err != nil {
 		return err
 	}
 
@@ -98,17 +98,22 @@ func run() error {
 		return err
 	}
 
-	producer, err := broker.New(broker.Kind(config.MQKind), config.KafkaBrokers, config.PulsarURL)
+	// The same startup rule the server follows, over the one topic this tool
+	// publishes to: topics are created by the deployment, with the partition count
+	// fxts_trading was built for, and a name nobody created is refused here rather
+	// than published to (fxts_common/docs/adr/0003).
+	verified, err := mq.Gate(ctx, []string{config.TopicAccounts})
+	if err != nil {
+		return err
+	}
+
+	producer, err := mq.Producer(verified)
 	if err != nil {
 		return err
 	}
 	defer producer.Close()
 
-	if err := requireTopic(ctx, producer, topic); err != nil {
-		return err
-	}
-
-	provisioner, err := service.NewProvisioner(repo.NewBindings(db), repo.NewGatewayReader(trading), producer, topic)
+	provisioner, err := service.NewProvisioner(repo.NewBindings(db), repo.NewGatewayReader(trading), producer, config.TopicAccounts)
 	if err != nil {
 		return err
 	}
@@ -134,7 +139,8 @@ func run() error {
 		"account_id", binding.AccountID.String(),
 		"user_id", binding.UserID.String(),
 		"alias", binding.Alias,
-		"topic", topic,
+		"balance", wire.Text(seed.Money),
+		"topic", config.TopicAccounts,
 	)
 
 	return reportProvisioned(ctx, provisioner, binding.AccountID)
@@ -197,18 +203,4 @@ func reportProvisioned(ctx context.Context, provisioner *service.Provisioner, ac
 		case <-ticker.C:
 		}
 	}
-}
-
-// requireTopic is the same startup rule the server follows: the topic is created
-// by the deployment, with the partition count fxts_trading was built for.
-func requireTopic(ctx context.Context, prod broker.Producer, topic string) error {
-	exists, err := prod.TopicExists(ctx, topic)
-	if err != nil {
-		return fmt.Errorf("accountctl: cannot check whether topic %q exists: %w", topic, err)
-	}
-	if !exists {
-		return fmt.Errorf("%w: %q; create it with the partition count fxts_trading was deployed with",
-			broker.ErrTopicMissing, topic)
-	}
-	return nil
 }

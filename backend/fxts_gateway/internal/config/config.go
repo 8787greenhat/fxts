@@ -1,14 +1,29 @@
+// Package config loads the gateway's process configuration from the environment.
+//
+// The platform settings — broker kind and endpoints, the operational address, this
+// instance's identity — are fxts_common's config.Platform, so all three services
+// read the same variables by the same rules and a value one service accepts cannot
+// mean something else in another (fxts_common/docs/adr/0006). What stays here is
+// what belongs to this service alone: the two signing keys, the two database URLs,
+// the ceilings on the live streams, and the rule that this instance's consumer
+// group must never be one of fxts_trading's. No other service mints tokens, reads
+// two databases, or holds sockets open on behalf of a caller.
+//
+// The topic names come from the contract's defaults (fxts_common/wire), so a
+// deployment that says nothing publishes and streams the names fxts_trading
+// consumes from — see docs/adr/0010.
 package config
 
 import (
 	"encoding/hex"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/config"
+	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
 )
 
 const (
@@ -20,14 +35,11 @@ const (
 	// pressure valve.
 	TokenSweepIntervalDefault = 5 * time.Minute
 
-	// MQ kinds accepted by MQ_KIND, the same two fxts_trading compiles in.
-	MQKafka  = "kafka"
-	MQPulsar = "pulsar"
-
 	// TradingDBMaxConnsDefault is the ceiling on the read-only pool against
 	// fxts_trading. Every request against it is one query, and the role
-	// fxts_trading grants (scripts/readonly-role.sql) has its own connection
-	// limit of 20, so a bigger pool here would only lose connections faster.
+	// fxts_trading grants (fxts_trading's scripts/readonly-role.sql) has its own
+	// connection limit of 20, so a bigger pool here would only lose connections
+	// faster.
 	TradingDBMaxConnsDefault = 5
 
 	// OrderRateDefault is how many order commands one user may publish per
@@ -70,10 +82,6 @@ const (
 	// producer with a broken clock must not be able to pin a snapshot that never
 	// ages out.
 	WSQuoteMaxSkewDefault = 5 * time.Second
-
-	// InstanceIDDefault is the suffix a group name gets when the host names no
-	// instance. One instance with no hostname is a single group, which is correct.
-	InstanceIDDefault = "0"
 )
 
 // tradingGroupPrefix is fxts_trading's namespace for its own consumer groups and
@@ -85,31 +93,36 @@ const tradingGroupPrefix = "fxts-trading-"
 // Loaded process configuration. Load populates these before the server starts;
 // they stay empty during `go test` unless a test calls Load itself.
 var (
-	JwtKey        []byte
-	RefreshKey    []byte
-	DatabaseURL   string
-	Host          string
-	Port          string
-	MaxConns      int
+	// Platform is the shared settings: the broker kind and its endpoints, the
+	// operational address and port, the instance id. main reads it, and hands the
+	// topic names to the broker gate before it connects anything.
+	Platform config.Platform
+	// InstanceID identifies this process, which is what makes a stream group
+	// per-instance. It is Platform's, kept here because the group names read it.
+	InstanceID string
+
+	JwtKey      []byte
+	RefreshKey  []byte
+	DatabaseURL string
+	// Port is the API's port — the one callers reach. The operational server is
+	// Platform.DebugPort, a different port on the same host (docs/adr/0011).
+	Port     string
+	MaxConns int
+
 	AdminUsername string
 	AdminPassword string
 	// TokenSweepInterval is how often to purge expired refresh tokens; zero
 	// means the purge worker does not run at all.
 	TokenSweepInterval time.Duration
 
-	// MQ settings. Load accepts an absent MQ_KIND, because the account API works
-	// without a broker; an entrypoint that publishes calls RequireMQ, which
-	// refuses to start instead of answering 503 on every order.
-	MQKind        string
-	KafkaBrokers  []string
-	PulsarURL     string
+	// The four topics, named by the contract rather than by this deployment:
+	// fxts_trading publishes fx.quotes and fx.trades and consumes fx.orders and
+	// fx.accounts, so the defaults are the names that work, and overriding one is
+	// a deployment where the two services have agreed to disagree.
 	TopicOrders   string
 	TopicAccounts string
-	// TopicTrades and TopicQuotes are what the two live streams read. Like the
-	// topics this service publishes, they have no default: fxts_trading owns the
-	// names, and a gateway that guessed one would stream nothing.
-	TopicTrades string
-	TopicQuotes string
+	TopicTrades   string
+	TopicQuotes   string
 
 	// GroupTrades and GroupQuotes name this instance's consumer group on Kafka and
 	// its subscription on Pulsar. They default to a name that includes
@@ -117,9 +130,6 @@ var (
 	// topic and a stream that is silently partial is not a stream (docs/adr/0007).
 	GroupTrades string
 	GroupQuotes string
-	// InstanceID distinguishes this process from the others reading the same
-	// topics. It defaults to the hostname.
-	InstanceID string
 
 	// The live-stream limits, all of them per process rather than per request.
 	WSMaxConnections   int
@@ -140,16 +150,29 @@ var (
 	OrderRatePerUserPerSec int
 )
 
-// Load reads configuration from the environment. Signing keys, this service's
-// database URL and fxts_trading's database URL have no fallback: a hard-coded
-// secret would let anyone mint an access token, and a read pool that points at
-// nothing means every account and order read fails.
+// Load reads the environment. Signing keys, this service's database URL and
+// fxts_trading's database URL have no fallback: a hard-coded secret would let
+// anyone mint an access token, and a read pool that points at nothing means every
+// account and order read fails.
 //
-// The MQ settings are not required here. Load answers for every entrypoint;
-// RequireMQ is what a process that publishes calls, and the topics it needs are
-// OrderTopic, TradesTopic and QuotesTopic. The group names always resolve,
-// because they default to a name carrying this instance's id.
+// The broker settings load without MQ_KIND — the account API works with no broker,
+// so an entrypoint that only reads can start — but RequireMQ is what any process
+// that publishes or streams calls, and it refuses to start instead of answering
+// 503 on every order. Naming MQ_KIND is held to the endpoints that kind needs even
+// here, because naming a transport is a deploy that meant to use it.
 func Load() error {
+	// 8084: the API is 8080, fxts_trading's operational port is 8081 and
+	// fxts_risk's is 8083, and 8082 is where trading's compose maps Pulsar's admin
+	// API — the endpoint PULSAR_ADMIN_URL points at in that stack, so a
+	// Pulsar-configured gateway would collide with the admin it has to reach
+	// (docs/adr/0011).
+	p, err := config.LoadPlatform("gateway", config.WithoutMQ(), config.WithDebugPort("8084"))
+	if err != nil {
+		return err
+	}
+	Platform = p
+	InstanceID = p.InstanceID
+
 	jwtKey, err := keyFromEnv("JWT_KEY")
 	if err != nil {
 		return err
@@ -158,85 +181,72 @@ func Load() error {
 	if err != nil {
 		return err
 	}
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		return fmt.Errorf("config: DATABASE_URL is not set")
-	}
-	maxConns, err := intFromEnv("DB_MAX_CONNS", 10)
+	dsn, err := env.Required("DATABASE_URL")
 	if err != nil {
 		return err
 	}
-	sweepInterval, err := durationFromEnv("TOKEN_SWEEP_INTERVAL", TokenSweepIntervalDefault)
+	maxConns, err := env.Int("DB_MAX_CONNS", 10)
 	if err != nil {
 		return err
 	}
-	tradingDSN := os.Getenv("TRADING_DATABASE_URL")
-	if tradingDSN == "" {
-		return fmt.Errorf("config: TRADING_DATABASE_URL is not set")
-	}
-	tradingConns, err := intFromEnv("TRADING_DB_MAX_CONNS", TradingDBMaxConnsDefault)
+	sweepInterval, err := env.NonNegativeDuration("TOKEN_SWEEP_INTERVAL", TokenSweepIntervalDefault)
 	if err != nil {
 		return err
 	}
-	orderRate, err := intFromEnv("ORDER_RATE_PER_USER_PER_SEC", OrderRateDefault)
+	tradingDSN, err := env.Required("TRADING_DATABASE_URL")
 	if err != nil {
 		return err
 	}
-	maxStreams, err := intFromEnv("WS_MAX_CONNECTIONS", WSMaxConnectionsDefault)
+	tradingConns, err := env.Int("TRADING_DB_MAX_CONNS", TradingDBMaxConnsDefault)
 	if err != nil {
 		return err
 	}
-	tradesPerUser, err := intFromEnv("WS_TRADES_MAX_PER_USER", WSTradesMaxPerUserDefault)
+	orderRate, err := env.Int("ORDER_RATE_PER_USER_PER_SEC", OrderRateDefault)
 	if err != nil {
 		return err
 	}
-	sendQueue, err := intFromEnv("WS_SEND_QUEUE_MAX", WSSendQueueMaxDefault)
+	maxStreams, err := env.Int("WS_MAX_CONNECTIONS", WSMaxConnectionsDefault)
 	if err != nil {
 		return err
 	}
-	pingInterval, err := positiveDurationFromEnv("WS_PING_INTERVAL", WSPingIntervalDefault)
+	tradesPerUser, err := env.Int("WS_TRADES_MAX_PER_USER", WSTradesMaxPerUserDefault)
 	if err != nil {
 		return err
 	}
-	quoteAge, err := positiveDurationFromEnv("WS_QUOTE_MAX_AGE", WSQuoteMaxAgeDefault)
+	sendQueue, err := env.Int("WS_SEND_QUEUE_MAX", WSSendQueueMaxDefault)
 	if err != nil {
 		return err
 	}
-	quoteSkew, err := positiveDurationFromEnv("WS_QUOTE_MAX_SKEW", WSQuoteMaxSkewDefault)
+	pingInterval, err := positiveDuration("WS_PING_INTERVAL", WSPingIntervalDefault)
 	if err != nil {
 		return err
 	}
-	instanceID := instanceIDFromEnv()
-	// MQ_KIND is allowed to be absent here. A typo is not: an unset kind means
-	// "this deployment does not publish", a wrong one means someone meant to.
-	kind := strings.ToLower(strings.TrimSpace(os.Getenv("MQ_KIND")))
-	if kind != "" && kind != MQKafka && kind != MQPulsar {
-		return fmt.Errorf("config: MQ_KIND must be %q or %q, got %q", MQKafka, MQPulsar, kind)
+	quoteAge, err := positiveDuration("WS_QUOTE_MAX_AGE", WSQuoteMaxAgeDefault)
+	if err != nil {
+		return err
 	}
-	kafkaBrokers := csvFromEnv("KAFKA_BROKERS")
+	quoteSkew, err := positiveDuration("WS_QUOTE_MAX_SKEW", WSQuoteMaxSkewDefault)
+	if err != nil {
+		return err
+	}
 
 	JwtKey = jwtKey
 	RefreshKey = refreshKey
 	DatabaseURL = dsn
-	Host = stringFromEnv("HOST", "0.0.0.0")
-	Port = stringFromEnv("PORT", "8080")
+	Port = env.String("PORT", "8080")
 	MaxConns = maxConns
-	AdminUsername = os.Getenv("ADMIN_USERNAME")
-	AdminPassword = os.Getenv("ADMIN_PASSWORD")
+	AdminUsername = env.String("ADMIN_USERNAME", "")
+	AdminPassword = env.String("ADMIN_PASSWORD", "")
 	TokenSweepInterval = sweepInterval
-	MQKind = kind
-	KafkaBrokers = kafkaBrokers
-	PulsarURL = os.Getenv("PULSAR_URL")
-	TopicOrders = os.Getenv("TOPIC_ORDERS")
-	TopicAccounts = os.Getenv("TOPIC_ACCOUNTS")
 	TradingDatabaseURL = tradingDSN
 	TradingDBMaxConns = tradingConns
 	OrderRatePerUserPerSec = orderRate
-	TopicTrades = strings.TrimSpace(os.Getenv("TOPIC_TRADES"))
-	TopicQuotes = strings.TrimSpace(os.Getenv("TOPIC_QUOTES"))
-	InstanceID = instanceID
-	GroupTrades = strings.TrimSpace(stringFromEnv("GROUP_TRADES", "fxts-gateway-trades-"+instanceID))
-	GroupQuotes = strings.TrimSpace(stringFromEnv("GROUP_QUOTES", "fxts-gateway-quotes-"+instanceID))
+	TopicOrders = env.String("TOPIC_ORDERS", wire.TopicOrders)
+	TopicAccounts = env.String("TOPIC_ACCOUNTS", wire.TopicAccounts)
+	TopicTrades = env.String("TOPIC_TRADES", wire.TopicTrades)
+	TopicQuotes = env.String("TOPIC_QUOTES", wire.TopicQuotes)
+	GroupTrades = strings.TrimSpace(env.String("GROUP_TRADES", "fxts-gateway-trades-"+InstanceID))
+	GroupQuotes = strings.TrimSpace(env.String("GROUP_QUOTES", "fxts-gateway-quotes-"+InstanceID))
 	WSMaxConnections = maxStreams
 	WSTradesMaxPerUser = tradesPerUser
 	WSSendQueueMax = sendQueue
@@ -246,59 +256,11 @@ func Load() error {
 	return nil
 }
 
-// RequireMQ checks the driver settings for a process that publishes. Unlike the
-// rest of Load, this one is fatal: a gateway that cannot reach the broker cannot
-// accept an order, and starting anyway would mean answering 503 forever.
-func RequireMQ() error {
-	if MQKind == "" {
-		return fmt.Errorf("config: MQ_KIND is not set (expected %q or %q)", MQKafka, MQPulsar)
-	}
-	if MQKind == MQKafka && len(KafkaBrokers) == 0 {
-		return fmt.Errorf("config: KAFKA_BROKERS is not set")
-	}
-	if MQKind == MQPulsar && PulsarURL == "" {
-		return fmt.Errorf("config: PULSAR_URL is not set")
-	}
-	return nil
-}
-
-// OrderTopic is the topic POST /orders publishes to. There is no default: fxts_trading
-// owns the topic names, and a gateway that guessed one would publish into a topic
-// nobody reads.
-func OrderTopic() (string, error) {
-	if TopicOrders == "" {
-		return "", fmt.Errorf("config: TOPIC_ORDERS is not set")
-	}
-	return TopicOrders, nil
-}
-
-// AccountTopic is the topic cmd/accountctl publishes account creation to. It is a
-// separate question from OrderTopic: the script never places an order, so it must
-// not be blocked by a missing TOPIC_ORDERS.
-func AccountTopic() (string, error) {
-	if TopicAccounts == "" {
-		return "", fmt.Errorf("config: TOPIC_ACCOUNTS is not set")
-	}
-	return TopicAccounts, nil
-}
-
-// TradesTopic is the topic GET /ws/trades reads. There is no default, for the same
-// reason OrderTopic has none: fxts_trading owns the name, and a gateway that
-// guessed one would stream nothing to every caller while answering 101 upgrades.
-func TradesTopic() (string, error) {
-	if TopicTrades == "" {
-		return "", fmt.Errorf("config: TOPIC_TRADES is not set")
-	}
-	return TopicTrades, nil
-}
-
-// QuotesTopic is the topic GET /ws/quotes reads.
-func QuotesTopic() (string, error) {
-	if TopicQuotes == "" {
-		return "", fmt.Errorf("config: TOPIC_QUOTES is not set")
-	}
-	return TopicQuotes, nil
-}
+// RequireMQ checks the settings for a process that publishes or streams. It is the
+// shared rule, so it also gates PULSAR_ADMIN_URL: on Pulsar the gate can only ask
+// whether the topics exist over the admin API, and a gateway that cannot ask would
+// subscribe to names nobody created (fxts_common/docs/adr/0009).
+func RequireMQ() error { return Platform.RequireMQ() }
 
 // TradesGroup names this instance's consumer group on Kafka and its subscription
 // on Pulsar for the trade topic.
@@ -329,7 +291,7 @@ func streamGroup(name, env string) (string, error) {
 
 // keyFromEnv reads a 64-char hex secret and decodes it to 32 raw bytes.
 func keyFromEnv(name string) ([]byte, error) {
-	v := os.Getenv(name)
+	v := env.String(name, "")
 	if v == "" {
 		return nil, fmt.Errorf("config: %s is not set", name)
 	}
@@ -344,87 +306,19 @@ func keyFromEnv(name string) ([]byte, error) {
 	return key, nil
 }
 
-func stringFromEnv(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-
-// csvFromEnv splits a comma-separated list, dropping empty entries so "a,,b" and
-// "a, b" both read as two brokers. There is nothing to get wrong here: a malformed
-// host is the broker's problem when it connects, not this parser's.
-func csvFromEnv(name string) []string {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return nil
-	}
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func intFromEnv(name string, fallback int) (int, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return fallback, nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 1 {
-		return 0, fmt.Errorf("config: %s must be a positive integer, got %q", name, v)
-	}
-	return n, nil
-}
-
-// durationFromEnv reads a Go duration, such as "5m". Zero is a legal value and
-// means "off". A typo is fatal rather than defaulted: a silently ignored
-// interval is how a cleanup job ends up never running.
-func durationFromEnv(name string, fallback time.Duration) (time.Duration, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return fallback, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		return 0, fmt.Errorf("config: %s must be a duration such as 5m or 0, got %q", name, v)
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("config: %s must not be negative, got %q", name, v)
-	}
-	return d, nil
-}
-
-// positiveDurationFromEnv reads a Go duration that must be greater than zero. A
-// stream knob set to zero is a mistake rather than a mode: no ping interval means
-// a client that vanished without a close frame keeps its stream slot forever, and
-// no freshness window means the snapshot answers stale prices as if they were live.
-func positiveDurationFromEnv(name string, fallback time.Duration) (time.Duration, error) {
-	d, err := durationFromEnv(name, fallback)
+// positiveDuration reads a Go duration that must be greater than zero: env's own
+// rule refuses a typo and a negative value, and this service's rule is what refuses
+// zero. A stream knob set to zero is a mistake rather than a mode: no ping interval
+// means a client that vanished without a close frame keeps its stream slot forever,
+// and no freshness window means the snapshot answers stale prices as if they were
+// live.
+func positiveDuration(name string, fallback time.Duration) (time.Duration, error) {
+	d, err := env.Duration(name, fallback)
 	if err != nil {
 		return 0, err
 	}
 	if d <= 0 {
-		return 0, fmt.Errorf("config: %s must be positive, got %q", name, os.Getenv(name))
+		return 0, fmt.Errorf("config: %s must be positive, got %q", name, env.String(name, ""))
 	}
 	return d, nil
-}
-
-// instanceIDFromEnv names this instance for its group names: INSTANCE_ID if set,
-// the hostname otherwise, and InstanceIDDefault when the host does not name
-// itself. fxts_trading resolves the same precedence, so one deploy gives both
-// services matching suffixes and a group name that cannot collide with theirs.
-func instanceIDFromEnv() string {
-	if v := strings.TrimSpace(os.Getenv("INSTANCE_ID")); v != "" {
-		return v
-	}
-	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
-		return strings.TrimSpace(host)
-	}
-	return InstanceIDDefault
 }

@@ -26,12 +26,6 @@ const (
 	ActionClose = "close"
 )
 
-// Money values cross the API as strings, never numbers: fxts_trading's money is
-// exact decimal with 10 fixed decimals, and a JSON float cannot hold that.
-const (
-	MaxOrderAmount = 1_000_000_000
-)
-
 // The page size's bounds, part of the API contract like the amount ceiling. The
 // default is generous enough that a client rarely sees a second page, and the
 // ceiling is what keeps one request from asking for every order a user has ever had.

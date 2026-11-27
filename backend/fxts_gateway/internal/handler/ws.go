@@ -9,8 +9,8 @@ import (
 	"uuid"
 
 	"github.com/coder/websocket"
+	"github.com/kurotail/fxts_common/logger"
 
-	"fxts_gateway/internal/logger"
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
 	"fxts_gateway/internal/stream"

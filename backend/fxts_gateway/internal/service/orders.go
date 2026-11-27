@@ -8,8 +8,10 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
@@ -42,7 +44,7 @@ func NewOrders(bindings bindingStore, trading tradingReader, pub publisher, orde
 	return &Orders{
 		bindings: bindings,
 		trading:  trading,
-		commands: newCommandPublisher(pub, nil),
+		commands: newCommandPublisher(pub),
 		topic:    orderTopic,
 	}, nil
 }
@@ -180,11 +182,11 @@ func (s *Orders) publishPlace(ctx context.Context, userID uuid.UUID, req model.O
 	// chooses it and tells the client what it chose.
 	orderID := uuid.NewV7()
 	err := s.commands.publish(ctx, s.topic, command{
-		Type:      model.CmdPlaceOrder,
+		Type:      wire.PlaceOrder,
 		Source:    source,
 		UserID:    userID,
 		AccountID: req.AccountID,
-		Payload: model.PlaceOrderPayload{
+		Payload: wire.PlaceOrderPayload{
 			UserID:    userID,
 			AccountID: req.AccountID,
 			OrderID:   orderID,
@@ -221,11 +223,11 @@ func (s *Orders) publishClose(ctx context.Context, userID uuid.UUID, req model.O
 	}
 
 	err = s.commands.publish(ctx, s.topic, command{
-		Type:      model.CmdCloseOrder,
+		Type:      wire.CloseOrder,
 		Source:    source,
 		UserID:    userID,
 		AccountID: req.AccountID,
-		Payload: model.CloseOrderPayload{
+		Payload: wire.CloseOrderPayload{
 			UserID:    userID,
 			AccountID: req.AccountID,
 			CloseID:   uuid.NewV7(),
@@ -239,23 +241,16 @@ func (s *Orders) publishClose(ctx context.Context, userID uuid.UUID, req model.O
 	return model.OrderResult{OrderID: req.OrderID.String(), Status: model.OrderPending}, nil
 }
 
-// fxts_trading's wire vocabulary. Its columns CHECK these words, so they are what
-// goes on the topic and nowhere else: the API keeps the shorter words a client would
-// write (see internal/model/order.go) and this service translates at the seam.
-const (
-	tradingSideBuy  = "BUY"
-	tradingSideSell = "SELL"
-)
-
-// tradingSide answers the word fxts_trading stores for a side. An input that is not
-// one of the API's two answers empty rather than guessing BUY: a command carrying a
-// side nobody chose is a bug worth seeing in the payload, not one filled in quietly.
+// tradingSide answers the word fxts_trading stores for a side, which is the
+// contract's own BUY and SELL. An input that is not one of the API's two answers
+// empty rather than guessing BUY: a command carrying a side nobody chose is a bug
+// worth seeing in the payload, not one filled in quietly.
 func tradingSide(side string) string {
 	switch side {
 	case model.SideBuy:
-		return tradingSideBuy
+		return wire.SideBuy
 	case model.SideSell:
-		return tradingSideSell
+		return wire.SideSell
 	default:
 		return ""
 	}

@@ -4,8 +4,9 @@ import (
 	"context"
 	"time"
 
-	"fxts_gateway/internal/broker"
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+
 	"fxts_gateway/internal/stream"
 )
 
@@ -13,6 +14,11 @@ import (
 // to survive a broker restart that happens during a deploy; the ceiling is low
 // enough that an hour-long outage still means one reconnect every ten seconds rather
 // than a stream that stopped answering an hour ago and never says so again.
+//
+// The loop is this service's own, and stays so: the shared module publishes no retry
+// policy on purpose (fxts_common/docs/adr/0008). What a retry means here is not a
+// resend — it is a socket that stays open and a caller that is told the stream paused
+// and then told it resumed, which only the process holding the sockets can decide.
 const (
 	streamRetryFirst = 250 * time.Millisecond
 	streamRetryMax   = 10 * time.Second
@@ -29,7 +35,8 @@ const (
 //
 // `done` is closed when this stops for good, which is what keeps the process from
 // exiting while a consumer is still reaching a broker it should have left.
-func runStream(ctx context.Context, hub *stream.Hub, name string, handler broker.Handler, open func() (broker.Consumer, error), done chan<- struct{}) {
+func runStream(ctx context.Context, hub *stream.Hub, lag *streamLag, name string,
+	handler broker.Handler, open func() (broker.Consumer, error), done chan<- struct{}) {
 	defer close(done)
 
 	backoff := streamRetryFirst
@@ -49,10 +56,12 @@ func runStream(ctx context.Context, hub *stream.Hub, name string, handler broker
 			continue
 		}
 
+		lag.set(name, consumer)
 		hub.Resume(name)
 		logger.L.Info("stream: reading", "stream", name)
 		err = consumer.Start(ctx, handler)
 		consumer.Close()
+		lag.clear(name)
 
 		if ctx.Err() != nil {
 			logger.L.Info("stream: stopped reading", "stream", name)

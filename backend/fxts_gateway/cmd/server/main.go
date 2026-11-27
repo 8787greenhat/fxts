@@ -1,4 +1,5 @@
-// Command server runs the fxts_gateway HTTP API.
+// Command server runs the fxts_gateway HTTP API: the account and order endpoints,
+// and the two live streams that carry fxts_trading's messages to a caller's socket.
 package main
 
 import (
@@ -9,14 +10,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
-	"fxts_gateway/internal/broker"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/debug"
+	"github.com/kurotail/fxts_common/logger"
+
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"
-	"fxts_gateway/internal/logger"
+	"fxts_gateway/internal/httplog"
+	"fxts_gateway/internal/metrics"
 	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/mq"
 	"fxts_gateway/internal/repo"
 	"fxts_gateway/internal/service"
 	"fxts_gateway/internal/stream"
@@ -25,6 +32,11 @@ import (
 // shutdownTimeout bounds how long in-flight requests may finish after SIGINT or
 // SIGTERM, which is how podman stops the container.
 const shutdownTimeout = 10 * time.Second
+
+// metricsInterval is how often the gauges nothing else reports are refreshed: open
+// streams, the market buffer, consumer lag, the two pools. The counters move when
+// the thing they count happens; these only move when someone looks.
+const metricsInterval = 5 * time.Second
 
 func main() {
 	if err := run(); err != nil {
@@ -41,22 +53,6 @@ func run() error {
 	// answer anything. Starting without them would mean serving a GET /orders that
 	// works and a POST /orders that fails on every request.
 	if err := config.RequireMQ(); err != nil {
-		return err
-	}
-	orderTopic, err := config.OrderTopic()
-	if err != nil {
-		return err
-	}
-	// The two topics the live streams read are checked here as well, for the same
-	// reason as the one this service publishes: a gateway that starts against a
-	// topic nobody created answers 101 Switching Protocols and then streams nothing,
-	// which is the worst possible failure for a caller — it looks like it worked.
-	tradesTopic, err := config.TradesTopic()
-	if err != nil {
-		return err
-	}
-	quotesTopic, err := config.QuotesTopic()
-	if err != nil {
 		return err
 	}
 	// The group names are checked before anything connects: a gateway pointed at a
@@ -97,21 +93,22 @@ func run() error {
 		return err
 	}
 
-	producer, err := broker.New(broker.Kind(config.MQKind), config.KafkaBrokers, config.PulsarURL)
+	// The gate is the shared startup rule: it asks the broker whether every topic
+	// this process will touch exists, and refuses to start when one does not
+	// (fxts_common/docs/adr/0003). The three are asked in one pass, because a
+	// gateway that started against two of them would answer 101 Switching Protocols
+	// and stream nothing on the third — the worst failure a caller can be given.
+	topics := []string{config.TopicOrders, config.TopicTrades, config.TopicQuotes}
+	verified, err := mq.Gate(ctx, topics)
+	if err != nil {
+		return err
+	}
+
+	producer, err := mq.Producer(verified)
 	if err != nil {
 		return err
 	}
 	defer producer.Close()
-
-	if err := requireTopic(ctx, producer, orderTopic); err != nil {
-		return err
-	}
-	if err := requireTopic(ctx, producer, tradesTopic); err != nil {
-		return err
-	}
-	if err := requireTopic(ctx, producer, quotesTopic); err != nil {
-		return err
-	}
 
 	users := repo.NewUsers(db)
 	tokens := repo.NewTokens(db)
@@ -125,7 +122,7 @@ func run() error {
 	authService := service.NewAuth(users, tokens)
 	userService := service.NewUsers(users, tokens)
 	accountService := service.NewAccounts(bindings, reader)
-	orderService, err := service.NewOrders(bindings, reader, producer, orderTopic)
+	orderService, err := service.NewOrders(bindings, reader, producer, config.TopicOrders)
 	if err != nil {
 		return err
 	}
@@ -138,29 +135,20 @@ func run() error {
 		QuoteMaxSkew:     config.WSQuoteMaxSkew,
 	})
 
-	mqKind := broker.Kind(config.MQKind)
-	streamOptions := func(topic, group string) broker.ConsumerOptions {
-		return broker.ConsumerOptions{
-			KafkaBrokers: config.KafkaBrokers,
-			PulsarURL:    config.PulsarURL,
-			Topic:        topic,
-			Group:        group,
-		}
-	}
-
 	// The two consumers start before the listener: a stream opened one second after
 	// startup should already be seeing the topic, and a broker that cannot be
 	// subscribed to is reported as a paused stream rather than as a first connection
 	// that got nothing.
+	lag := &streamLag{}
 	tradesDone := make(chan struct{})
 	quotesDone := make(chan struct{})
-	go runStream(ctx, hub, model.StreamTrades, hub.Trades,
+	go runStream(ctx, hub, lag, model.StreamTrades, hub.Trades,
 		func() (broker.Consumer, error) {
-			return broker.NewConsumer(mqKind, streamOptions(tradesTopic, tradesGroup))
+			return streamConsumer(verified, config.TopicTrades, tradesGroup)
 		}, tradesDone)
-	go runStream(ctx, hub, model.StreamQuotes, hub.Quotes,
+	go runStream(ctx, hub, lag, model.StreamQuotes, hub.Quotes,
 		func() (broker.Consumer, error) {
-			return broker.NewConsumer(mqKind, streamOptions(quotesTopic, quotesGroup))
+			return streamConsumer(verified, config.TopicQuotes, quotesGroup)
 		}, quotesDone)
 
 	mux := handler.Routes(
@@ -172,14 +160,30 @@ func run() error {
 		handler.NewOrderHandler(orderService, authService, handler.NewRateLimiter(config.OrderRatePerUserPerSec, nil)),
 		handler.NewWSHandler(authService, userService, accountService, hub, config.WSPingInterval),
 	)
-	logger.L.Info("server: publishing order commands", "kind", config.MQKind, "topic", orderTopic)
+	logger.L.Info("server: publishing order commands",
+		"kind", config.Platform.BrokerKind, "topic", config.TopicOrders)
 	logger.L.Info("server: streaming trade events",
-		"kind", config.MQKind, "topic", tradesTopic, "group", tradesGroup,
+		"kind", config.Platform.BrokerKind, "topic", config.TopicTrades, "group", tradesGroup,
 		"max_connections", config.WSMaxConnections, "trades_per_user", config.WSTradesMaxPerUser,
 		"send_queue", config.WSSendQueueMax, "ping", config.WSPingInterval.String())
 	logger.L.Info("server: streaming quote batches",
-		"kind", config.MQKind, "topic", quotesTopic, "group", quotesGroup,
-		"quote_max_age", config.WSQuoteMaxAge.String())
+		"kind", config.Platform.BrokerKind, "topic", config.TopicQuotes, "group", quotesGroup,
+		"quote_max_age", config.WSQuoteMaxAge.String(), "quote_max_skew", config.WSQuoteMaxSkew.String())
+	logger.L.Info("instance identity", "instance_id", config.InstanceID)
+
+	// The operational server is a port of its own: /healthz, /readyz, /metrics and
+	// pprof never sit on the port callers reach, because that port is the one a
+	// proxy routes and the one a caller can hit (docs/adr/0011).
+	operational := debug.New(config.Platform.Host, config.Platform.DebugPort, metrics.Registry)
+	go debug.Observe(ctx, metricsInterval, func() {
+		now := time.Now()
+		hub.ObserveMetrics(now)
+		metrics.Lag(lag.lag())
+		gatewayInUse, gatewayMax := db.PoolStats()
+		metrics.Pool("gateway", gatewayInUse, gatewayMax)
+		tradingInUse, tradingMax := trading.PoolStats()
+		metrics.Pool("trading", tradingInUse, tradingMax)
+	})
 
 	// The sweep runs on the request pool but not on the request path. Joining it
 	// below is what stops it from reaching a pool that has already been closed.
@@ -193,7 +197,7 @@ func run() error {
 	}
 
 	server := &http.Server{
-		Addr: net.JoinHostPort(config.Host, config.Port),
+		Addr: net.JoinHostPort(config.Platform.Host, config.Port),
 		// ReadHeaderTimeout bounds a slowloris-style request. It does not apply to an
 		// upgraded connection — headers are already read by then — so a stream is
 		// bounded instead by the pong deadline in internal/handler, which is what
@@ -201,7 +205,7 @@ func run() error {
 		// WriteTimeout stay unwritten: either one would kill a stream that has
 		// nothing to say (docs/TODO.md).
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler:           logger.RequestLogger(handler.JSONErrors(mux)),
+		Handler:           httplog.Wrap(handler.JSONErrors(mux)),
 	}
 
 	serveErr := make(chan error, 1)
@@ -209,17 +213,38 @@ func run() error {
 		serveErr <- server.ListenAndServe()
 	}()
 
+	operationalErr := make(chan error, 1)
+	go func() {
+		operationalErr <- operational.Serve(ctx, 3*time.Second)
+	}()
+
 	logger.L.Info("server: listening", "addr", server.Addr)
+	logger.L.Info("server: serving the operational endpoints", "addr", operational.Addr())
+
+	// Ready is said once everything a stream needs exists: both databases answered,
+	// the gate confirmed the topics, the consumers have been started, and the API is
+	// listening. /healthz answers for a process that is running; this is the process
+	// saying it can hold a socket open and answer it (docs/adr/0011).
+	debug.SetReady(true)
 
 	var serveResult error
 	select {
 	case err := <-serveErr:
 		serveResult = err
-		stop() // cancel ctx so the sweep ends instead of ticking forever
+		stop() // cancel ctx so the sweep, the streams and the operational port end
+	case err := <-operationalErr:
+		// The operational port is not the API, but a process whose operator cannot
+		// read it is a process nobody can debug: treat it as a failure and leave.
+		serveResult = err
+		stop()
 	case <-ctx.Done():
 		logger.L.Info("server: shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
+		// Ready is withdrawn first: an orchestrator that rolls this process while it
+		// is draining should stop sending work to it, and a stream that is about to
+		// be ended is not ready.
+		debug.SetReady(false)
 		// The streams end first, inside the same window. An upgraded connection is
 		// only finished when its handler returns, and server.Shutdown waits for
 		// exactly that — so ending the hub here is what turns SIGTERM into a close
@@ -240,6 +265,66 @@ func run() error {
 		return nil
 	}
 	return serveResult
+}
+
+// streamConsumer builds one stream's consumer. Both streams are read per instance —
+// a Kafka group named for this instance, and a Pulsar subscription named for it —
+// because a stream that received a share of the topic would look healthy and be
+// wrong (docs/adr/0007), and neither is Key_Shared for the same reason: routing one
+// account's events to one instance would leave the other instances' sockets silent.
+//
+// Neither starts from the beginning of its topic. A gateway that replayed a whole
+// quote topic at startup would buffer prices every freshness rule then refuses, and
+// a trade stream that replayed history would resend events the caller has already
+// read. A new group therefore starts where the topic is now, which is what it used
+// to do before the seam was shared.
+func streamConsumer(verified *broker.Topics, topic, group string) (broker.Consumer, error) {
+	return mq.Consumer(mq.ConsumerOptions{
+		Topic:    topic,
+		Group:    group,
+		Verified: verified,
+		// Pulsar holds this many messages before the broker stops dispatching, so a
+		// socket that has stopped reading pushes the backlog onto the broker rather
+		// than into this process — the same ceiling the per-connection queue uses.
+		ReceiverSize: config.WSSendQueueMax,
+	})
+}
+
+// streamLag remembers the consumer each stream is reading through, so the
+// operational loop can ask for lag while a stream is between consumers. Between two
+// attempts there is no consumer to ask, and the last number reported is what stays
+// on /metrics rather than a zero that reads as a caught-up topic.
+type streamLag struct {
+	mu        sync.Mutex
+	consumers map[string]broker.Consumer
+}
+
+func (l *streamLag) set(name string, c broker.Consumer) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.consumers == nil {
+		l.consumers = map[string]broker.Consumer{}
+	}
+	l.consumers[name] = c
+}
+
+func (l *streamLag) clear(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.consumers, name)
+}
+
+// lag merges what each live consumer reports, keyed by topic.
+func (l *streamLag) lag() map[string]int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]int64{}
+	for _, c := range l.consumers {
+		for topic, n := range c.Lag() {
+			out[topic] = n
+		}
+	}
+	return out
 }
 
 // seedAdmin checks the ADMIN_* pair with the same rules the API refuses a malformed
@@ -266,21 +351,4 @@ func seedAdmin(ctx context.Context, users *repo.Users, username, password string
 		}
 	}
 	return service.SeedAdmin(ctx, users, username, password)
-}
-
-// requireTopic fails startup when a configured topic is not on the cluster.
-// Neither driver creates one on demand: fxts_trading was deployed with a partition
-// count, and a broker that auto-created the topic on our first publish would give
-// it the cluster default instead, silently changing how commands spread. A missing
-// topic is therefore a deployment mistake to report, not a topic to invent.
-func requireTopic(ctx context.Context, prod broker.Producer, topic string) error {
-	exists, err := prod.TopicExists(ctx, topic)
-	if err != nil {
-		return fmt.Errorf("server: cannot check whether topic %q exists: %w", topic, err)
-	}
-	if !exists {
-		return fmt.Errorf("%w: %q; create it with the partition count fxts_trading was deployed with",
-			broker.ErrTopicMissing, topic)
-	}
-	return nil
 }

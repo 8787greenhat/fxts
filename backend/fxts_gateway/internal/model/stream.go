@@ -1,14 +1,27 @@
 package model
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
-	"regexp"
 	"strings"
 	"time"
+	"uuid"
+
+	"github.com/kurotail/fxts_common/wire"
 )
+
+// This file is the streams' edge: what fxts_common's contract says becomes what
+// this API says. Decoding and structural refusal are the contract's
+// (fxts_common/wire, fxts_common/docs/MESSAGES.md); what stays here is the
+// translation a caller of GET /ws/trades and GET /ws/quotes is promised, and the
+// two refusals that belong to a stream rather than to a contract — a command type
+// that moves an account rather than an order, and an event with no account to
+// send it to. See docs/adr/0006 for why field rules live here at all.
+//
+// Money and prices cross this edge as the text the producer wrote. The contract
+// also holds them as exact decimals, and a stream that forwarded those would be
+// forwarding its own rounding of a producer's price; AskText and BidText exist so
+// it does not have to (fxts_common/wire/quotes.go).
 
 // The frame types the two streams answer with. Every frame names itself in
 // `type`, so a caller can tell a trade event from a quote batch without having
@@ -22,8 +35,8 @@ const (
 )
 
 // Trade event statuses, spelled as this API spells them. fxts_trading writes
-// OK/REJECTED/FAILED, and the translation happens here rather than in a query:
-// the same rule that lowercases an order status (docs/adr/0006). `ok` says the
+// OK/REJECTED/FAILED, and the translation happens here rather than in a query: the
+// same rule that lowercases an order status (docs/adr/0006). `ok` says the
 // command took effect, never that a position is gone.
 const (
 	EventOK       = "ok"
@@ -67,7 +80,7 @@ const (
 // only key it was ever given (docs/adr/0008). Detail is fxts_trading's own text,
 // for the logs; what a caller sees is MessageFor.
 type TradeEvent struct {
-	CommandID   string
+	CommandID   uuid.UUID
 	AccountID   string
 	CommandType string
 	Timestamp   time.Time
@@ -145,188 +158,105 @@ type StreamCloseOrder struct {
 	QuotaAfter     string `json:"quota_after,omitempty"`
 }
 
-// wireTradeEvent is one fx.trades message as fxts_trading writes it. schema_version,
-// command_id and source are read or ignored rather than checked: adding a field is
-// backward compatible, and a gateway that refused a newer version would stop
-// streaming the moment trading added one.
-type wireTradeEvent struct {
-	CommandID   string          `json:"command_id"`
-	CommandType string          `json:"command_type"`
-	AccountID   string          `json:"account_id,omitempty"`
-	Timestamp   int64           `json:"timestamp"`
-	Status      string          `json:"status"`
-	ErrorCode   string          `json:"error_code,omitempty"`
-	Error       string          `json:"error,omitempty"`
-	Data        json.RawMessage `json:"data,omitempty"`
-}
-
-// ParseTradeEvent decodes one fx.trades message into this API's dialect, and
-// refuses one the stream has no business forwarding: an unknown status, an
-// account command, an event with no account to send it to, or an event with no
-// stamp to order it by. A refused event is a log line, not a closed connection —
-// trading's dead-letter path is another service's problem, and this edge must not
-// lose the rest of the topic over it.
+// ParseTradeEvent decodes one fx.trades message into this API's dialect. The
+// contract does the structural part — JSON, schema_version, a command_type or
+// status it has never heard of, an id that is not a uuid — and refuses the message
+// outright (fxts_common/wire/events.go). What this edge adds is the two things a
+// stream has to know and a contract does not: that an account command is not a
+// trade, and that an event naming no account has no connection to be sent to.
+//
+// A refused event is a log line, not a closed connection — trading's dead-letter
+// path is another service's problem, and this edge must not lose the rest of the
+// topic over it.
 func ParseTradeEvent(raw []byte) (TradeEvent, error) {
-	var w wireTradeEvent
-	if err := json.Unmarshal(raw, &w); err != nil {
-		return TradeEvent{}, fmt.Errorf("trade event is not valid JSON: %v", err)
+	e, err := wire.ParseEvent(raw)
+	if err != nil {
+		return TradeEvent{}, err
 	}
 
-	status := strings.ToLower(w.Status)
-	switch status {
-	case EventOK, EventRejected, EventFailed:
-	default:
-		return TradeEvent{}, fmt.Errorf("trade event status %q is not one this stream forwards", w.Status)
-	}
-
-	commandType := strings.ToLower(w.CommandType)
-	switch commandType {
-	case EventPlaceOrder, EventCloseOrder, EventForceClose:
-	default:
-		return TradeEvent{}, fmt.Errorf("command type %q is not an order event", w.CommandType)
+	commandType := wire.CommandType(e.CommandType)
+	if !commandType.IsTrade() {
+		return TradeEvent{}, fmt.Errorf("command type %q is not an order event", e.CommandType)
 	}
 
 	// An event with no account id is one trading could not read the payload of.
 	// There is no connection to route it to, and the zero uuid would read as an
 	// account that exists.
-	if w.AccountID == "" {
+	accountID, ok := e.Account()
+	if !ok {
 		return TradeEvent{}, errors.New("trade event names no account")
 	}
-	if w.Timestamp <= 0 {
+	if e.Timestamp <= 0 {
 		return TradeEvent{}, errors.New("trade event carries no timestamp")
 	}
 
 	event := TradeEvent{
-		CommandID:   w.CommandID,
-		AccountID:   w.AccountID,
-		CommandType: commandType,
-		Timestamp:   time.Unix(0, w.Timestamp).UTC(),
-		Status:      status,
-		ErrorCode:   strings.ToLower(w.ErrorCode),
-		Detail:      w.Error,
+		CommandID:   e.CommandID,
+		AccountID:   accountID.String(),
+		CommandType: tradeEventCommand(commandType),
+		Timestamp:   time.Unix(0, e.Timestamp).UTC(),
+		Status:      tradeEventStatus(e.Status),
+		ErrorCode:   strings.ToLower(e.ErrorCode),
+		Detail:      e.Error,
 	}
 
-	if len(w.Data) == 0 || string(w.Data) == "null" {
+	// Only an OK event carries a data block. Reading one that is absent would be
+	// guessing at a shape trading only writes when the command took effect.
+	if len(e.Data) == 0 || string(e.Data) == "null" {
 		return event, nil
 	}
-	switch commandType {
-	case EventPlaceOrder:
-		var data StreamPlaceOrder
-		if err := json.Unmarshal(w.Data, &data); err != nil {
+	if commandType == wire.PlaceOrder {
+		data, err := e.PlaceOrderData()
+		if err != nil {
 			return TradeEvent{}, fmt.Errorf("place_order event data has the wrong shape: %v", err)
 		}
-		data.Side = strings.ToLower(data.Side)
-		event.Data = data
-	default:
-		var data StreamCloseOrder
-		if err := json.Unmarshal(w.Data, &data); err != nil {
-			return TradeEvent{}, fmt.Errorf("%s event data has the wrong shape: %v", commandType, err)
+		event.Data = StreamPlaceOrder{
+			OrderID:    data.OrderID,
+			Symbol:     data.Symbol,
+			Side:       strings.ToLower(data.Side),
+			Amount:     data.Amount,
+			OrderQuote: wire.Text(data.OrderQuote.Money),
+			Margin:     wire.Text(data.Margin.Money),
 		}
-		event.Data = data
+		return event, nil
+	}
+
+	data, err := e.CloseData()
+	if err != nil {
+		return TradeEvent{}, fmt.Errorf("%s event data has the wrong shape: %v", event.CommandType, err)
+	}
+	event.Data = StreamCloseOrder{
+		CloseID:        data.CloseID,
+		OrderID:        data.OrderID,
+		Symbol:         data.Symbol,
+		CloseQuote:     wire.Text(data.CloseQuote.Money),
+		BalanceChange:  wire.Text(data.BalanceChange.Money),
+		MarginReturned: wire.Text(data.MarginReturned.Money),
+		BalanceAfter:   moneyText(data.BalanceAfter),
+		QuotaAfter:     moneyText(data.QuotaAfter),
 	}
 	return event, nil
 }
 
-// Quote is one symbol's price, with the decimals exactly as the producer wrote
-// them: ask and bid are taken from the message's own text and never parsed as a
-// float, which would re-round them. Timestamp is the batch's own stamp, which is
-// what makes an older batch lose to a newer one.
-type Quote struct {
-	Symbol    string
-	Ask       string
-	Bid       string
-	Timestamp time.Time
+// tradeEventStatus spells the contract's status the way this API answers it. The
+// contract has already refused anything outside its own three.
+func tradeEventStatus(s wire.Status) string {
+	return strings.ToLower(string(s))
 }
 
-// QuoteBatch is one fx.quotes message. Every price in a batch shares the
-// message's timestamp: they are one snapshot of the market.
-type QuoteBatch struct {
-	Timestamp time.Time
-	Quotes    []Quote
+// tradeEventCommand spells the contract's command type the way this API answers
+// it. The edge has already refused the account commands, so only three arrive.
+func tradeEventCommand(t wire.CommandType) string {
+	return strings.ToLower(string(t))
 }
 
-// quoteSymbolPattern accepts the symbol names this family produces — the same
-// pattern fxts_trading parses quotes with, so a symbol neither service can name
-// never reaches a caller as a price.
-var quoteSymbolPattern = regexp.MustCompile(`^[A-Z]{6,9}$`)
-
-// pricePattern accepts a decimal literal: the bare number and the quoted string
-// producers in this family both use. A sign is not accepted, because a negative
-// price is not a price, and neither is a fraction or an expression.
-var pricePattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
-
-type wireQuoteBatch struct {
-	Timestamp int64       `json:"timestamp"`
-	Quotes    []wireQuote `json:"quotes"`
-}
-
-type wireQuote struct {
-	Symbol string          `json:"symbol"`
-	Ask    json.RawMessage `json:"ask"`
-	Bid    json.RawMessage `json:"bid"`
-}
-
-// ParseQuoteBatch decodes one fx.quotes message. A bad symbol or a non-positive
-// price is dropped rather than rejected, exactly as fxts_trading drops it: a zero
-// price is a valid-looking quote with a fresh timestamp, and broadcasting it
-// would show a caller a market that does not exist. A symbol named twice in one
-// batch keeps its first entry, since both carry the batch's timestamp and the
-// second is not newer.
-func ParseQuoteBatch(raw []byte) (QuoteBatch, error) {
-	var w wireQuoteBatch
-	if err := json.Unmarshal(raw, &w); err != nil {
-		return QuoteBatch{}, fmt.Errorf("quote message is not valid JSON: %v", err)
+// moneyText is a money field that may not have been read. An absent one stays
+// absent in the frame rather than becoming a zero the caller would apply.
+func moneyText(a *wire.Amount) string {
+	if a == nil {
+		return ""
 	}
-	if w.Timestamp <= 0 {
-		return QuoteBatch{}, errors.New("quote message carries no timestamp")
-	}
-
-	at := time.Unix(0, w.Timestamp).UTC()
-	batch := QuoteBatch{Timestamp: at}
-	seen := make(map[string]struct{}, len(w.Quotes))
-
-	for _, q := range w.Quotes {
-		if !quoteSymbolPattern.MatchString(q.Symbol) {
-			continue
-		}
-		ask, ok := priceText(q.Ask)
-		if !ok {
-			continue
-		}
-		bid, ok := priceText(q.Bid)
-		if !ok {
-			continue
-		}
-		// Every entry of a batch carries the batch's timestamp, so a symbol named
-		// twice has two entries of equal age — and fxts_trading keeps the one it
-		// read first, because its merge discards anything not strictly newer. The
-		// same rule here means the snapshot and the frames never disagree.
-		if _, dup := seen[q.Symbol]; dup {
-			continue
-		}
-		seen[q.Symbol] = struct{}{}
-		batch.Quotes = append(batch.Quotes, Quote{Symbol: q.Symbol, Ask: ask, Bid: bid, Timestamp: at})
-	}
-	return batch, nil
-}
-
-// priceText renders one price field as the string this API answers with. The
-// literal is kept as written — a float would re-round the decimal the producer
-// wrote — and only its sign is checked, with an exact rational rather than a
-// float so no rounding happens on the way to that check.
-func priceText(raw json.RawMessage) (string, bool) {
-	text := string(raw)
-	if len(text) > 1 && text[0] == '"' && text[len(text)-1] == '"' {
-		text = text[1 : len(text)-1]
-	}
-	if !pricePattern.MatchString(text) {
-		return "", false
-	}
-	r, ok := new(big.Rat).SetString(text)
-	if !ok || r.Sign() <= 0 {
-		return "", false
-	}
-	return text, true
+	return wire.Text(a.Money)
 }
 
 // QuoteEntry is one price inside a quote_batch frame. The batch's timestamp is
@@ -342,6 +272,40 @@ type QuoteFrame struct {
 	Type      string       `json:"type"`
 	Timestamp time.Time    `json:"timestamp"`
 	Quotes    []QuoteEntry `json:"quotes"`
+}
+
+// BatchFrame renders one decoded batch as the frame a connection receives. The
+// prices are the producer's own text, so a batch is forwarded as it was written
+// rather than as this process would print it.
+func BatchFrame(b wire.QuoteBatch) QuoteFrame {
+	entries := make([]QuoteEntry, 0, len(b.Quotes))
+	for _, q := range b.Quotes {
+		entries = append(entries, QuoteEntry{Symbol: q.Symbol, Ask: q.AskText, Bid: q.BidText})
+	}
+	return QuoteFrame{
+		Type:      FrameQuoteBatch,
+		Timestamp: time.Unix(0, b.Timestamp).UTC(),
+		Quotes:    entries,
+	}
+}
+
+// DistinctBatch keeps the first entry of each symbol in a batch and drops the
+// rest. Every entry of a batch carries the batch's own timestamp, so a symbol
+// named twice has two entries of equal age — and fxts_trading keeps the one it
+// read first, because its merge discards anything not strictly newer. The same
+// rule here means the snapshot and the frames never disagree, and that a frame
+// cannot name one symbol at two prices.
+func DistinctBatch(b wire.QuoteBatch) wire.QuoteBatch {
+	seen := make(map[string]struct{}, len(b.Quotes))
+	out := wire.QuoteBatch{Timestamp: b.Timestamp}
+	for _, q := range b.Quotes {
+		if _, dup := seen[q.Symbol]; dup {
+			continue
+		}
+		seen[q.Symbol] = struct{}{}
+		out.Quotes = append(out.Quotes, q)
+	}
+	return out
 }
 
 // SnapshotEntry is one symbol of a quote_snapshot. It carries its own timestamp
@@ -361,6 +325,17 @@ type SnapshotEntry struct {
 type SnapshotFrame struct {
 	Type   string          `json:"type"`
 	Quotes []SnapshotEntry `json:"quotes"`
+}
+
+// SnapshotEntryOf renders one held quote. Its timestamp is the batch that carried
+// it, which is what says how old the price is.
+func SnapshotEntryOf(q wire.Quote) SnapshotEntry {
+	return SnapshotEntry{
+		Symbol:    q.Symbol,
+		Ask:       q.AskText,
+		Bid:       q.BidText,
+		Timestamp: time.Unix(0, q.Timestamp).UTC(),
+	}
 }
 
 // StatusFrame says something about the stream rather than the market.

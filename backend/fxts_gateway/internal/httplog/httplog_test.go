@@ -1,4 +1,4 @@
-package logger
+package httplog
 
 import (
 	"strings"

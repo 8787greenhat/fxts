@@ -9,7 +9,8 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
+	"github.com/kurotail/fxts_common/broker"
+
 	"fxts_gateway/internal/model"
 )
 
@@ -36,19 +37,22 @@ func testLimits() Limits {
 func feed(t *testing.T, handler broker.Handler, topic string, values ...string) {
 	t.Helper()
 
-	msgs := make([]broker.Inbound, 0, len(values))
+	msgs := make([]broker.Message, 0, len(values))
 	for _, v := range values {
-		msgs = append(msgs, broker.Inbound{Topic: topic, Value: []byte(v)})
+		msgs = append(msgs, broker.Message{Topic: topic, Value: []byte(v)})
 	}
 	if err := handler(context.Background(), broker.Job{Topic: topic, Msgs: msgs}); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 }
 
-func wireEvent(commandID, accountID, commandType, status string, data string) string {
+// wireEvent is one fx.trades message. commandID is a uuid because the contract
+// requires one: fxts_common/wire refuses an event whose idempotency key is not a
+// uuid, so a test that invented its own labels would be testing a refusal.
+func wireEvent(commandID uuid.UUID, accountID, commandType, status string, data string) string {
 	fields := []string{
 		`"schema_version":1`,
-		`"command_id":` + strconv.Quote(commandID),
+		`"command_id":` + strconv.Quote(commandID.String()),
 		`"command_type":` + strconv.Quote(commandType),
 		`"source":"API"`,
 		`"account_id":` + strconv.Quote(accountID),
@@ -129,8 +133,8 @@ func TestFanOutRoutesByOwnership(t *testing.T) {
 	}
 
 	feed(t, hub.Trades, "fx.trades",
-		wireEvent("cmd-a", accountA, "PLACE_ORDER", "OK", ""),
-		wireEvent("cmd-b", accountB, "CLOSE_ORDER", "OK", ""),
+		wireEvent(uuid.NewV7(), accountA, "PLACE_ORDER", "OK", ""),
+		wireEvent(uuid.NewV7(), accountB, "CLOSE_ORDER", "OK", ""),
 	)
 
 	if frame := nextFrame(t, mine); frame["account_id"] != accountA {
@@ -161,11 +165,11 @@ func TestOnlyTradeCommandsStream(t *testing.T) {
 	}
 
 	feed(t, hub.Trades, "fx.trades",
-		wireEvent("cmd-1", accountA, "CREATE_ACCOUNT", "OK", ""),
-		wireEvent("cmd-2", accountA, "PLACE_ORDER", "MAYBE", ""),
-		wireEvent("cmd-3", accountA, "PLACE_ORDER", "OK", ""),
+		wireEvent(uuid.NewV7(), accountA, "CREATE_ACCOUNT", "OK", ""),
+		wireEvent(uuid.NewV7(), accountA, "PLACE_ORDER", "MAYBE", ""),
+		wireEvent(uuid.NewV7(), accountA, "PLACE_ORDER", "OK", ""),
 		`{"not":"an event"}`,
-		wireEvent("cmd-5", "", "PLACE_ORDER", "OK", ""),
+		wireEvent(uuid.NewV7(), "", "PLACE_ORDER", "OK", ""),
 	)
 
 	frame := nextFrame(t, c)
@@ -188,10 +192,11 @@ func TestDuplicatesAreQuietedButAFailureThenAnOkIsNot(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 
+	replay := uuid.NewV7()
 	feed(t, hub.Trades, "fx.trades",
-		wireEvent("cmd-x", accountA, "PLACE_ORDER", "FAILED", ""),
-		wireEvent("cmd-x", accountA, "PLACE_ORDER", "FAILED", ""),
-		wireEvent("cmd-x", accountA, "PLACE_ORDER", "OK", ""),
+		wireEvent(replay, accountA, "PLACE_ORDER", "FAILED", ""),
+		wireEvent(replay, accountA, "PLACE_ORDER", "FAILED", ""),
+		wireEvent(replay, accountA, "PLACE_ORDER", "OK", ""),
 	)
 
 	if frame := nextFrame(t, c); frame["status"] != model.EventFailed {
@@ -202,14 +207,13 @@ func TestDuplicatesAreQuietedButAFailureThenAnOkIsNot(t *testing.T) {
 	}
 	nothingQueued(t, c)
 
-	// An event with no id cannot be deduped, so it is always forwarded: a repeat of
-	// it is indistinguishable from a second event.
+	// The contract requires command_id, so an event without one is refused rather
+	// than forwarded: this edge cannot quiet a replay of it, and it cannot tell a
+	// caller which command it answers (docs/adr/0012).
 	feed(t, hub.Trades, "fx.trades",
-		wireEvent("", accountA, "PLACE_ORDER", "OK", ""),
-		wireEvent("", accountA, "PLACE_ORDER", "OK", ""),
+		wireEvent(uuid.Nil(), accountA, "PLACE_ORDER", "OK", ""),
 	)
-	nextFrame(t, c)
-	nextFrame(t, c)
+	nothingQueued(t, c)
 }
 
 // TestDedupeRingForgets: it is a buffer sized for a restart's burst, not a ledger.
@@ -226,19 +230,20 @@ func TestDedupeRingForgets(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 
-	feed(t, hub.Trades, "fx.trades", wireEvent("cmd-old", accountA, "PLACE_ORDER", "OK", ""))
+	forgotten := uuid.NewV7()
+	feed(t, hub.Trades, "fx.trades", wireEvent(forgotten, accountA, "PLACE_ORDER", "OK", ""))
 	nextFrame(t, c)
 
 	filler := make([]string, 0, dedupeSlots)
-	for i := range dedupeSlots {
-		filler = append(filler, wireEvent("cmd-filler-"+strconv.Itoa(i), accountA, "PLACE_ORDER", "OK", ""))
+	for range dedupeSlots {
+		filler = append(filler, wireEvent(uuid.NewV7(), accountA, "PLACE_ORDER", "OK", ""))
 	}
 	feed(t, hub.Trades, "fx.trades", filler...)
 	for range dedupeSlots {
 		nextFrame(t, c)
 	}
 
-	feed(t, hub.Trades, "fx.trades", wireEvent("cmd-old", accountA, "PLACE_ORDER", "OK", ""))
+	feed(t, hub.Trades, "fx.trades", wireEvent(forgotten, accountA, "PLACE_ORDER", "OK", ""))
 	if frame := nextFrame(t, c); frame["status"] != model.EventOK {
 		t.Errorf("frame after the ring wrapped = %v, want the forgotten event forwarded again", frame)
 	}
@@ -478,7 +483,7 @@ func TestAckHappensWhateverTheMessagesDid(t *testing.T) {
 	failing := errors.New("the broker refused the acknowledgment")
 	job := broker.Job{
 		Topic: "fx.quotes",
-		Msgs:  []broker.Inbound{{Topic: "fx.quotes", Value: []byte("garbage")}},
+		Msgs:  []broker.Message{{Topic: "fx.quotes", Value: []byte("garbage")}},
 		Commit: func() error {
 			commits++
 			return failing

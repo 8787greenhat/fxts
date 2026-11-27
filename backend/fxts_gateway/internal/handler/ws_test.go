@@ -11,8 +11,8 @@ import (
 	"uuid"
 
 	"github.com/coder/websocket"
+	"github.com/kurotail/fxts_common/broker"
 
-	"fxts_gateway/internal/broker"
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
 	"fxts_gateway/internal/stream"
@@ -154,9 +154,9 @@ func nothingArrives(t *testing.T, conn *websocket.Conn) bool {
 func publish(t *testing.T, hub *stream.Hub, topic string, values ...string) {
 	t.Helper()
 
-	msgs := make([]broker.Inbound, 0, len(values))
+	msgs := make([]broker.Message, 0, len(values))
 	for _, v := range values {
-		msgs = append(msgs, broker.Inbound{Topic: topic, Value: []byte(v)})
+		msgs = append(msgs, broker.Message{Topic: topic, Value: []byte(v)})
 	}
 	job := broker.Job{Topic: topic, Msgs: msgs, Commit: func() error { return nil }}
 
@@ -172,7 +172,7 @@ func publish(t *testing.T, hub *stream.Hub, topic string, values ...string) {
 // wireEvent is one fx.trades message as fxts_trading writes it: uppercase enums, the
 // wire's own idempotency key, and nanoseconds.
 type wireEvent struct {
-	CommandID   string
+	CommandID   uuid.UUID
 	AccountID   string
 	CommandType string
 	Status      string
@@ -185,7 +185,7 @@ type wireEvent struct {
 func (w wireEvent) json() string {
 	fields := []string{
 		`"schema_version":1`,
-		`"command_id":` + strconv.Quote(w.CommandID),
+		`"command_id":` + strconv.Quote(w.CommandID.String()),
 		`"command_type":` + strconv.Quote(w.CommandType),
 		`"source":"API"`,
 		`"account_id":` + strconv.Quote(w.AccountID),
@@ -374,9 +374,9 @@ func TestTradeStreamShowsOnlyWhatYouOwn(t *testing.T) {
 
 	now := time.Now()
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: "cmd-mine", AccountID: wsAccount, CommandType: "PLACE_ORDER",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
 			Status: "OK", At: now, Data: placeOrderData}.json(),
-		wireEvent{CommandID: "cmd-theirs", AccountID: wsOtherAccount, CommandType: "PLACE_ORDER",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsOtherAccount, CommandType: "PLACE_ORDER",
 			Status: "OK", At: now, Data: placeOrderData}.json(),
 	)
 
@@ -430,9 +430,9 @@ func TestRejectedEventExplainsItselfAndFailedOneDoesNot(t *testing.T) {
 
 	now := time.Now()
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: "cmd-r", AccountID: wsAccount, CommandType: "CLOSE_ORDER",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CLOSE_ORDER",
 			Status: "REJECTED", At: now, ErrorCode: "QUOTA_EXCEEDED", Text: "quota is not enough"}.json(),
-		wireEvent{CommandID: "cmd-f", AccountID: wsAccount, CommandType: "PLACE_ORDER",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
 			Status: "FAILED", At: now, ErrorCode: "BROKER_UNAVAILABLE", Text: "pulsar dial failed"}.json(),
 	)
 
@@ -466,9 +466,9 @@ func TestAccountCommandIsNotStreamed(t *testing.T) {
 	conn := mustDial(t, serveAPI(t, a), "/ws/trades", "whatever")
 
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: "cmd-a", AccountID: wsAccount, CommandType: "CREATE_ACCOUNT",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CREATE_ACCOUNT",
 			Status: "OK", At: time.Now()}.json(),
-		wireEvent{CommandID: "cmd-bad", AccountID: wsAccount, CommandType: "PLACE_ORDER",
+		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
 			Status: "MAYBE", At: time.Now()}.json(),
 	)
 

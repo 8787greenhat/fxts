@@ -1,29 +1,40 @@
 // Package stream is the fan-out behind the two live endpoints: who is connected,
 // what each connection may be shown, and the two bounded buffers the streams need.
 //
-// It knows nothing about websockets. A connection is registered here as a queue
-// of encoded frames plus a channel that says this process is leaving; the HTTP
-// layer owns the socket, the pings and the close codes. That split is also what
-// makes the fan-out testable without a network: a test hands it the Jobs a broker
-// would have handed it.
+// It knows nothing about websockets. A connection is registered here as a queue of
+// encoded frames plus a channel that says this process is leaving; the HTTP layer
+// owns the socket, the pings and the close codes. That split is also what makes the
+// fan-out testable without a network: a test hands it the Jobs a broker would have
+// handed it.
+//
+// Decoding what those Jobs carry is fxts_common's contract (fxts_common/wire) and
+// internal/model, which turns a contract message into this API's dialect. The
+// transport is fxts_common/broker, chosen in cmd/server, and the quote buffer is
+// fxts_common/quote.Cache — the same last-wins merge fxts_trading uses, with this
+// service's freshness window applied on top of it (fxts_common/docs/MESSAGES.md).
 //
 // Nothing here is a source of truth. The snapshot and the duplicate ring are
 // broadcast buffers — they hold nobody's state, answer nothing about an account,
-// and are allowed to be wrong about the market for as long as the next batch
-// takes to arrive (docs/adr/0008).
+// and are allowed to be wrong about the market for as long as the next batch takes
+// to arrive (docs/adr/0008).
 package stream
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts_common/wire"
+
+	"fxts_gateway/internal/metrics"
 	"fxts_gateway/internal/model"
 )
 
@@ -65,8 +76,11 @@ type Hub struct {
 	tradesByUser map[uuid.UUID]int
 	total        int
 	seen         *idRing
-	snapshot     map[string]model.Quote
-	paused       map[string]bool
+	// snapshot is the most recent quote per symbol. The merge rule is the shared
+	// cache's; deciding which of those symbols a caller may be shown is this
+	// service's, which is why QuoteMaxAge is applied here and not inside the cache.
+	snapshot *quote.Cache
+	paused   map[string]bool
 }
 
 func NewHub(l Limits) *Hub {
@@ -75,7 +89,7 @@ func NewHub(l Limits) *Hub {
 		trades:       map[string][]*Conn{},
 		tradesByUser: map[uuid.UUID]int{},
 		seen:         newIDRing(dedupeSlots),
-		snapshot:     map[string]model.Quote{},
+		snapshot:     quote.NewCache(),
 		paused:       map[string]bool{},
 	}
 }
@@ -89,12 +103,15 @@ func (h *Hub) OpenTrades(userID uuid.UUID, accountIDs []string) (*Conn, error) {
 	defer h.mu.Unlock()
 
 	if h.shutting {
+		metrics.StreamReject(metrics.ReasonShuttingDown)
 		return nil, ErrShuttingDown
 	}
 	if h.total >= h.limits.MaxConnections {
+		metrics.StreamReject(metrics.ReasonSlotsFull)
 		return nil, ErrLimit
 	}
 	if h.tradesByUser[userID] >= h.limits.MaxTradesPerUser {
+		metrics.StreamReject(metrics.ReasonTradesPerUser)
 		return nil, ErrUserLimit
 	}
 
@@ -109,16 +126,18 @@ func (h *Hub) OpenTrades(userID uuid.UUID, accountIDs []string) (*Conn, error) {
 }
 
 // OpenQuotes registers a quote stream. Every connection gets every batch: a quote
-// belongs to nobody, so there is nothing to filter on beyond the fact that
-// somebody is asking.
+// belongs to nobody, so there is nothing to filter on beyond the fact that somebody
+// is asking.
 func (h *Hub) OpenQuotes(userID uuid.UUID) (*Conn, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if h.shutting {
+		metrics.StreamReject(metrics.ReasonShuttingDown)
 		return nil, ErrShuttingDown
 	}
 	if h.total >= h.limits.MaxConnections {
+		metrics.StreamReject(metrics.ReasonSlotsFull)
 		return nil, ErrLimit
 	}
 
@@ -129,9 +148,9 @@ func (h *Hub) OpenQuotes(userID uuid.UUID) (*Conn, error) {
 	return c, nil
 }
 
-// Close removes a connection from the fan-out. It is what the connection's own
-// loop calls when it ends, and it does not signal the connection: by then the
-// loop is already gone.
+// Close removes a connection from the fan-out. It is what the connection's own loop
+// calls when it ends, and it does not signal the connection: by then the loop is
+// already gone.
 func (h *Hub) Close(c *Conn) {
 	h.mu.Lock()
 	if c.stream == model.StreamTrades {
@@ -172,7 +191,27 @@ func (h *Hub) Close(c *Conn) {
 func (h *Hub) Counts() (trades, quotes int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.countsLocked()
+}
+
+// countsLocked is Counts, for a caller that already holds the lock.
+func (h *Hub) countsLocked() (trades, quotes int) {
 	return h.total - len(h.quotes), len(h.quotes)
+}
+
+// ObserveMetrics refreshes the gauges nothing else reports: how many streams are
+// open, how much of the slot ceiling is used, how many symbols the market buffer
+// holds and how stale the oldest of them is. A feed that stopped shows in the age
+// before anything else, because a gateway with a stalled consumer keeps serving its
+// open sockets and says nothing about it.
+func (h *Hub) ObserveMetrics(now time.Time) {
+	h.mu.Lock()
+	trades, quotes := h.countsLocked()
+	slots, max := h.total, h.limits.MaxConnections
+	h.mu.Unlock()
+
+	metrics.Streams(trades, quotes, slots, max)
+	metrics.Feed(h.snapshot.Held(), h.snapshot.OldestAge(now))
 }
 
 // Shutdown ends every open stream and waits for their loops to finish, bounded by
@@ -181,17 +220,19 @@ func (h *Hub) Counts() (trades, quotes int) {
 // than a process that vanishes mid-stream (docs/adr/0008).
 //
 // A connection that will not finish writing is left to the drain's deadline: the
-// write deadline is what ends it, and waiting forever on a dead socket would
-// extend a shutdown past the window the deployment allows.
+// write deadline is what ends it, and waiting forever on a dead socket would extend
+// a shutdown past the window the deployment allows.
 func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.shutting = true
 	conns := make([]*Conn, 0, h.total)
+	trades := 0
 	for _, byAccount := range h.trades {
 		conns = append(conns, byAccount...)
+		trades += len(byAccount)
 	}
 	conns = append(conns, h.quotes...)
-	trades, quotes := h.total-len(h.quotes), len(h.quotes)
+	quotes := len(h.quotes)
 	h.mu.Unlock()
 
 	for _, c := range conns {
@@ -214,10 +255,10 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	}
 }
 
-// Pause tells every connection on one stream that its topic has stopped being
-// read. It is said once per outage, not once per retry: a client that is told on
-// every backoff attempt learns nothing it did not already know and reads a status
-// frame as noise.
+// Pause tells every connection on one stream that its topic has stopped being read.
+// It is said once per outage, not once per retry: a client that is told on every
+// backoff attempt learns nothing it did not already know and reads a status frame as
+// noise.
 func (h *Hub) Pause(name string) {
 	h.mu.Lock()
 	if h.paused[name] {
@@ -250,35 +291,44 @@ func (h *Hub) Resume(name string) {
 	}
 }
 
-// Trades is the broker.Handler for the trade topic: decode, drop what is not a
-// trade, and hand the rest to the connections that own the account. It never
-// blocks on a connection, so a client that stopped reading costs it a dropped
-// frame and nothing else.
+// Trades is the broker.Handler for the trade topic: decode, drop what this edge
+// refuses, and hand the rest to the connections that own the account. It never
+// blocks on a connection, so a client that stopped reading costs it a dropped frame
+// and nothing else.
 func (h *Hub) Trades(ctx context.Context, job broker.Job) error {
 	defer commit(job)
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	metrics.Receive(job.Topic, len(job.Msgs))
 
 	for _, msg := range job.Msgs {
 		event, err := model.ParseTradeEvent(msg.Value)
 		if err != nil {
 			// Undecodable, not a trade, or names no account: this is trading's
-			// dead-letter path or a producer nobody deployed, and either way it is
-			// a log line rather than a reason to stop streaming.
+			// dead-letter path or a producer nobody deployed, and either way it is a
+			// counted log line rather than a reason to stop streaming. It is
+			// committed anyway, because retrying it forever would hold the topic behind
+			// a message no decode will ever accept.
+			metrics.Refuse(job.Topic)
 			logger.L.Warn("stream: cannot use a trade message",
 				"topic", job.Topic, "error", err.Error())
 			continue
 		}
 		if event.Status == model.EventFailed {
 			// Trading's own text is another service's infrastructure error. It
-			// belongs in these logs, where an operator can read it, and not in a
-			// frame a caller cannot act on.
+			// belongs in these logs, where an operator can read it, and not in a frame
+			// a caller cannot act on.
 			logger.L.Warn("stream: trade event failed",
 				"topic", job.Topic, "account_id", event.AccountID,
-				"command_id", event.CommandID, "error_code", event.ErrorCode,
+				"command_id", event.CommandID.String(), "error_code", event.ErrorCode,
 				"error", event.Detail)
 		}
 		if h.seenAlready(event.CommandID, event.Status) {
+			metrics.DuplicateEvent()
 			logger.L.Debug("stream: quieting a duplicate trade event",
-				"command_id", event.CommandID, "status", event.Status)
+				"command_id", event.CommandID.String(), "status", event.Status)
 			continue
 		}
 
@@ -294,43 +344,42 @@ func (h *Hub) Trades(ctx context.Context, job broker.Job) error {
 	return nil
 }
 
-// Quotes is the broker.Handler for the quote topic. A batch the gateway refuses to
+// Quotes is the broker.Handler for the quote topic. A batch this process refuses to
 // trust — stamped further ahead than the skew window — is not broadcast either:
 // sending a price this process will not hold in its snapshot would tell a caller
 // about a market the next batch contradicts.
 func (h *Hub) Quotes(ctx context.Context, job broker.Job) error {
 	defer commit(job)
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	metrics.Receive(job.Topic, len(job.Msgs))
+
 	now := time.Now()
 	for _, msg := range job.Msgs {
-		batch, err := model.ParseQuoteBatch(msg.Value)
+		batch, err := wire.ParseQuoteBatch(msg.Value)
 		if err != nil {
+			metrics.Refuse(job.Topic)
 			logger.L.Warn("stream: cannot use a quote message",
 				"topic", job.Topic, "error", err.Error())
 			continue
 		}
-		if batch.Timestamp.After(now.Add(h.limits.QuoteMaxSkew)) {
+		if batch.Timestamp > now.Add(h.limits.QuoteMaxSkew).UnixNano() {
 			logger.L.Warn("stream: quote batch is stamped in the future",
-				"topic", job.Topic, "timestamp", batch.Timestamp.Format(time.RFC3339Nano),
+				"topic", job.Topic, "timestamp", formatStamp(batch.Timestamp),
 				"skew", h.limits.QuoteMaxSkew)
+			metrics.Refuse(job.Topic)
 			continue
 		}
-		if len(batch.Quotes) == 0 {
-			logger.L.Warn("stream: quote batch carries no usable price",
-				"topic", job.Topic, "timestamp", batch.Timestamp.Format(time.RFC3339Nano))
-			continue
-		}
-		h.merge(batch)
+		// The shared cache refuses anything from beyond the skew window too, so
+		// nothing is buffered that this handler would have refused. Applied counts
+		// the symbols the cache kept, which is not the frame's business: a batch whose
+		// prices are all older than what is held is still the producer saying the
+		// market has not moved, and a connection that is open gets told.
+		h.snapshot.Apply(batch, h.limits.QuoteMaxSkew, now)
 
-		frame := model.QuoteFrame{
-			Type:      model.FrameQuoteBatch,
-			Timestamp: batch.Timestamp,
-			Quotes:    make([]model.QuoteEntry, 0, len(batch.Quotes)),
-		}
-		for _, q := range batch.Quotes {
-			frame.Quotes = append(frame.Quotes, model.QuoteEntry{Symbol: q.Symbol, Ask: q.Ask, Bid: q.Bid})
-		}
-
+		frame := model.BatchFrame(model.DistinctBatch(batch))
 		h.mu.Lock()
 		conns := append([]*Conn{}, h.quotes...)
 		h.mu.Unlock()
@@ -343,62 +392,41 @@ func (h *Hub) Quotes(ctx context.Context, job broker.Job) error {
 
 // Snapshot answers what this process has seen for each symbol, and only the ones
 // younger than the freshness window: a connection that opens during an outage gets
-// the symbols the next batch will price rather than a week of stale prices it
-// might mistake for the current market.
+// the symbols the next batch will price rather than a week of stale prices it might
+// mistake for the current market.
 func (h *Hub) Snapshot(now time.Time) model.SnapshotFrame {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	symbols := make([]string, 0, len(h.snapshot))
-	for symbol := range h.snapshot {
-		symbols = append(symbols, symbol)
-	}
-	sort.Strings(symbols)
-
-	frame := model.SnapshotFrame{Type: model.FrameQuoteSnapshot, Quotes: []model.SnapshotEntry{}}
-	for _, symbol := range symbols {
-		q := h.snapshot[symbol]
-		if now.Sub(q.Timestamp) > h.limits.QuoteMaxAge {
+	entries := h.snapshot.Entries()
+	fresh := make([]model.SnapshotEntry, 0, len(entries))
+	for _, q := range entries {
+		if now.Sub(time.Unix(0, q.Timestamp).UTC()) > h.limits.QuoteMaxAge {
 			continue
 		}
-		frame.Quotes = append(frame.Quotes, model.SnapshotEntry{
-			Symbol: q.Symbol, Ask: q.Ask, Bid: q.Bid, Timestamp: q.Timestamp,
-		})
+		fresh = append(fresh, model.SnapshotEntryOf(q))
 	}
-	return frame
+	// The buffer is a map, so the cache's order is not the caller's. A snapshot whose
+	// symbols moved between two answers would be a diff a client cannot read, so they
+	// are sorted by symbol — the same order fxts_trading publishes a batch in.
+	slices.SortFunc(fresh, func(a, b model.SnapshotEntry) int {
+		return strings.Compare(a.Symbol, b.Symbol)
+	})
+	return model.SnapshotFrame{Type: model.FrameQuoteSnapshot, Quotes: fresh}
 }
 
-// merge folds a batch into the snapshot with the rule fxts_trading merges with:
-// strictly newer wins, an equal stamp loses. Keeping the older entry on a tie is
-// what stops a redelivered batch from looking like a price move.
-func (h *Hub) merge(batch model.QuoteBatch) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	for _, q := range batch.Quotes {
-		if existing, ok := h.snapshot[q.Symbol]; ok && !q.Timestamp.After(existing.Timestamp) {
-			continue
-		}
-		h.snapshot[q.Symbol] = q
-	}
-}
-
-// seenAlready records an event and reports whether this process has already forwarded
-// exactly that one. An event with no id cannot be deduped, so it is always forwarded —
-// a duplicate of that is indistinguishable from a second event.
+// Seen reports whether this process has already forwarded exactly that event, and
+// records it if it has not.
 //
 // The key is the id and its outcome together, which is what "exact duplicate" means
-// here: a broker redelivering a message replays the same id with the same status, while
-// a command that failed and then succeeded (../fxts_trading/docs/MESSAGES.md) carries
-// one id and two truths. Quieting the second would hide the outcome a caller is waiting
-// for, which is the one failure this buffer must never have.
-func (h *Hub) seenAlready(commandID, status string) bool {
-	if commandID == "" {
-		return false
-	}
+// here: a broker redelivering a message replays the same id with the same status,
+// while a command that failed and then succeeded (fxts_common/docs/MESSAGES.md)
+// carries one id and two truths. Quieting the second would hide the outcome a caller
+// is waiting for, which is the one failure this buffer must never have.
+//
+// An id can no longer be missing: the contract refuses an event whose command_id is
+// zero (fxts_common/wire/events.go), so every event this reaches is dedupable.
+func (h *Hub) seenAlready(commandID uuid.UUID, status string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.seen.seenOnce(commandID + "\x00" + status)
+	return h.seen.seenOnce(commandID.String() + "\x00" + status)
 }
 
 // send encodes a frame and puts it in the connection's queue. It never waits: the
@@ -410,16 +438,16 @@ func (h *Hub) send(c *Conn, frame any) {
 		logger.L.Error("stream: cannot encode a frame", "error", err.Error())
 		return
 	}
-	c.enqueue(data)
+	metrics.DropFrames(c.stream, c.enqueue(data))
 }
 
 // Send hands a frame to one connection without waiting for it. The HTTP layer uses
-// it for the snapshot a connection gets the moment it opens; everything else
-// arrives through a broker handler.
+// it for the snapshot a connection gets the moment it opens; everything else arrives
+// through a broker handler.
 func (h *Hub) Send(c *Conn, frame any) { h.send(c, frame) }
 
-// streamConnsLocked returns the connections on one stream. Callers send outside
-// the lock.
+// streamConnsLocked returns the connections on one stream. Callers send outside the
+// lock.
 func (h *Hub) streamConnsLocked(name string) []*Conn {
 	if name == model.StreamQuotes {
 		return append([]*Conn{}, h.quotes...)
@@ -431,9 +459,10 @@ func (h *Hub) streamConnsLocked(name string) []*Conn {
 	return out
 }
 
-// commit acknowledges a Job, once, and reports a failed acknowledgment rather than
-// retrying it: on Pulsar the broker redelivers, and a message that was already
-// fanned out is worth seeing twice rather than never.
+// commit acknowledges a Job, once, after the handler has fanned it out, and reports a
+// failed acknowledgment rather than retrying it: on Pulsar the broker redelivers, and a
+// message that was already fanned out is worth seeing twice rather than never. That the
+// hub commits at all is docs/adr/0015.
 func commit(job broker.Job) {
 	if job.Commit == nil {
 		return
@@ -441,6 +470,12 @@ func commit(job broker.Job) {
 	if err := job.Commit(); err != nil {
 		logger.L.Warn("stream: cannot acknowledge a message", "topic", job.Topic, "error", err.Error())
 	}
+}
+
+// formatStamp renders the contract's nanosecond stamp the way these logs print a
+// time, so a warn line about a future batch names a time an operator can read.
+func formatStamp(ns int64) string {
+	return time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
 }
 
 // idRing is the bounded record of events recently forwarded, keyed on the command id

@@ -10,7 +10,9 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/broker"
+	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
@@ -223,20 +225,22 @@ type fakePublisher struct {
 type published struct {
 	topic string
 	msg   broker.Message
-	env   model.Envelope
+	env   wire.Command
 }
 
-func (p *fakePublisher) Publish(_ context.Context, topic string, msg broker.Message) error {
+func (p *fakePublisher) Produce(_ context.Context, msgs []broker.Message) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.fail != nil {
 		return p.fail
 	}
-	var env model.Envelope
-	if err := json.Unmarshal(msg.Value, &env); err != nil {
-		return err
+	for _, msg := range msgs {
+		env, err := wire.ParseEnvelope(msg.Value)
+		if err != nil {
+			return err
+		}
+		p.sent = append(p.sent, published{topic: msg.Topic, msg: msg, env: env})
 	}
-	p.sent = append(p.sent, published{topic: topic, msg: msg, env: env})
 	return nil
 }
 

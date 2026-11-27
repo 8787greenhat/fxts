@@ -4,35 +4,40 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kurotail/fxts_common/wire"
 )
 
 const hexKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-// baseEnv sets the three values Load has no fallback for, so a test that is about
-// some other variable does not have to repeat them.
+// baseEnv sets the values Load has no fallback for, so a test that is about some
+// other variable does not have to repeat them.
 func baseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("JWT_KEY", hexKey)
 	t.Setenv("JWT_REFRESH_KEY", hexKey)
 	t.Setenv("DATABASE_URL", "postgres://fxts:fxts@127.0.0.1:5432/fxts?sslmode=disable")
+	t.Setenv("TRADING_DATABASE_URL", "postgres://fxts_gateway:read@127.0.0.1:5433/fxts_trading?sslmode=disable")
 }
 
 func TestLoad(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("JWT_REFRESH_KEY", strings.Repeat("f", 64))
 	t.Setenv("HOST", "127.0.0.1")
+	t.Setenv("DEBUG_PORT", "9100")
 	t.Setenv("PORT", "9000")
 	t.Setenv("DB_MAX_CONNS", "3")
 	t.Setenv("ADMIN_USERNAME", "rootadmin")
 	t.Setenv("ADMIN_PASSWORD", "admin-password-1")
 	t.Setenv("TOKEN_SWEEP_INTERVAL", "30s")
-	t.Setenv("TRADING_DATABASE_URL", "postgres://fxts_gateway:read@127.0.0.1:5433/fxts_trading?sslmode=disable")
 	t.Setenv("TRADING_DB_MAX_CONNS", "2")
 	t.Setenv("ORDER_RATE_PER_USER_PER_SEC", "2")
 	t.Setenv("MQ_KIND", "KAFKA")
-	t.Setenv("KAFKA_BROKERS", "localhost:9092, localhost:9093 ,")
-	t.Setenv("TOPIC_ORDERS", "fx.orders")
-	t.Setenv("TOPIC_ACCOUNTS", "fx.accounts")
+	t.Setenv("KAFKA_BROKERS", "localhost:9092, localhost:9093")
+	t.Setenv("TOPIC_ORDERS", "custom.orders")
+	t.Setenv("TOPIC_ACCOUNTS", "custom.accounts")
+	t.Setenv("TOPIC_TRADES", "custom.trades")
+	t.Setenv("TOPIC_QUOTES", "custom.quotes")
 
 	if err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
@@ -40,8 +45,13 @@ func TestLoad(t *testing.T) {
 	if len(JwtKey) != 32 || len(RefreshKey) != 32 {
 		t.Errorf("key lengths = %d/%d, want 32/32", len(JwtKey), len(RefreshKey))
 	}
-	if DatabaseURL == "" || Host != "127.0.0.1" || Port != "9000" || MaxConns != 3 {
-		t.Errorf("Host=%q Port=%q MaxConns=%d DatabaseURL=%q", Host, Port, MaxConns, DatabaseURL)
+	if DatabaseURL == "" || Port != "9000" || MaxConns != 3 {
+		t.Errorf("Port=%q MaxConns=%d DatabaseURL=%q", Port, MaxConns, DatabaseURL)
+	}
+	// The bind address and the operational port are the platform's, so the same
+	// variables mean the same thing in all three services.
+	if Platform.Host != "127.0.0.1" || Platform.DebugPort != "9100" {
+		t.Errorf("Platform host/port = %q:%q, want 127.0.0.1:9100", Platform.Host, Platform.DebugPort)
 	}
 	if AdminUsername != "rootadmin" || AdminPassword != "admin-password-1" {
 		t.Errorf("admin credentials = %q/%q", AdminUsername, AdminPassword)
@@ -49,16 +59,17 @@ func TestLoad(t *testing.T) {
 	if TokenSweepInterval != 30*time.Second {
 		t.Errorf("TokenSweepInterval = %v, want 30s", TokenSweepInterval)
 	}
-	if TradingDatabaseURL == "" || TradingDBMaxConns != 2 || OrderRatePerUserPerSec != 2 {
-		t.Errorf("TradingDatabaseURL=%q TradingDBMaxConns=%d OrderRate=%d", TradingDatabaseURL, TradingDBMaxConns, OrderRatePerUserPerSec)
+	if TradingDBMaxConns != 2 || OrderRatePerUserPerSec != 2 {
+		t.Errorf("TradingDBMaxConns=%d OrderRate=%d", TradingDBMaxConns, OrderRatePerUserPerSec)
 	}
 	// MQ_KIND is matched case-insensitively, and the broker list drops the empty
 	// entries a trailing comma or a space leaves behind.
-	if MQKind != MQKafka || len(KafkaBrokers) != 2 || KafkaBrokers[1] != "localhost:9093" {
-		t.Errorf("MQKind=%q brokers=%v", MQKind, KafkaBrokers)
+	if !Platform.IsKafka() || len(Platform.KafkaBrokers) != 2 || Platform.KafkaBrokers[1] != "localhost:9093" {
+		t.Errorf("kind=%q brokers=%v", Platform.BrokerKind, Platform.KafkaBrokers)
 	}
-	if TopicOrders != "fx.orders" || TopicAccounts != "fx.accounts" {
-		t.Errorf("topics = %q/%q", TopicOrders, TopicAccounts)
+	if TopicOrders != "custom.orders" || TopicAccounts != "custom.accounts" ||
+		TopicTrades != "custom.trades" || TopicQuotes != "custom.quotes" {
+		t.Errorf("topics = %q/%q/%q/%q", TopicOrders, TopicAccounts, TopicTrades, TopicQuotes)
 	}
 	if err := RequireMQ(); err != nil {
 		t.Errorf("RequireMQ with a complete kafka setup = %v, want nil", err)
@@ -68,19 +79,26 @@ func TestLoad(t *testing.T) {
 func TestLoadDefaults(t *testing.T) {
 	baseEnv(t)
 	for _, name := range []string{
-		"HOST", "PORT", "DB_MAX_CONNS", "ADMIN_USERNAME", "ADMIN_PASSWORD", "TOKEN_SWEEP_INTERVAL",
-		"TRADING_DATABASE_URL", "TRADING_DB_MAX_CONNS", "ORDER_RATE_PER_USER_PER_SEC",
-		"MQ_KIND", "KAFKA_BROKERS", "PULSAR_URL", "TOPIC_ORDERS", "TOPIC_ACCOUNTS",
+		"HOST", "DEBUG_PORT", "PORT", "DB_MAX_CONNS", "ADMIN_USERNAME", "ADMIN_PASSWORD",
+		"TOKEN_SWEEP_INTERVAL", "TRADING_DB_MAX_CONNS", "ORDER_RATE_PER_USER_PER_SEC",
+		"MQ_KIND", "KAFKA_BROKERS", "PULSAR_URL", "PULSAR_ADMIN_URL",
+		"TOPIC_ORDERS", "TOPIC_ACCOUNTS", "TOPIC_TRADES", "TOPIC_QUOTES",
+		"GROUP_TRADES", "GROUP_QUOTES", "INSTANCE_ID",
 	} {
 		t.Setenv(name, "")
 	}
-	t.Setenv("TRADING_DATABASE_URL", "postgres://fxts_gateway:read@db:5433/fxts_trading")
 
 	if err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if Host != "0.0.0.0" || Port != "8080" || MaxConns != 10 {
-		t.Errorf("defaults = %q:%q maxConns=%d, want 0.0.0.0:8080 maxConns=10", Host, Port, MaxConns)
+	if Platform.Host != "0.0.0.0" || Port != "8080" || MaxConns != 10 {
+		t.Errorf("defaults = %q:%q maxConns=%d, want 0.0.0.0:8080 maxConns=10",
+			Platform.Host, Port, MaxConns)
+	}
+	// 8084 is this service's operational port, and not 8080: /metrics must not sit
+	// on the port callers reach (docs/adr/0011).
+	if Platform.DebugPort != "8084" {
+		t.Errorf("DebugPort = %q, want 8084", Platform.DebugPort)
 	}
 	if AdminUsername != "" || AdminPassword != "" {
 		t.Errorf("admin credentials = %q/%q, want empty", AdminUsername, AdminPassword)
@@ -89,21 +107,32 @@ func TestLoadDefaults(t *testing.T) {
 		t.Errorf("TokenSweepInterval = %v, want %v", TokenSweepInterval, TokenSweepIntervalDefault)
 	}
 	if TradingDBMaxConns != TradingDBMaxConnsDefault || OrderRatePerUserPerSec != OrderRateDefault {
-		t.Errorf("TradingDBMaxConns=%d OrderRate=%d, want %d/%d", TradingDBMaxConns, OrderRatePerUserPerSec, TradingDBMaxConnsDefault, OrderRateDefault)
+		t.Errorf("TradingDBMaxConns=%d OrderRate=%d, want %d/%d",
+			TradingDBMaxConns, OrderRatePerUserPerSec, TradingDBMaxConnsDefault, OrderRateDefault)
 	}
 	// An unset MQ_KIND is a deployment that does not publish: Load accepts it, and
 	// RequireMQ is what refuses.
-	if MQKind != "" || KafkaBrokers != nil || TopicOrders != "" {
-		t.Errorf("MQ defaults = %q/%v/%q, want empty", MQKind, KafkaBrokers, TopicOrders)
+	if Platform.HasMQ() || Platform.KafkaBrokers != nil {
+		t.Errorf("MQ defaults = %q/%v, want no kind and no brokers", Platform.BrokerKind, Platform.KafkaBrokers)
 	}
 	if err := RequireMQ(); err == nil || !strings.Contains(err.Error(), "MQ_KIND") {
 		t.Errorf("RequireMQ with no MQ_KIND = %v, want an error naming MQ_KIND", err)
 	}
-	if _, err := OrderTopic(); err == nil || !strings.Contains(err.Error(), "TOPIC_ORDERS") {
-		t.Errorf("OrderTopic with no TOPIC_ORDERS = %v, want an error naming it", err)
+	// The topics are the contract's names, which are the ones fxts_trading
+	// consumes from, so a deployment that says nothing reaches it (docs/adr/0010).
+	if TopicOrders != wire.TopicOrders || TopicAccounts != wire.TopicAccounts ||
+		TopicTrades != wire.TopicTrades || TopicQuotes != wire.TopicQuotes {
+		t.Errorf("topic defaults = %q/%q/%q/%q, want %q/%q/%q/%q",
+			TopicOrders, TopicAccounts, TopicTrades, TopicQuotes,
+			wire.TopicOrders, wire.TopicAccounts, wire.TopicTrades, wire.TopicQuotes)
 	}
-	if _, err := AccountTopic(); err == nil || !strings.Contains(err.Error(), "TOPIC_ACCOUNTS") {
-		t.Errorf("AccountTopic with no TOPIC_ACCOUNTS = %v, want an error naming it", err)
+	// Each stream is read whole by this instance, so each group name carries its
+	// id (docs/adr/0007).
+	if GroupTrades != "fxts-gateway-trades-"+InstanceID || GroupQuotes != "fxts-gateway-quotes-"+InstanceID {
+		t.Errorf("groups = %q/%q, want names carrying instance %q", GroupTrades, GroupQuotes, InstanceID)
+	}
+	if InstanceID == "" {
+		t.Error("InstanceID is empty; a group name with no instance in it collides between deployments")
 	}
 }
 
@@ -119,68 +148,92 @@ func TestLoadRefusesMissingTradingDatabase(t *testing.T) {
 	}
 }
 
-// TestRequireMQPerDriver pins the two settings a publishing process needs beyond
-// MQ_KIND. Each driver needs its own endpoint, and guessing one would publish
-// somewhere nobody reads.
-func TestRequireMQPerDriver(t *testing.T) {
+// TestLoadRefusesIncompleteBroker pins what the platform rule checks for a kind
+// that is named: each transport needs its own endpoints, and guessing one would
+// publish somewhere nobody reads. Naming MQ_KIND is enough to trigger the check
+// even though this service can load without a broker, and PULSAR_ADMIN_URL is part
+// of it because the gate asks the admin API whether the topics exist
+// (fxts_common/docs/adr/0009).
+func TestLoadRefusesIncompleteBroker(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("TRADING_DATABASE_URL", "postgres://x@y/z")
 
 	t.Setenv("MQ_KIND", "kafka")
 	t.Setenv("KAFKA_BROKERS", "")
-	if err := Load(); err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if err := RequireMQ(); err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") {
-		t.Errorf("RequireMQ(kafka, no brokers) = %v, want an error naming KAFKA_BROKERS", err)
+	if err := Load(); err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") {
+		t.Errorf("Load(kafka, no brokers) = %v, want an error naming KAFKA_BROKERS", err)
 	}
 
 	t.Setenv("MQ_KIND", "pulsar")
 	t.Setenv("PULSAR_URL", "")
-	if err := Load(); err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if err := RequireMQ(); err == nil || !strings.Contains(err.Error(), "PULSAR_URL") {
-		t.Errorf("RequireMQ(pulsar, no URL) = %v, want an error naming PULSAR_URL", err)
+	if err := Load(); err == nil || !strings.Contains(err.Error(), "PULSAR_URL") {
+		t.Errorf("Load(pulsar, no URL) = %v, want an error naming PULSAR_URL", err)
 	}
 	t.Setenv("PULSAR_URL", "pulsar://localhost:6650")
+	t.Setenv("PULSAR_ADMIN_URL", "")
+	if err := Load(); err == nil || !strings.Contains(err.Error(), "PULSAR_ADMIN_URL") {
+		t.Errorf("Load(pulsar, no admin URL) = %v, want an error naming PULSAR_ADMIN_URL", err)
+	}
+	t.Setenv("PULSAR_ADMIN_URL", "http://localhost:8082")
 	if err := Load(); err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("Load(pulsar, complete) = %v, want success", err)
 	}
 	if err := RequireMQ(); err != nil {
 		t.Errorf("RequireMQ(pulsar) = %v, want nil", err)
 	}
 }
 
-// TestTopicsAreSeparate pins why accountctl does not need TOPIC_ORDERS: a script
-// that only creates accounts must not be blocked by a topic it never publishes to,
-// and vice versa.
-func TestTopicsAreSeparate(t *testing.T) {
+// TestTopicsAreTheContractUnlessOverridden pins both halves of the new rule: a
+// deployment that names nothing publishes and reads where fxts_trading does, and an
+// override still wins — including for accountctl, which needs only the account
+// topic and must not be blocked by a topic it never publishes to.
+func TestTopicsAreTheContractUnlessOverridden(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("TRADING_DATABASE_URL", "postgres://x@y/z")
 
-	t.Setenv("TOPIC_ACCOUNTS", "fx.accounts")
+	t.Setenv("TOPIC_ACCOUNTS", "custom.accounts")
 	t.Setenv("TOPIC_ORDERS", "")
 	if err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if topic, err := AccountTopic(); err != nil || topic != "fx.accounts" {
-		t.Errorf("AccountTopic = %q %v, want fx.accounts", topic, err)
+	if TopicAccounts != "custom.accounts" {
+		t.Errorf("TopicAccounts = %q, want the override", TopicAccounts)
 	}
-	if _, err := OrderTopic(); err == nil {
-		t.Error("OrderTopic with no TOPIC_ORDERS accepted, want an error")
+	if TopicOrders != wire.TopicOrders {
+		t.Errorf("TopicOrders = %q, want %q: accountctl must not need TOPIC_ORDERS at all",
+			TopicOrders, wire.TopicOrders)
 	}
+}
 
-	t.Setenv("TOPIC_ACCOUNTS", "")
-	t.Setenv("TOPIC_ORDERS", "fx.orders")
+// TestLoadRefusesAnEmptyBrokerEntry pins the shared list rule: an empty entry is a
+// typo in a list of endpoints, so a value this service used to trim into a shorter
+// list now stops the process instead (docs/adr/0010).
+func TestLoadRefusesAnEmptyBrokerEntry(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("MQ_KIND", "kafka")
+
+	for _, value := range []string{"localhost:9092,", "localhost:9092,,localhost:9093", ",,"} {
+		t.Setenv("KAFKA_BROKERS", value)
+		if err := Load(); err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") {
+			t.Errorf("Load(KAFKA_BROKERS=%q) = %v, want an error naming it", value, err)
+		}
+	}
+}
+
+// TestStreamGroupRefusesTradingsNamespace pins the rule that stays local to this
+// service: a gateway pointed into fxts_trading's own queue consumes messages meant
+// for its workers, so every stream would be silently partial.
+func TestStreamGroupRefusesTradingsNamespace(t *testing.T) {
+	baseEnv(t)
+
+	t.Setenv("GROUP_TRADES", "fxts-trading-orders")
+	t.Setenv("GROUP_QUOTES", "fxts-gateway-quotes-1")
 	if err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if topic, err := OrderTopic(); err != nil || topic != "fx.orders" {
-		t.Errorf("OrderTopic = %q %v, want fx.orders", topic, err)
+	if _, err := TradesGroup(); err == nil || !strings.Contains(err.Error(), "fxts-trading-") {
+		t.Errorf("TradesGroup(fxts-trading-orders) = %v, want an error naming the namespace", err)
 	}
-	if _, err := AccountTopic(); err == nil {
-		t.Error("AccountTopic with no TOPIC_ACCOUNTS accepted, want an error")
+	if group, err := QuotesGroup(); err != nil || group != "fxts-gateway-quotes-1" {
+		t.Errorf("QuotesGroup = %q %v, want the name as set", group, err)
 	}
 }
 
@@ -188,7 +241,6 @@ func TestTopicsAreSeparate(t *testing.T) {
 // a deployment choice, and a misspelled one, which is a typo someone meant.
 func TestLoadRefusesBadMQKind(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("TRADING_DATABASE_URL", "postgres://x@y/z")
 
 	for _, value := range []string{"redpanda", "kafkas", "kafka,pulsar", "rabbitmq", "KAFKA2"} {
 		t.Setenv("MQ_KIND", value)
@@ -200,6 +252,9 @@ func TestLoadRefusesBadMQKind(t *testing.T) {
 	// value usually comes from a compose file where it is easy to pad.
 	for _, value := range []string{"kafka", "KAFKA", " pulsar ", "Pulsar\t"} {
 		t.Setenv("MQ_KIND", value)
+		t.Setenv("KAFKA_BROKERS", "localhost:9092")
+		t.Setenv("PULSAR_URL", "pulsar://localhost:6650")
+		t.Setenv("PULSAR_ADMIN_URL", "http://localhost:8082")
 		if err := Load(); err != nil {
 			t.Errorf("Load(MQ_KIND=%q) = %v, want success", value, err)
 		}
@@ -210,7 +265,6 @@ func TestLoadRefusesBadMQKind(t *testing.T) {
 // switch the purge worker off, rather than an error.
 func TestLoadSweepIntervalOff(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("TRADING_DATABASE_URL", "postgres://x@y/z")
 	t.Setenv("TOKEN_SWEEP_INTERVAL", "0")
 
 	if err := Load(); err != nil {
@@ -225,7 +279,6 @@ func TestLoadSweepIntervalOff(t *testing.T) {
 // malformed duration is how a cleanup job silently never runs.
 func TestLoadRefusesBadSweepInterval(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("TRADING_DATABASE_URL", "postgres://x@y/z")
 
 	for _, value := range []string{"5", "-5m", "abc"} {
 		t.Setenv("TOKEN_SWEEP_INTERVAL", value)
@@ -262,6 +315,21 @@ func TestLoadRefusesMissingKeys(t *testing.T) {
 	}
 }
 
+// TestLoadRefusesZeroStreamKnobs pins why these three durations are not read with
+// the shared "0 means off" rule: each one bounds something that must not stop
+// happening, so a zero is a mistake rather than a mode.
+func TestLoadRefusesZeroStreamKnobs(t *testing.T) {
+	baseEnv(t)
+
+	for _, name := range []string{"WS_PING_INTERVAL", "WS_QUOTE_MAX_AGE", "WS_QUOTE_MAX_SKEW"} {
+		t.Setenv(name, "0")
+		if err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("Load(%s=0) = %v, want an error naming it", name, err)
+		}
+		t.Setenv(name, "")
+	}
+}
+
 func TestKeyFromEnv(t *testing.T) {
 	t.Setenv("KEY", hexKey)
 	key, err := keyFromEnv("KEY")
@@ -287,47 +355,6 @@ func TestKeyFromEnv(t *testing.T) {
 		t.Setenv(name, value)
 		if _, err := keyFromEnv(name); err == nil {
 			t.Errorf("keyFromEnv(%s=%q) accepted, want an error", name, value)
-		}
-	}
-}
-
-func TestIntFromEnv(t *testing.T) {
-	t.Setenv("N", "")
-	if n, err := intFromEnv("N", 10); err != nil || n != 10 {
-		t.Errorf("intFromEnv(empty) = %d, %v, want 10", n, err)
-	}
-	t.Setenv("N", "4")
-	if n, err := intFromEnv("N", 10); err != nil || n != 4 {
-		t.Errorf("intFromEnv(4) = %d, %v, want 4", n, err)
-	}
-
-	for _, value := range []string{"0", "-1", "abc", "1.5"} {
-		t.Setenv("N", value)
-		if _, err := intFromEnv("N", 10); err == nil {
-			t.Errorf("intFromEnv(%q) accepted, want an error", value)
-		}
-	}
-}
-
-func TestDurationFromEnv(t *testing.T) {
-	t.Setenv("D", "")
-	if d, err := durationFromEnv("D", time.Minute); err != nil || d != time.Minute {
-		t.Errorf("durationFromEnv(empty) = %v, %v, want %v", d, err, time.Minute)
-	}
-	t.Setenv("D", "2s")
-	if d, err := durationFromEnv("D", time.Minute); err != nil || d != 2*time.Second {
-		t.Errorf("durationFromEnv(2s) = %v, %v, want 2s", d, err)
-	}
-	// 0 is a legal value: it means the sweep worker does not start.
-	t.Setenv("D", "0")
-	if d, err := durationFromEnv("D", time.Minute); err != nil || d != 0 {
-		t.Errorf("durationFromEnv(0) = %v, %v, want 0", d, err)
-	}
-
-	for _, value := range []string{"-5m", "5", "abc", "1ms-x"} {
-		t.Setenv("D", value)
-		if _, err := durationFromEnv("D", time.Minute); err == nil {
-			t.Errorf("durationFromEnv(%q) accepted, want an error", value)
 		}
 	}
 }

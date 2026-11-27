@@ -10,6 +10,9 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+	"github.com/shopspring/decimal"
+
 	"fxts_gateway/internal/model"
 )
 
@@ -166,13 +169,13 @@ func ValidateAlias(alias string) (string, error) {
 // client can read, instead of vanishing onto a topic and landing in a dead-letter
 // queue. The one place they may not drift is the wire contract — see docs/API.md.
 
-// tradingSymbolPattern is fxts_trading's rule: ^[A-Z]{6,9}$.
-var tradingSymbolPattern = regexp.MustCompile(`^[A-Z]{6,9}$`)
-
-// ValidateSymbol returns the symbol unchanged. It is case-sensitive on purpose:
-// EURUSD and eurusd are not the same instrument to the service that prices them.
+// ValidateSymbol is the contract's symbol rule (fxts_common/wire), which is
+// fxts_trading's own: ^[A-Z]{6,9}$. It is case-sensitive on purpose — EURUSD and
+// eurusd are not the same instrument to the service that prices them — and sharing
+// the pattern is what means a symbol this edge accepts is one trading will fill
+// rather than one that lands in a dead-letter queue (fxts_common/docs/adr/0004).
 func ValidateSymbol(symbol string) (string, error) {
-	if !tradingSymbolPattern.MatchString(symbol) {
+	if !wire.ValidSymbol(symbol) {
 		return "", invalid("symbol", "must be 6-9 uppercase letters, such as EURUSD")
 	}
 	return symbol, nil
@@ -193,16 +196,16 @@ func ValidateSide(side string) (string, error) {
 	}
 }
 
-// ValidateAmount bounds match fxts_trading's amount CHECK: a positive integer no
-// larger than a billion units of the base currency. Zero and negative amounts are
-// not "no order": a command with an amount trading cannot fill is a rejected order
-// nobody sees.
+// ValidateAmount bounds match fxts_trading's amount CHECK, which is the contract's
+// ceiling: a positive integer no larger than wire.MaxAmount units of the base
+// currency. Zero and negative amounts are not "no order": a command with an amount
+// trading cannot fill is a rejected order nobody sees.
 func ValidateAmount(amount int64) (int64, error) {
 	if amount <= 0 {
 		return 0, invalid("amount", "must be greater than zero")
 	}
-	if amount > model.MaxOrderAmount {
-		return 0, invalid("amount", fmt.Sprintf("must be at most %d", model.MaxOrderAmount))
+	if amount > wire.MaxAmount {
+		return 0, invalid("amount", fmt.Sprintf("must be at most %d", wire.MaxAmount))
 	}
 	return amount, nil
 }
@@ -252,23 +255,36 @@ func ValidateLimit(limit int) (int, error) {
 
 // balancePattern is fxts_trading's money shape: an optional sign, at most 28
 // digits before the point — the numeric(38,10) column's practical limit — and at
-// most 10 after it.
+// most 10 after it, which is the contract's scale (fxts_common/wire.Scale).
 var balancePattern = regexp.MustCompile(`^-?\d{1,28}(\.\d{1,10})?$`)
 
-// ValidateBalance checks the seed balance cmd/accountctl publishes. A negative
-// seed is refused here rather than on the topic because fxts_trading rejects it
-// too, and a message at the terminal is a better answer than a command nobody can
-// see. The seed becomes quota as well as balance, so a malformed one is a broken
-// account rather than a typo.
-func ValidateBalance(balance string) (string, error) {
+// ValidateBalance checks the seed balance cmd/accountctl publishes and answers it as
+// the contract's money, so the seed that reaches the topic is the exact decimal the
+// operator typed rather than a string each reader parses its own way.
+//
+// The shape is checked before it is parsed, because a terminal should say which field
+// is wrong and why rather than report what a decimal parser choked on. A negative
+// seed is refused here rather than on the topic because fxts_trading rejects it too,
+// and a message at the terminal is a better answer than a command nobody can see. The
+// seed becomes quota as well as balance, so a malformed one is a broken account rather
+// than a typo.
+func ValidateBalance(balance string) (wire.Amount, error) {
 	trimmed := strings.TrimSpace(balance)
 	if !balancePattern.MatchString(trimmed) {
-		return "", invalid("balance", "must be a decimal number with at most 10 decimal places")
+		return wire.Amount{}, invalid("balance", "must be a decimal number with at most 10 decimal places")
 	}
 	if strings.HasPrefix(trimmed, "-") {
-		return "", invalid("balance", "must not be negative")
+		return wire.Amount{}, invalid("balance", "must not be negative")
 	}
-	return trimmed, nil
+	amount, err := wire.AmountOf(trimmed)
+	if err != nil {
+		return wire.Amount{}, invalid("balance", err.Error())
+	}
+	if amount.Money.GreaterThan(decimal.NewFromInt(wire.MaxAmount)) {
+		return wire.Amount{}, invalid("balance",
+			fmt.Sprintf("must be at most %d", wire.MaxAmount))
+	}
+	return amount, nil
 }
 
 // validateOrderCommand decides which of POST /orders' two shapes the body has and

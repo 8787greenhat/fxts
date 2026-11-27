@@ -7,9 +7,22 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
+
+// mustSeed is the seed cmd/accountctl hands over after handler.ValidateBalance has
+// checked it: the service receives the contract's money, not the operator's text.
+func mustSeed(t *testing.T, text string) wire.Amount {
+	t.Helper()
+	amount, err := wire.AmountOf(text)
+	if err != nil {
+		t.Fatalf("seed %q: %v", text, err)
+	}
+	return amount
+}
 
 func newProvisioner() (*Provisioner, *fakeBindings, *fakeTrading, *fakePublisher) {
 	bindings, trading, pub := newFakeBindings(), newFakeTrading(), &fakePublisher{}
@@ -27,7 +40,7 @@ func TestProvisionRecordsThenPublishes(t *testing.T) {
 	userID := uuid.New()
 	provisioner, bindings, _, pub := newProvisioner()
 
-	binding, err := provisioner.Provision(context.Background(), userID, "Main", "1000.0000000000")
+	binding, err := provisioner.Provision(context.Background(), userID, "Main", mustSeed(t, "1000.0000000000"))
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
@@ -45,25 +58,25 @@ func TestProvisionRecordsThenPublishes(t *testing.T) {
 	if msg.topic != "fx.accounts" {
 		t.Errorf("topic = %q, want fx.accounts", msg.topic)
 	}
-	if msg.env.CommandType != model.CmdCreateAccount {
-		t.Errorf("command_type = %q, want %s", msg.env.CommandType, model.CmdCreateAccount)
+	if msg.env.CommandType != wire.CreateAccount {
+		t.Errorf("command_type = %q, want %s", msg.env.CommandType, wire.CreateAccount)
 	}
 	// cmd/accountctl is not a user, and its commands must not look like one's:
 	// fxts_trading records who made the account, and "an operator" is the truth.
-	if msg.env.Source != model.SourceAccountCtl {
-		t.Errorf("source = %q, want %s", msg.env.Source, model.SourceAccountCtl)
+	if msg.env.Source != wire.SourceAccountCtl {
+		t.Errorf("source = %q, want %s", msg.env.Source, wire.SourceAccountCtl)
 	}
 	if string(msg.msg.Key) != binding.AccountID.String() {
 		t.Errorf("key = %q, want the account id so one account's commands stay ordered", string(msg.msg.Key))
 	}
 
-	var payload model.CreateAccountPayload
+	var payload wire.CreateAccountPayload
 	msg.payload(t, &payload)
 	if payload.UserID != userID || payload.AccountID != binding.AccountID {
 		t.Errorf("payload ids = %+v, want user %v account %v", payload, userID, binding.AccountID)
 	}
-	if payload.Balance != "1000.0000000000" {
-		t.Errorf("balance = %q, want the seed untouched as a decimal string", payload.Balance)
+	if wire.Text(payload.Balance.Money) != "1000.0000000000" {
+		t.Errorf("balance = %s, want the seed as the contract's money", wire.Text(payload.Balance.Money))
 	}
 }
 
@@ -76,7 +89,7 @@ func TestProvisionKeepsTheBindingWhenThePublishFails(t *testing.T) {
 	provisioner, bindings, trading, pub := newProvisioner()
 	pub.fail = errors.New("broker: topic fx.accounts is unavailable")
 
-	binding, err := provisioner.Provision(context.Background(), userID, "Half made", "1000")
+	binding, err := provisioner.Provision(context.Background(), userID, "Half made", mustSeed(t, "1000"))
 	if !is(err, ErrPublishFailed) {
 		t.Fatalf("Provision with a dead broker = %v, want ErrPublishFailed", err)
 	}
@@ -113,7 +126,7 @@ func TestProvisionStoresTheAliasAsTyped(t *testing.T) {
 	userID := uuid.New()
 	provisioner, bindings, _, pub := newProvisioner()
 
-	binding, err := provisioner.Provision(context.Background(), userID, "My Desk", "1000")
+	binding, err := provisioner.Provision(context.Background(), userID, "My Desk", mustSeed(t, "1000"))
 	mustNotErr(t, err)
 	if binding.Alias != "My Desk" {
 		t.Errorf("alias = %q, want it stored as given", binding.Alias)
@@ -122,7 +135,7 @@ func TestProvisionStoresTheAliasAsTyped(t *testing.T) {
 		t.Errorf("the stored alias is %q", bindings.rows[binding.AccountID].Alias)
 	}
 
-	var payload model.CreateAccountPayload
+	var payload wire.CreateAccountPayload
 	pub.one(t).payload(t, &payload)
 	if payload.AccountID != binding.AccountID {
 		t.Error("the published account id is not the bound one")
@@ -136,10 +149,10 @@ func TestProvisionRefusesADuplicateAliasForTheSameUser(t *testing.T) {
 	userID := uuid.New()
 	provisioner, _, _, pub := newProvisioner()
 
-	if _, err := provisioner.Provision(context.Background(), userID, "Main", "1000"); err != nil {
+	if _, err := provisioner.Provision(context.Background(), userID, "Main", mustSeed(t, "1000")); err != nil {
 		t.Fatalf("first Provision: %v", err)
 	}
-	_, err := provisioner.Provision(context.Background(), userID, "MAIN", "1000")
+	_, err := provisioner.Provision(context.Background(), userID, "MAIN", mustSeed(t, "1000"))
 	if !is(err, ErrAliasTaken) {
 		t.Errorf("second Provision with the same name across case = %v, want ErrAliasTaken", err)
 	}
@@ -149,7 +162,7 @@ func TestProvisionRefusesADuplicateAliasForTheSameUser(t *testing.T) {
 
 	// Another user may have an account of the same name: uniqueness is per user.
 	other := uuid.New()
-	if _, err := provisioner.Provision(context.Background(), other, "Main", "1000"); err != nil {
+	if _, err := provisioner.Provision(context.Background(), other, "Main", mustSeed(t, "1000")); err != nil {
 		t.Errorf("another user's Provision with the same alias = %v, want success", err)
 	}
 }
@@ -161,7 +174,7 @@ func TestProvisionRefusesAnUnknownUser(t *testing.T) {
 	bindings := &fakeBindings{rows: map[uuid.UUID]model.AccountBinding{}, fail: repo.ErrNoUser}
 
 	provisioner.bindings = bindings
-	_, err := provisioner.Provision(context.Background(), uuid.New(), "Main", "1000")
+	_, err := provisioner.Provision(context.Background(), uuid.New(), "Main", mustSeed(t, "1000"))
 	if err == nil {
 		t.Fatal("Provision for a user with no row succeeded, want an error")
 	}
@@ -202,7 +215,7 @@ func TestIsProvisioned(t *testing.T) {
 func TestProvisionOnlyReadsTheViewItNeeds(t *testing.T) {
 	provisioner, _, trading, _ := newProvisioner()
 
-	if _, err := provisioner.Provision(context.Background(), uuid.New(), "Main", "1000"); err != nil {
+	if _, err := provisioner.Provision(context.Background(), uuid.New(), "Main", mustSeed(t, "1000")); err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
 	if trading.calls != 0 {

@@ -4,10 +4,11 @@ import (
 	"context"
 	"uuid"
 
-	"fxts_gateway/internal/logger"
-	"fxts_gateway/internal/model"
-
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/kurotail/fxts_common/logger"
+
+	"fxts_gateway/internal/model"
 )
 
 // Users is the account lifecycle: signup, profile reads and updates, password

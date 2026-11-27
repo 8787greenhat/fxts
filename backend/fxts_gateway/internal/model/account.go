@@ -33,6 +33,10 @@ type AccountBinding struct {
 // An alias and a created_at are always known, because both live here: created_at
 // is when this service attached the account to its user, which is also the only
 // timestamp that exists for an unprovisioned account.
+//
+// A provisioned account with nothing open reports UsedMargin as the contract's zero
+// and OpenOrders as 0 rather than an empty string: zero margin is a true statement,
+// and an empty string is not money (`docs/adr/0017`).
 type AccountResponse struct {
 	AccountID   string    `json:"account_id"`
 	Alias       string    `json:"alias"`

@@ -9,12 +9,18 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/itest"
+	"github.com/kurotail/fxts_common/pguuid"
+
 	"fxts_gateway/internal/model"
 )
 
-// TestDatabase drives the real queries. It is skipped unless DATABASE_URL points
-// at a reachable Postgres, so `go test ./...` stays runnable without one.
+// TestDatabase drives the real queries. It is skipped unless INTEGRATION=1 and
+// DATABASE_URL points at a reachable Postgres, so `go test ./...` stays runnable
+// without one (fxts_common/itest).
 func TestDatabase(t *testing.T) {
+	itest.Require(t)
+
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL is not set; skipping database tests")
@@ -116,7 +122,7 @@ func TestDatabase(t *testing.T) {
 	if err := tokens.Store(ctx, second, id, time.Now().Add(2*time.Hour)); err != nil {
 		t.Fatalf("Store (replacement): %v", err)
 	}
-	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", id.String()); n != 1 {
+	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", pguuid.To(id)); n != 1 {
 		t.Errorf("rows for one user = %d, want 1 (a new login replaces the old token)", n)
 	}
 
@@ -134,14 +140,14 @@ func TestDatabase(t *testing.T) {
 	if ok {
 		t.Error("Rotate of a replayed token reported true")
 	}
-	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", id.String()); n != 1 {
+	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", pguuid.To(id)); n != 1 {
 		t.Errorf("rows after a replayed rotate = %d, want 1 (a replay revokes nothing)", n)
 	}
 
 	if err := tokens.DeleteByUser(ctx, id); err != nil {
 		t.Fatalf("DeleteByUser: %v", err)
 	}
-	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", id.String()); n != 0 {
+	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", pguuid.To(id)); n != 0 {
 		t.Errorf("rows after DeleteByUser = %d, want 0", n)
 	}
 	if err := tokens.DeleteByUser(ctx, uuid.New()); err != nil {
@@ -158,16 +164,18 @@ func TestDatabase(t *testing.T) {
 	if err := users.Delete(ctx, id); err != ErrNoUser {
 		t.Errorf("second Delete = %v, want ErrNoUser", err)
 	}
-	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", id.String()); n != 0 {
+	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", pguuid.To(id)); n != 0 {
 		t.Errorf("orphaned refresh rows = %d, want 0 (ON DELETE CASCADE)", n)
 	}
 }
 
 // TestPurgeExpired drives the cleanup statement: it drains anything already
 // expired first, then asserts the limit, the boundary at exactly the cutoff, and
-// that unexpired rows survive. Skips, like TestDatabase, unless DATABASE_URL is
-// reachable.
+// that unexpired rows survive. Skips, like TestDatabase, unless INTEGRATION=1 and
+// DATABASE_URL is reachable.
 func TestPurgeExpired(t *testing.T) {
+	itest.Require(t)
+
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL is not set; skipping database tests")
@@ -276,7 +284,7 @@ func insertToken(ctx context.Context, t *testing.T, db *DB, jti string, userID u
 	t.Helper()
 	if _, err := db.Pool.Exec(ctx,
 		`INSERT INTO refresh_tokens (jti, user_id, expires_at) VALUES ($1, $2, $3)`,
-		jti, userID.String(), expiresAt); err != nil {
+		jti, pguuid.To(userID), expiresAt); err != nil {
 		t.Fatalf("insert refresh token: %v", err)
 	}
 }

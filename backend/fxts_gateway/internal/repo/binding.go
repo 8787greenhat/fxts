@@ -5,16 +5,18 @@ import (
 	"errors"
 	"uuid"
 
-	"fxts_gateway/internal/model"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/pguuid"
+
+	"fxts_gateway/internal/model"
 )
 
-// accountColumns renders ids as text for the same reason userColumns does: pgx has
-// no codec for the standard library's uuid.UUID.
-const accountColumns = `account_id::text, user_id::text, alias, created_at, updated_at`
+// accountColumns reads both ids as their own column type, for the same reason
+// userColumns does.
+const accountColumns = `account_id, user_id, alias, created_at, updated_at`
 
 // Bindings is the account_bindings table: who owns which trading account, and
 // what they call it. fxts_trading's rows are not here — this table only decides
@@ -39,7 +41,7 @@ func (b *Bindings) Bind(ctx context.Context, accountID, userID uuid.UUID, alias 
 		`INSERT INTO account_bindings (account_id, user_id, alias)
 		 VALUES ($1, $2, $3)
 		 RETURNING `+accountColumns,
-		accountID.String(), userID.String(), alias)
+		pguuid.To(accountID), pguuid.To(userID), alias)
 	return b.scan(row)
 }
 
@@ -52,7 +54,7 @@ func (b *Bindings) Rename(ctx context.Context, accountID, userID uuid.UUID, alia
 		`UPDATE account_bindings SET alias = $3, updated_at = now()
 		 WHERE account_id = $1 AND user_id = $2
 		 RETURNING `+accountColumns,
-		accountID.String(), userID.String(), alias)
+		pguuid.To(accountID), pguuid.To(userID), alias)
 	return b.scan(row)
 }
 
@@ -60,7 +62,7 @@ func (b *Bindings) Rename(ctx context.Context, accountID, userID uuid.UUID, alia
 func (b *Bindings) Get(ctx context.Context, accountID, userID uuid.UUID) (model.AccountBinding, error) {
 	row := b.pool.QueryRow(ctx,
 		`SELECT `+accountColumns+` FROM account_bindings WHERE account_id = $1 AND user_id = $2`,
-		accountID.String(), userID.String())
+		pguuid.To(accountID), pguuid.To(userID))
 	return b.scan(row)
 }
 
@@ -70,7 +72,7 @@ func (b *Bindings) ListByUser(ctx context.Context, userID uuid.UUID) ([]model.Ac
 	rows, err := b.pool.Query(ctx,
 		`SELECT `+accountColumns+` FROM account_bindings WHERE user_id = $1
 		 ORDER BY created_at DESC, account_id DESC`,
-		userID.String())
+		pguuid.To(userID))
 	if err != nil {
 		return nil, err
 	}
@@ -100,15 +102,16 @@ type AccountOwner struct {
 
 func (b *Bindings) Owner(ctx context.Context, accountID uuid.UUID) (AccountOwner, error) {
 	var (
-		out      AccountOwner
-		userID   string
-		accountS string
+		out    AccountOwner
+		userID pgtype.UUID
 	)
+	// The account id is not selected: the caller asked about it, so echoing it back
+	// would be a second place to read the same value from.
 	err := b.pool.QueryRow(ctx,
-		`SELECT b.account_id::text, b.user_id::text, b.alias, u.role, u.status
+		`SELECT b.user_id, b.alias, u.role, u.status
 		 FROM account_bindings b JOIN users u ON u.id = b.user_id
 		 WHERE b.account_id = $1`,
-		accountID.String()).Scan(&accountS, &userID, &out.Alias, &out.Role, &out.Status)
+		pguuid.To(accountID)).Scan(&userID, &out.Alias, &out.Role, &out.Status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AccountOwner{}, ErrNoBinding
@@ -116,9 +119,7 @@ func (b *Bindings) Owner(ctx context.Context, accountID uuid.UUID) (AccountOwner
 		return AccountOwner{}, err
 	}
 
-	if out.UserID, err = parseID("account_bindings.user_id", userID); err != nil {
-		return AccountOwner{}, err
-	}
+	out.UserID = pguuid.MustFrom(userID)
 	return out, nil
 }
 
@@ -144,20 +145,18 @@ type rowScanner interface {
 func (b *Bindings) scanRow(row rowScanner) (model.AccountBinding, error) {
 	var (
 		binding   model.AccountBinding
-		accountID string
-		userID    string
+		accountID pgtype.UUID
+		userID    pgtype.UUID
 		err       error
 	)
 	err = row.Scan(&accountID, &userID, &binding.Alias, &binding.CreatedAt, &binding.UpdatedAt)
 	if err != nil {
 		return model.AccountBinding{}, err
 	}
-	if binding.AccountID, err = parseID("account_bindings.account_id", accountID); err != nil {
-		return model.AccountBinding{}, err
-	}
-	if binding.UserID, err = parseID("account_bindings.user_id", userID); err != nil {
-		return model.AccountBinding{}, err
-	}
+	// Both columns are NOT NULL in schema.sql — the first is the primary key and the
+	// second a foreign key — so a NULL is a row that contradicts the schema.
+	binding.AccountID = pguuid.MustFrom(accountID)
+	binding.UserID = pguuid.MustFrom(userID)
 	return binding, nil
 }
 

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 )
 
@@ -29,7 +31,7 @@ func NewProvisioner(bindings bindingStore, trading tradingReader, pub publisher,
 	return &Provisioner{
 		bindings: bindings,
 		trading:  trading,
-		commands: newCommandPublisher(pub, nil),
+		commands: newCommandPublisher(pub),
 		topic:    topic,
 	}, nil
 }
@@ -47,7 +49,7 @@ func NewProvisioner(bindings bindingStore, trading tradingReader, pub publisher,
 // has no row for shows as unprovisioned in GET /accounts, which is the truth a
 // maintainer can act on. Removing the binding instead would delete the only record
 // of what needs republishing, and the id is not something a user can see anyway.
-func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias, balance string) (model.AccountBinding, error) {
+func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias string, balance wire.Amount) (model.AccountBinding, error) {
 	// Minted here because the same uuid has to be this service's primary key and
 	// fxts_trading's: there is exactly one place allowed to choose it.
 	accountID := uuid.NewV7()
@@ -58,11 +60,11 @@ func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias, ba
 	}
 
 	err = p.commands.publish(ctx, p.topic, command{
-		Type:      model.CmdCreateAccount,
-		Source:    model.SourceAccountCtl,
+		Type:      wire.CreateAccount,
+		Source:    wire.SourceAccountCtl,
 		UserID:    userID,
 		AccountID: accountID,
-		Payload: model.CreateAccountPayload{
+		Payload: wire.CreateAccountPayload{
 			UserID:    userID,
 			AccountID: accountID,
 			Balance:   balance,

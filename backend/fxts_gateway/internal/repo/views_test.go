@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/itest"
+	"github.com/kurotail/fxts_common/pguuid"
 )
 
 // These tests drive the two databases at once: account_bindings in this service's
@@ -20,7 +22,7 @@ import (
 // convincing with a fake, because the things worth checking are the alias index,
 // the foreign keys, and what a read-only role is actually allowed to see.
 //
-// They skip unless all three DSNs are set:
+// They skip unless INTEGRATION=1 and all three DSNs are set:
 //
 //	DATABASE_URL                  this service's database
 //	TRADING_DATABASE_URL          fxts_trading, as the read-only fxts_gateway role
@@ -36,8 +38,12 @@ type pair struct {
 	seed  *pgxpool.Pool // trading's owner: seeding only, never a request path
 }
 
+// connectPair is the gate every test in this file goes through: itest.Require
+// first, then the three DSNs, because a test that reached for a database nobody
+// configured fails with a connection error instead of saying what was missing.
 func connectPair(ctx context.Context, t *testing.T) pair {
 	t.Helper()
+	itest.Require(t)
 
 	var missing []string
 	for _, name := range []string{"DATABASE_URL", "TRADING_DATABASE_URL", "TRADING_DATABASE_URL_ADMIN"} {
@@ -135,10 +141,10 @@ func TestAccountBindings(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		_, _ = p.db.Pool.Exec(ctx, `DELETE FROM account_bindings WHERE user_id = ANY($1::uuid[])`,
-			textIDs([]uuid.UUID{owner.ID, stranger.ID}))
-		_, _ = p.db.Pool.Exec(ctx, `DELETE FROM users WHERE id = ANY($1::uuid[])`,
-			textIDs([]uuid.UUID{owner.ID, stranger.ID}))
+		_, _ = p.db.Pool.Exec(ctx, `DELETE FROM account_bindings WHERE user_id = ANY($1)`,
+			pguuid.ToSlice([]uuid.UUID{owner.ID, stranger.ID}))
+		_, _ = p.db.Pool.Exec(ctx, `DELETE FROM users WHERE id = ANY($1)`,
+			pguuid.ToSlice([]uuid.UUID{owner.ID, stranger.ID}))
 	})
 
 	if _, err := bindings.Bind(ctx, first.AccountID, stranger.ID, "Stolen id"); !errors.Is(err, ErrAccountBound) {
@@ -193,7 +199,7 @@ func TestAccountBindings(t *testing.T) {
 	// Suspension has no endpoint: an operator changes the column, so the test
 	// changes it the same way and checks the join notices.
 	if _, err := p.db.Pool.Exec(ctx, `UPDATE users SET status = $2 WHERE id = $1`,
-		owner.ID.String(), model.StatusSuspended); err != nil {
+		pguuid.To(owner.ID), model.StatusSuspended); err != nil {
 		t.Fatalf("suspend: %v", err)
 	}
 	after, err := bindings.Owner(ctx, first.AccountID)
@@ -234,7 +240,7 @@ func TestAccountBindings(t *testing.T) {
 
 	// There is no unbind path yet — docs/TODO.md parks it — so this is how the
 	// row goes away, and only then does the user become deletable.
-	if _, err := p.db.Pool.Exec(ctx, `DELETE FROM account_bindings WHERE user_id = $1`, stranger.ID.String()); err != nil {
+	if _, err := p.db.Pool.Exec(ctx, `DELETE FROM account_bindings WHERE user_id = $1`, pguuid.To(stranger.ID)); err != nil {
 		t.Fatalf("drop the second user's bindings: %v", err)
 	}
 	if err := users.Delete(ctx, stranger.ID); err != nil {
@@ -268,9 +274,9 @@ func TestGatewayViewReads(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		for _, id := range []uuid.UUID{accountID, foreign} {
-			_, _ = p.seed.Exec(ctx, `DELETE FROM closes WHERE account_id = $1`, id.String())
-			_, _ = p.seed.Exec(ctx, `DELETE FROM orders WHERE account_id = $1`, id.String())
-			_, _ = p.seed.Exec(ctx, `DELETE FROM accounts WHERE account_id = $1`, id.String())
+			_, _ = p.seed.Exec(ctx, `DELETE FROM closes WHERE account_id = $1`, pguuid.To(id))
+			_, _ = p.seed.Exec(ctx, `DELETE FROM orders WHERE account_id = $1`, pguuid.To(id))
+			_, _ = p.seed.Exec(ctx, `DELETE FROM accounts WHERE account_id = $1`, pguuid.To(id))
 		}
 	})
 
@@ -500,6 +506,8 @@ func TestTradingRoleCannotWrite(t *testing.T) {
 // where they come from, rather than reporting an unreachable database or, worse,
 // answering empty pages forever.
 func TestRequireViewsRejectsTheWrongDatabase(t *testing.T) {
+	itest.Require(t)
+
 	ctx := context.Background()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -554,14 +562,14 @@ func seedTrading(ctx context.Context, t *testing.T, pool *pgxpool.Pool, accountI
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO accounts (account_id, user_id, balance, quota, status, created_at, updated_at)
 		 VALUES ($1, gen_random_uuid(), 10000.0000000000, 9500.0000000000, 'ACTIVE', $2, $2)`,
-		accountID.String(), created); err != nil {
+		pguuid.To(accountID), created); err != nil {
 		t.Fatalf("seed account: %v", err)
 	}
 	for _, o := range orders {
 		if _, err := pool.Exec(ctx,
 			`INSERT INTO orders (order_id, account_id, symbol, side, amount, order_quote, margin, status, created_at, updated_at)
 			 VALUES ($1, $2, $3, 'BUY', 100, 1000.0000000000, $4, $5, $6, $6)`,
-			o.orderID.String(), accountID.String(), o.symbol, o.margin, o.status, o.created); err != nil {
+			pguuid.To(o.orderID), pguuid.To(accountID), o.symbol, o.margin, o.status, o.created); err != nil {
 			t.Fatalf("seed order: %v", err)
 		}
 		if o.close == nil {
@@ -570,7 +578,7 @@ func seedTrading(ctx context.Context, t *testing.T, pool *pgxpool.Pool, accountI
 		if _, err := pool.Exec(ctx,
 			`INSERT INTO closes (close_id, order_id, account_id, symbol, amount, close_quote, balance_change, source, created_at)
 			 VALUES ($1, $2, $3, $4, 100, $5, $6, $7, $8)`,
-			o.close.closeID.String(), o.orderID.String(), accountID.String(), o.symbol,
+			pguuid.To(o.close.closeID), pguuid.To(o.orderID), pguuid.To(accountID), o.symbol,
 			o.close.quote, o.close.change, o.close.source, o.close.created); err != nil {
 			t.Fatalf("seed close: %v", err)
 		}
@@ -585,14 +593,14 @@ func tie(ctx context.Context, t *testing.T, pool *pgxpool.Pool, accountID, twinO
 
 	var created int64
 	var symbol string
-	if err := pool.QueryRow(ctx, `SELECT created_at, symbol FROM orders WHERE order_id = $1`, twinOf.String()).Scan(&created, &symbol); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT created_at, symbol FROM orders WHERE order_id = $1`, pguuid.To(twinOf)).Scan(&created, &symbol); err != nil {
 		t.Fatalf("read the tied order: %v", err)
 	}
 	twin := uuid.New()
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO orders (order_id, account_id, symbol, side, amount, order_quote, margin, status, created_at, updated_at)
 		 VALUES ($1, $2, $3, 'SELL', 100, 1000.0000000000, 250.0000000000, 'CLOSED', $4, $4)`,
-		twin.String(), accountID.String(), symbol, created); err != nil {
+		pguuid.To(twin), pguuid.To(accountID), symbol, created); err != nil {
 		t.Fatalf("seed the tied order: %v", err)
 	}
 	// Trading never leaves a CLOSED order without a close, so the twin gets one:
@@ -600,7 +608,7 @@ func tie(ctx context.Context, t *testing.T, pool *pgxpool.Pool, accountID, twinO
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO closes (close_id, order_id, account_id, symbol, amount, close_quote, balance_change, source, created_at)
 		 VALUES (gen_random_uuid(), $1, $2, $3, 100, 980.0000000000, -20.0000000000, 'GATEWAY_USER', $4)`,
-		twin.String(), accountID.String(), symbol, created); err != nil {
+		pguuid.To(twin), pguuid.To(accountID), symbol, created); err != nil {
 		t.Fatalf("seed the tied order's close: %v", err)
 	}
 	return twin

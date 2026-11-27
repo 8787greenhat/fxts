@@ -10,12 +10,13 @@ import (
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/config"
-	"fxts_gateway/internal/logger"
-	"fxts_gateway/internal/model"
-
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/kurotail/fxts_common/logger"
+
+	"fxts_gateway/internal/config"
+	"fxts_gateway/internal/model"
 )
 
 // tokenLeeway absorbs clock drift between this service and its clients.

@@ -7,9 +7,17 @@ import (
 	"strings"
 	"uuid"
 
+	"github.com/kurotail/fxts_common/wire"
+
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/repo"
 )
+
+// zeroMargin is the contract's zero at the contract's scale. An account with
+// nothing open reports it: trading's aggregate has no row for such an account, and
+// the empty string a missing map entry would render is not a money value at all
+// (`docs/adr/0017`).
+var zeroMargin = wire.Text(wire.Zero)
 
 // fxts_trading's account statuses, spelled as its table stores them.
 const (
@@ -127,7 +135,10 @@ func (s *Accounts) Rename(ctx context.Context, userID uuid.UUID, req model.Renam
 
 // renderAccount joins the two halves of an account. Everything the caller owns
 // comes from the binding; everything about the money comes from the view, and is
-// absent rather than zero when the view has no row — zero would be a balance.
+// absent rather than zero when the view has no row — zero would be a balance. The
+// open-position aggregate is the exception, because it has no row to be absent
+// over: nothing open is a margin of zero, and that is what a caller is told
+// (`docs/adr/0017`).
 func renderAccount(binding model.AccountBinding, state repo.TradingAccount, provisioned bool, totals repo.OpenTotals) model.AccountResponse {
 	out := model.AccountResponse{
 		AccountID:   binding.AccountID.String(),
@@ -144,7 +155,11 @@ func renderAccount(binding model.AccountBinding, state repo.TradingAccount, prov
 	out.Status = status
 	out.Balance = &state.Balance
 	out.Quota = &state.Quota
-	out.UsedMargin = &totals.UsedMargin
+	margin := totals.UsedMargin
+	if margin == "" {
+		margin = zeroMargin
+	}
+	out.UsedMargin = &margin
 	out.OpenOrders = &totals.OpenOrders
 	return out
 }

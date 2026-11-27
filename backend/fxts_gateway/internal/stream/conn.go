@@ -4,7 +4,8 @@ import (
 	"sync/atomic"
 	"uuid"
 
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
+
 	"fxts_gateway/internal/model"
 )
 
@@ -70,14 +71,19 @@ func (c *Conn) Dropped() int64 { return c.drops.Load() }
 // already full. It never blocks, and it never waits on a client: a connection that
 // has stopped reading loses frames and keeps its place, because the frames it loses
 // are the oldest ones it would have read last anyway.
-func (c *Conn) enqueue(data []byte) {
+//
+// It reports how many frames were lost — this one, or the one that was waiting when
+// this one could not fit — which is what the stream's drop counter counts. A client
+// that cannot keep up is otherwise invisible: the topic keeps moving, the socket
+// stays open, and the only thing that changed is what never arrived.
+func (c *Conn) enqueue(data []byte) int64 {
 	select {
 	case c.queue <- data:
-		return
+		return 0
 	default:
 	}
 
-	lost := 0
+	lost := int64(0)
 	select {
 	case <-c.queue:
 		lost++
@@ -91,7 +97,7 @@ func (c *Conn) enqueue(data []byte) {
 		lost++
 	}
 	if lost > 0 {
-		c.drops.Add(int64(lost))
+		c.drops.Add(lost)
 		// Warned once per connection rather than once per frame: a client that has
 		// stopped reading would otherwise turn a busy topic into a flood of identical
 		// lines, and the total is reported when the connection ends anyway.
@@ -100,6 +106,7 @@ func (c *Conn) enqueue(data []byte) {
 				"stream", c.stream, "user_id", c.userID.String(), "queue_max", cap(c.queue))
 		}
 	}
+	return lost
 }
 
 // closeOnce signals the connection to end, at most once, which is what lets

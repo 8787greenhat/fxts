@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"uuid"
 
+	"fxts_gateway/internal/metrics"
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
 )
@@ -113,6 +114,10 @@ func (h *OrderHandler) Submit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !h.limiter.allow(userID) {
+		// Counted here rather than inside the limiter: the limiter is a token bucket
+		// with no idea that refusing it is an operational event, and this is the place
+		// that knows the request was an order command rather than a read.
+		metrics.RateLimitReject()
 		respondTooManyRequests(w)
 		return
 	}

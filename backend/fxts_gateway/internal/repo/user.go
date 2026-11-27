@@ -6,16 +6,18 @@ import (
 	"fmt"
 	"uuid"
 
-	"fxts_gateway/internal/model"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kurotail/fxts_common/pguuid"
+
+	"fxts_gateway/internal/model"
 )
 
-// userColumns renders id as text: pgx has no codec for the standard library's
-// uuid.UUID, so ids cross the wire as strings and are parsed back here.
-const userColumns = `id::text, username, email, password_hash, role, status, created_at, updated_at`
+// userColumns reads id as its own column type: fxts_common/pguuid is what turns it
+// into a uuid.UUID, so this package renders no id as text.
+const userColumns = `id, username, email, password_hash, role, status, created_at, updated_at`
 
 // Users is the users table.
 type Users struct {
@@ -32,12 +34,12 @@ func (u *Users) Create(ctx context.Context, id uuid.UUID, username, email, passw
 		`INSERT INTO users (id, username, email, password_hash, role)
 		 VALUES ($1, $2, $3, $4, $5)
 		 RETURNING `+userColumns,
-		id.String(), username, email, passwordHash, role)
+		pguuid.To(id), username, email, passwordHash, role)
 	return u.scan(row)
 }
 
 func (u *Users) GetByID(ctx context.Context, id uuid.UUID) (model.User, error) {
-	row := u.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, id.String())
+	row := u.pool.QueryRow(ctx, `SELECT `+userColumns+` FROM users WHERE id = $1`, pguuid.To(id))
 	return u.scan(row)
 }
 
@@ -53,7 +55,7 @@ func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, username, email
 		`UPDATE users SET username = $2, email = $3, updated_at = now()
 		 WHERE id = $1
 		 RETURNING `+userColumns,
-		id.String(), username, email)
+		pguuid.To(id), username, email)
 	return u.scan(row)
 }
 
@@ -61,7 +63,7 @@ func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, username, email
 func (u *Users) UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash string) error {
 	tag, err := u.pool.Exec(ctx,
 		`UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1`,
-		id.String(), passwordHash)
+		pguuid.To(id), passwordHash)
 	if err != nil {
 		return duplicateErr(err)
 	}
@@ -76,7 +78,7 @@ func (u *Users) UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash s
 // rather than unbound. Money state lives in fxts_trading's database, and a cascade
 // here would leave that row owned by nobody with no way to find it again.
 func (u *Users) Delete(ctx context.Context, id uuid.UUID) error {
-	tag, err := u.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id.String())
+	tag, err := u.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, pguuid.To(id))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
@@ -102,11 +104,11 @@ func (u *Users) CountAdmins(ctx context.Context) (int, error) {
 
 func (u *Users) scan(row pgx.Row) (model.User, error) {
 	var (
-		user     model.User
-		idString string
-		err      error
+		user model.User
+		id   pgtype.UUID
+		err  error
 	)
-	err = row.Scan(&idString, &user.Username, &user.Email, &user.PasswordHash, &user.Role, &user.Status, &user.CreatedAt, &user.UpdatedAt)
+	err = row.Scan(&id, &user.Username, &user.Email, &user.PasswordHash, &user.Role, &user.Status, &user.CreatedAt, &user.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return model.User{}, ErrNoUser
@@ -114,10 +116,9 @@ func (u *Users) scan(row pgx.Row) (model.User, error) {
 		return model.User{}, duplicateErr(err)
 	}
 
-	user.ID, err = uuid.Parse(idString)
-	if err != nil {
-		return model.User{}, err
-	}
+	// users.id is the primary key, so a NULL here is a row that contradicts
+	// schema.sql rather than a user with no id.
+	user.ID = pguuid.MustFrom(id)
 	return user, nil
 }
 

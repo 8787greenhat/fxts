@@ -15,7 +15,8 @@ import (
 	"sort"
 	"strings"
 
-	"fxts_gateway/internal/logger"
+	"github.com/kurotail/fxts_common/logger"
+
 	"fxts_gateway/internal/service"
 	"fxts_gateway/internal/stream"
 )

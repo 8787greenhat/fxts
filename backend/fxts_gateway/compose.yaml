@@ -3,7 +3,7 @@
 #   podman compose up -d
 #
 # Message broker and fxts_trading's database deliberately are not here. They come
-# from ../fxts_trading/compose.yaml:
+# from fxts_trading/compose.yaml:
 #
 #   podman compose --profile kafka  up -d    # Redpanda on 127.0.0.1:9092
 #   podman compose --profile pulsar up -d    # Pulsar on 127.0.0.1:6650
@@ -12,14 +12,23 @@
 # A second broker in this file could only bind a different port, and the gateway
 # publishes to whatever fxts_trading consumes from — two brokers on one laptop means
 # commands published where nobody reads them. The topics are created by trading's
-# `topics` one-shot, at the partition counts its contract requires; the gateway
-# refuses to start against a missing topic rather than creating a 1-partition one.
+# `topics` and `pulsar-topics` one-shots, at the partition counts its contract
+# requires; the gateway's startup gate refuses a topic nobody created rather than
+# making a 1-partition one, because that topic would work until the first real
+# consumer needed ordering (`fxts_common/broker`, `fxts_common/docs/adr/0003`,
+# `docs/adr/0010`). With MQ_KIND=pulsar that gate asks the broker's HTTP admin API, so
+# PULSAR_ADMIN_URL is required too and has no default — trading's Pulsar container
+# publishes that API on 127.0.0.1:8082.
+#
+# This file starts no gateway process and reads no .env: the environment it needs is
+# `.env.example` and `docs/DEPLOY.md`, and both databases must exist before the binary
+# answers anything.
 #
 # Two databases, one each. The gateway reads trading's through the views its
 # read-only role can see, and never writes to it (docs/adr/0002):
 #
 #   psql postgres://fxts:fxts@127.0.0.1:5433/fxts_trading \
-#     -f ../fxts_trading/scripts/readonly-role.sql
+#     -f fxts_trading/scripts/readonly-role.sql
 #
 # That script is idempotent, and without it the gateway's startup check names it as
 # the missing step. See docs/DATABASE.md.
