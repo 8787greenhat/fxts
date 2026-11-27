@@ -182,13 +182,17 @@ func TestCloseOrderPayloadIsShared(t *testing.T) {
 	}
 
 	// A close that knows no user is well-formed: closes has no user_id column, and a
-	// service that decides a liquidation does not know who owns the account.
-	noUser, err := ParseCloseOrder(json.RawMessage(`{"user_id":"` + uuid.Nil().String() +
+	// service that decides a liquidation does not know who owns the account. The
+	// name is the contract's, so the spelling a publisher uses and the value this
+	// parser accepts are the same constant rather than a coincidence.
+	noUser, err := ParseCloseOrder(json.RawMessage(`{"user_id":"` + UserUnknown.String() +
 		`","account_id":"` + uuid.NewV7().String() +
 		`","close_id":"` + uuid.NewV7().String() +
 		`","order_id":"` + uuid.NewV7().String() + `"}`))
 	require.NoError(t, err)
-	require.Equal(t, uuid.Nil(), noUser.UserID)
+	require.Equal(t, UserUnknown, noUser.UserID)
+	require.Equal(t, uuid.Nil(), UserUnknown,
+		"the all-zeroes UUID, which is the family's spelling of no owner; a fabricated id would claim a binding nobody read")
 }
 
 func TestAccountPayloads(t *testing.T) {

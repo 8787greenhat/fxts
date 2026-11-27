@@ -184,6 +184,11 @@ one code path and differ only in who may send them.
 - `close_id` is the caller's id and the close row's primary key: what makes a
   redelivered close change nothing a second time.
 - `order_id` must name an `OPEN` order owned by `account_id`.
+- `user_id` must parse, and nothing records it: `closes` has no user column and the
+  executor takes every number from the order row. A publisher with no owner to name
+  sends `wire.UserUnknown` — the all-zeroes UUID — rather than an id it did not read,
+  which reads as *no owner was considered* instead of a plausible binding
+  (`fxts_risk/docs/adr/0002`).
 - `FORCE_CLOSE` is honored **only** from `source: "RISK_ENGINE"`; from any other
   source it is `VALIDATION` — including `GATEWAY_ADMIN`, which is attribution and
   not a capability. That authorization lives in the executor, not in `wire`.

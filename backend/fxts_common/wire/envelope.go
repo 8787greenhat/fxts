@@ -135,6 +135,14 @@ var KnownSources = map[string]bool{
 // SourceNames is KnownSources in the order docs/MESSAGES.md documents it.
 var SourceNames = []string{SourceUser, SourceGatewayUser, SourceGatewayAdmin, SourceAccountCtl, SourceRiskEngine}
 
+// UserUnknown is the user_id a publisher sends when it has no owner to name. A
+// risk service acts on `account_id` alone and never reads the gateway's binding,
+// so naming an owner would claim a lookup it did not do; the all-zeroes UUID reads
+// as *no owner was considered* rather than as a plausible one. The field is still
+// required — trading parses it and records nothing from it
+// (fxts_risk/docs/adr/0002).
+var UserUnknown = uuid.Nil()
+
 // SchemaVersion is the shape version of the Command Envelope and of an Event. Bump
 // it when a field is removed or changes meaning; adding a field is backward
 // compatible, and does not need a bump.

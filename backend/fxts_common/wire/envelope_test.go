@@ -270,7 +270,8 @@ func TestMarshalIsWhatAConsumerParses(t *testing.T) {
 	require.Positive(t, shaped.Timestamp, "a consumer ages the command against its own max age from this")
 
 	// A close carries no money and no symbol: it names the position it ends. user_id
-	// is present even when nothing is known, because the field is required to parse.
+	// is present even when nothing is known, because the field is required to parse,
+	// and the zero value of the struct is what the contract calls UserUnknown.
 	require.Len(t, shaped.Payload, 4)
 	for _, f := range []string{"user_id", "account_id", "close_id", "order_id"} {
 		raw, ok := shaped.Payload[f]
@@ -283,7 +284,7 @@ func TestMarshalIsWhatAConsumerParses(t *testing.T) {
 
 	var userField string
 	require.NoError(t, json.Unmarshal(shaped.Payload["user_id"], &userField))
-	require.Equal(t, uuid.Nil().String(), userField,
+	require.Equal(t, UserUnknown.String(), userField,
 		"no user is known, and none is claimed")
 }
 
