@@ -68,16 +68,25 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
 - `Key_Shared` ordering is best-effort across a rebalance, so trading's transaction —
   not the subscription — is still what decides whether a close happens.
 - Nothing here produces or subscribes before the gate passes, so the gate is the only
-  thing between a typo in `TOPIC_*` and a consumer watching an empty topic. Pulsar used
-  to answer that question by creating the topic: auto-creation is a broker and namespace
-  setting rather than anything a client can set, so disabling it is trading's stack's job
-  (`docs/DEPLOYING.md`), and its `pulsar-topics` one-shot also creates the topics at the
-  contract's counts. A topic auto-created on the way would have been the non-partitioned
-  kind, which is a topic this service cannot tell apart from a correctly created one until
-  throughput or ordering is what matters. A bare name means
-  `persistent://public/default/…`, where trading's topics live; `non-persistent://` is
-  refused outright, because the cursor that makes "ack after the publish" mean anything
-  has to survive the broker restarting.
+  thing between a typo in `TOPIC_*` and a consumer watching an empty topic. A bare name
+  means `persistent://public/default/…`, where trading's topics live; `non-persistent://`
+  is refused outright, because the cursor that makes "ack after the publish" mean
+  anything has to survive the broker restarting.
+- Auto-creation is measured rather than assumed, and it is not this service's to
+  decline. `pulsar-client-go` v0.21.0 exposes no option for it at all, and on a namespace
+  whose policy allows it both `CreateProducer` and `Subscribe` answered a topic that did
+  not exist by creating it and reporting success — each probe topic came back
+  `{"partitions":0,"deleted":false}`. That is the non-partitioned kind, which this service
+  cannot tell apart from a correctly created one until throughput or ordering is what
+  matters. Reading the policy over HTTP is a namespace `GET`, which answers it as
+  `autoTopicCreationOverride`; the `…/policies/auto-topic-creation` path 404s, and
+  `pulsar-admin namespaces set-auto-topic-creation` is the only way to write it. So
+  turning auto-creation off stays trading's stack's job (`docs/DEPLOYING.md`), and its
+  `pulsar-topics` one-shot is what creates the topics at the contract's counts. What this
+  service does instead is refuse the name itself, on both transports: a producer and a
+  consumer are built from the set the gate verified, so an unverified name never becomes a
+  request (ADR-0005). That is what makes the rule hold here regardless of how the broker
+  is configured.
 - A `Job` carries the topic name this service was configured with and `Partition: -1`:
   the broker reports a partitioned topic as `…-partition-N`, and this service reasons
   about subscriptions, not partitions.

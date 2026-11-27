@@ -14,10 +14,17 @@ process stay up while it decides nothing.
 `/healthz` answers `200 ok` whenever the process is running, and nothing else. What
 would have been readiness checks became startup requirements instead: trading's
 Postgres must answer a ping, and `fx.orders`, `fx.quotes` and `fx.trades` must already
-exist — auto-creation is off on the Kafka producer, and Pulsar's auto-creation is a
-broker and namespace setting no client can change, so it is trading's stack that turns it
-off and creates those topics — and the gate asks the admin API before anything subscribes,
-so a missing topic is fatal rather than conjured into being (ADR-0006).
+exist. Topics are trading's stack's to create, and this service cannot leave that rule
+to broker configuration, because neither client can decline a broker's offer to make a
+topic it does not know: `pulsar-client-go` v0.21.0 has no auto-creation option at all,
+and against a namespace whose policy allows it both creating a producer and subscribing
+answered a missing topic by creating it and reporting success (ADR-0006), while on Kafka
+whether a send creates a topic is the broker's `auto.create.topics.enable` — a setting
+this service neither reads nor controls. So the gate's answer is kept: the topics it
+confirmed exist become a set, `broker.Topics`, and that set is what every producer and
+consumer in the process is built with. A name outside it is refused locally, before any
+request leaves the process. The gate itself asks the admin API before anything
+subscribes, so a missing topic is fatal rather than conjured into being (ADR-0006).
 Anything else a future reader might want here lives in `/metrics` and the log, not in
 the health response.
 
@@ -26,6 +33,15 @@ the health response.
 - Startup failure names what was missing and exits non-zero. The database ping is
   retried a bounded number of times, because a Postgres container still coming up is
   not a crash; a missing topic is fatal on the first look.
+- The rule holds after startup too, as far as this process can hold it. Nothing can
+  hand a producer or a consumer a name the gate did not confirm — a whole burst is
+  refused rather than the unverified message inside it, so an account is never
+  half-liquidated — and a topic deleted while the process runs stays deleted: its
+  producer keeps sending to the name it was given, and the broker answers that, so the
+  re-creation would be the broker's doing on a cluster configured for it rather than
+  this service's. Trading's stack has auto-creation off either way. Learning a new
+  topic name means creating it and restarting, which is the same gate reporting it one
+  process later.
 - Nothing can depend on the health body, so nothing can be broken by it getting more
   honest later. Build info is logged once at startup instead of being served.
 - Runtime is deliberately softer than startup: a Postgres outage after startup does not

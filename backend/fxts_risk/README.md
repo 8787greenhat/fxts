@@ -93,9 +93,11 @@ For `MQ_KIND=pulsar`, start trading's `--profile pulsar` stack instead — it pu
 the broker on `127.0.0.1:6650` and its admin API on `127.0.0.1:8082`, which is what
 `PULSAR_URL` and `PULSAR_ADMIN_URL` point at. That profile's own one-shot creates the
 topics at the contract's partition counts and disables auto-creation on the namespace, so
-the three topics this service waits for exist by the time the broker reads healthy —
-which is the order the gate needs, because this service refuses to produce them and a
-broker with auto-creation on would answer a publish by making a one-partition topic.
+the three topics this service waits for exist by the time the broker reads healthy. That
+order is the contract rather than a convenience: this service never creates a topic, and
+a namespace still on auto-creation answers a publish by making a one-partition topic
+nobody publishes to — `docs/adr/0006` measures that on `pulsar-client-go` v0.21.0, which
+has no auto-creation option to decline.
 `fx.quotes` needs a producer too — trading's `cmd/loadgen`, or any feed of quote batches —
 because nothing else writes that topic, and with no price for a symbol every account
 holding it reads `Unpriced`.
@@ -110,7 +112,12 @@ grants, and the first snapshot must load. Failing any of those exits with a mess
 operator can act on, rather than starting a process that looks healthy while deciding
 nothing. On Pulsar the topics are checked through the admin API rather than by
 subscribing, because a subscribe would create the very topic the gate is asking about
-(`docs/adr/0006`).
+(`docs/adr/0006`). The names the gate confirmed become the topic set every producer and
+consumer in the process is built with, so a name outside it is refused locally before a
+request reaches a broker that might invent one — on either transport. A publish refuses
+the whole `FORCE_CLOSE` burst rather than the unverified message inside it, so an account
+is never half-liquidated. Learning a new topic name means creating it in trading's stack
+and restarting this service, which is the same gate reporting it one process later.
 
 On `PORT` (8083 by default; `8081` is trading's and `8082` is trading's Pulsar admin
 API, which this process has to reach under `MQ_KIND=pulsar`):
@@ -149,6 +156,9 @@ commits, Pulsar acks, both only after it), a claim retried under the same `close
 with a fresh `command_id`, attempts exhausted, a permanent refusal dropping the
 position, a reconcile replacing the view without losing live claims, a quote queue that
 drops the oldest rather than blocking, and a summary line a price feed cannot force.
+Neither adapter needs a broker to prove it will not create a topic: a producer refuses to
+be built without the set the gate verified, a publish refuses a whole burst containing an
+unverified name, and a consumer refuses its topic list.
 
 The Pulsar adapter's unit tests drive it against a fake broker admin API: a bare name
 asked about as `persistent://public/default/…`, the gate refusing an admin it cannot
@@ -166,7 +176,9 @@ views and nothing else, and — in `internal/risk` — the whole loop: an open p
 from the view, a close published the way the engine publishes it, trading's answer on
 `fx.trades`, and the book afterwards agreeing with the event. That last test really
 closes a position, so it only runs when `INTEGRATION=1` says so, and it follows
-`MQ_KIND` — the same loop, on either broker.
+`MQ_KIND` — the same loop, on either broker. Each adapter also runs the no-create rule
+against its broker: an unverified name is refused, and the topic list is re-read
+afterwards and found unchanged, which is the half a fake cannot check.
 
 Against a real Pulsar broker they also pin what a fake could only assert: that a
 `Key_Shared` subscription routes one account's events to one consumer in the order they

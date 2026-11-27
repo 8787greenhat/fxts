@@ -175,9 +175,11 @@ every close refused while nothing else on this dashboard looks broken.
 - **Startup is a gate** (`docs/adr/0005`): broker reachable, three topics existing,
   database answering, grants present, first snapshot loaded. On Pulsar the topics are
   asked of the admin API rather than found by subscribing, because a subscribe or a send
-  would create the topic it is checking for (`docs/adr/0006`). There is no readiness
-  endpoint because every one of those is a reason not to start, and `/healthz` answers
-  `ok` whenever the process is running.
+  would create the topic it is checking for (`docs/adr/0006`). What the gate confirmed
+  becomes the topic set every producer and consumer in the process is built with, so a
+  name nobody created is refused locally rather than offered to a broker that would
+  invent one. There is no readiness endpoint because every one of those is a reason not
+  to start, and `/healthz` answers `ok` whenever the process is running.
 - **Shutdown stops emitting first.** A SIGTERM stops queueing closes before it stops the
   loop, so a process never liquidates accounts on its way out; a signal is an expected
   ending and exits zero, while a consumer or the debug server giving up exits non-zero.
@@ -238,6 +240,16 @@ batch that names no symbol decides no account.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
   command on `fx.orders`, which is what makes trading's re-decision the real check
   (`docs/adr/0001`).
+- **No topic is created, by anything in this process.** `fx.orders`, `fx.quotes` and
+  `fx.trades` exist before it starts, and neither client can be told to decline a
+  broker's offer to make one: Pulsar's Go client has no auto-creation option at all and
+  creates a missing topic on both a producer and a subscribe whenever the namespace
+  allows it, and on Kafka whether a send creates a topic is a broker setting this
+  service cannot read. So the gate's answer is kept as a set and carried into every
+  producer and consumer, which refuses a name outside it before contacting the broker
+  (`docs/adr/0005`). What that rules out is a typo in `TOPIC_*` becoming a
+  one-partition topic nobody publishes to; learning a new topic name means creating it
+  in trading's stack and restarting.
 - **The snapshot is two queries, no pagination.** The book is bounded by what trading
   holds, `orders_account_status` makes the open-only read cheap, and a partial snapshot
   would mean a risk view that is briefly incomplete — the torn state a wrong
@@ -253,7 +265,8 @@ batch that names no symbol decides no account.
   those are the decisions this service makes. What a broker does with a message is the
   integration suite's job: a close surviving with its key and header, an acknowledged
   message not coming back and a nacked one coming back, `Key_Shared` giving one account
-  to one consumer, and the backlog the admin reports being the lag the metric shows. The
+  to one consumer, the backlog the admin reports being the lag the metric shows, and a
+  name nobody created being refused while the broker's topic list stays as it was. The
   whole-loop test in `internal/risk` follows `MQ_KIND`, so one liquidation is proved
   through trading on whichever transport is being run rather than on whichever the test
   was written against.
