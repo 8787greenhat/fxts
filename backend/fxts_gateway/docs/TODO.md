@@ -1,25 +1,31 @@
 # Deliberately not built yet
 
 This release is a vertical slice: accounts, a token pair, the rules that make them
-safe, and a read path and a publish path into `fxts_trading`. Everything below was
-left out on purpose, and each entry says what to do instead when it is needed.
+safe, a read path and a publish path into `fxts_trading`, and two live streams that read
+its topics back. Everything below was left out on purpose, and each entry says what to do
+instead when it is needed.
 
 ## What happened to an order
 
-`POST /orders` publishes and answers `pending`. Nothing comes back: the gateway
-publishes only, so an order that `fxts_trading` rejected — `INSUFFICIENT_QUOTA`,
-`NO_QUOTE`, `QUOTE_STALE`, `ACCOUNT_DELETED` — is indistinguishable from one that was
-never consumed. Both look like "no such order in `GET /orders`".
+`POST /orders` publishes and answers `pending`. Nothing comes back in that response: an
+order that `fxts_trading` rejected — `INSUFFICIENT_QUOTA`, `NO_QUOTE`, `QUOTE_STALE`,
+`ACCOUNT_DELETED` — is indistinguishable, from the response alone, from one that was never
+consumed. Both look like "no such order in `GET /orders`".
 
-The answer is a consumer for `fx.trades`, which already carries those rejections,
-and then a decision about where to keep the outcome:
+`GET /ws/trades` closes half of that: trading's rejection now arrives as a `trade_event` with
+`"status":"rejected"` and an `error_code` while a caller is watching, and an infrastructure
+failure arrives as `"status":"failed"` with `error_code":"internal"` and trading's own text in
+this process's log rather than in the frame (`docs/API.md`). What is still missing is the half
+that outlives the socket:
 
-- **a gateway-side store** of submitted commands, so `GET /orders` can report a
-  status for an order trading never opened. That is a second copy of trading's state
-  with a staleness window, and it needs a retention rule.
-- **a rejection endpoint** that reads the status stream and reports it without
-  storing order state — less to keep true, and it cannot answer "what happened to the
-  order I placed an hour ago" once the event ages out.
+- **Nothing stores an outcome.** A caller that reconnects, or one that was never connected,
+  cannot ask what happened — the stream shows what happens from the moment it opens
+  (`docs/adr/0008`), and `GET /orders` only knows about orders trading opened.
+- **A gateway-side store** of submitted commands would answer "what happened to the order I
+  placed an hour ago". That is a second copy of trading's state with a staleness window, and
+  it needs a retention rule.
+- **A rejection endpoint** that reads the same events without storing them is less to keep
+  true, and still cannot answer for an event that has aged out of memory.
 
 Until one exists, the only record of a publish is the `info` log line described in
 `docs/AUTH.md`, and `docs/adr/0003` is the reason the response says nothing more.
@@ -124,6 +130,21 @@ lines. The counters worth having are publishes by command type and outcome,
 connections — including the read-only one, whose 20-connection ceiling on the
 `fxts_gateway` role is the limit most likely to be hit first.
 
+The streams add two more, and both already exist in this process's memory with nowhere
+to be read:
+
+- **open connections per stream** — `hub.Counts()` answers it in-process, and nothing
+  outside the process can ask. Without it, "how close is `WS_MAX_CONNECTIONS`?" is a
+  guess, and the ceiling is the one that refuses upgrades with `503 stream_limit`.
+- **frames dropped per stream** — each connection counts its own drops, reported on its
+  closing log line as `dropped=`. A gauge makes "one client is too slow" and "every
+  client is too slow" different signals; the log lines only say the second one, and
+  only after the connections have ended.
+
+A third, cheap and honest: messages received per topic and messages skipped per topic —
+an undecodable message is a `warn` line today, so a producer changing its format is
+visible only as a flood of identical lines rather than a rate.
+
 ## Rate limiting
 
 `POST /auth/login` and `POST /users` are the two endpoints worth limiting: a
@@ -144,12 +165,26 @@ Until nginx limits login, it remains a cheap CPU-amplification target: a handful
 requests per second costs the bcrypt budget of the whole pool ceiling.
 `DB_MAX_CONNS` bounds database pressure but not CPU.
 
+Whatever limits nginx gains must not cover `location /ws/`. An upgrade is one request
+however long the socket lives, so a `limit_req` there refuses the reconnect that follows a
+roll — the moment when every client is connecting at once. The ceilings that fit a stream
+are the gateway's own, `WS_MAX_CONNECTIONS` and `WS_TRADES_MAX_PER_USER`
+(`docs/PRODUCTION.md`, "What is limited, and where").
+
 ## Request and write timeouts
 
-`http.Server` currently sets no `ReadHeaderTimeout`, `ReadTimeout`, or
-`WriteTimeout`. Bodies are capped at 1 MiB by `http.MaxBytesReader`, which bounds
-a request body but not a slow or idle connection. Add timeouts before this is
-reachable from the public internet.
+`http.Server` sets a 10-second `ReadHeaderTimeout`, so a connection that sends its headers
+slowly is closed. `ReadTimeout` and `WriteTimeout` are unset: bodies are capped at 1 MiB by
+`http.MaxBytesReader`, which bounds a request body but not a slow or idle connection. Add
+timeouts before this is reachable from the public internet.
+
+The streams constrain how. A socket stays open for minutes and receives its next frame
+whenever its topic produces one, so a server-wide `WriteTimeout` ends a stream mid-broadcast
+and a `ReadTimeout` ends it between frames — both indistinguishable from a broker outage to
+the caller. Either timeout has to be set per route, sparing `/ws/`, which the stdlib cannot
+do on one `http.Server`: it needs the streams served through a separate server, or the
+deadlines applied per connection inside the handlers, where `internal/handler` already sets
+one per frame.
 
 ## Email ownership
 
@@ -171,6 +206,15 @@ longer than the 7-day refresh TTL would allow a clean rollover.
   client. A `RequestID` middleware in front of the router is the natural fix.
 - No OpenAPI document. `docs/API.md` is the contract today and would drift; a
   generated spec is worth adding once the endpoints settle.
+- No sequence number on a stream frame. A caller cannot tell a quiet topic from a frame
+  this process dropped because its queue was full — the drop is a log line here and
+  invisible there (`docs/PRODUCTION.md`). A monotonic per-connection count, or a gap in
+  the snapshot's own numbering, is what would make "I lost some events" knowable; it
+  would not recover them, only say so.
+- Nothing tells a caller what it missed while it was not connected. The streams are
+  live-only (`docs/adr/0008`), so a reconnect gets the snapshot and whatever happens
+  next. Closing that gap is the store described in "What happened to an order", not a
+  stream change.
 
 ## Configuration
 
@@ -191,11 +235,24 @@ those, the view tests skip rather than pretend. Not covered:
 - publishing through a real broker. `internal/broker` is checked at compile time and
   by its topic probe; no test connects to Kafka or Pulsar, so a driver regression
   only shows up when the server's startup probe runs,
+- the same for consuming: the hub is tested against a fake feed, so a driver that hands
+  back a message in a shape `internal/model` cannot read is a `warn` line in production
+  rather than a failing test (`docs/PRODUCTION.md`, "What you cannot see"),
 - `cmd/accountctl`, including the alias collision that must abort before the
   publish, and the wait for `gateway_accounts` to appear,
 - end-to-end tests against the running server (today that is the manual curl
-  sequence in `docs/API.md`),
-- the graceful-shutdown path,
+  sequence in `docs/API.md`), and the streams with it: they need a client that speaks
+  websocket frames, and there is no such client in this repository. Both streams were
+  verified by hand against a real broker with a throwaway program that was deleted
+  afterwards, which is why `docs/DEPLOY.md`'s stream check describes what to look for
+  rather than a command to run,
+- the two socket paths that need a peer which misbehaves on purpose: a ping that gets no
+  pong, and an inbound frame over the 4 KiB read limit. Everything else about a socket's
+  life is covered over a real client — the close at the token's `exp`, the queue that
+  fills while a reader is slow, the shutdown close, inbound frames being ignored — so
+  those two are the ones a regression would slip through,
+- the graceful-shutdown path, including the streams: the close frame each socket is sent,
+  and the drain window that gives up on a peer which answers nothing,
 - the purge worker: its tick, its batch cap, and the join before the pool closes.
   The statement behind it is covered by `TestPurgeExpired` against a real
   database, so what is untested is the loop, not the SQL.

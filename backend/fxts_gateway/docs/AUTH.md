@@ -43,17 +43,25 @@ scopes, because an admin's extra reach is not a permission here — it is the
 `source` written on a published command, decided from the row at publish time
 (`docs/adr/0004`).
 
-| Scope            | Grants          |
-| ---------------- | --------------- |
-| `orders:read`    | `GET /orders`   |
-| `orders:write`   | `POST /orders`  |
-| `accounts:read`  | `GET /accounts` |
-| `accounts:write` | `PUT /accounts` |
+| Scope            | Grants                                        |
+| ---------------- | --------------------------------------------- |
+| `orders:read`    | `GET /orders` and `GET /ws/trades`            |
+| `orders:write`   | `POST /orders`                                |
+| `accounts:read`  | `GET /accounts`                               |
+| `accounts:write` | `PUT /accounts`                               |
 
 Each endpoint names one scope and checks it before doing anything else; a token
 without it answers `403 scope_missing`, and the service is never called. An
 unrecognized role gets no scopes at all rather than a default set, so a future
 role cannot inherit access by being spelled newly.
+
+`GET /ws/trades` is guarded by `orders:read` rather than by a fifth scope: it
+delivers the same information `GET /orders` reads, so a scope that already covers
+reading an order covers hearing about it. A fifth scope would mean every client had
+to ask for a new one to get a socket that says nothing `GET /orders` does not
+already answer (`docs/adr/0007`). `GET /ws/quotes` checks no scope at all, and still
+requires a token — a quote belongs to nobody, so there is nothing to scope, while an
+anonymous broadcast is a free firehose anyone can point at a market.
 
 The `/users/me` and `/auth` routes need no scope. They act on the caller's own
 account, which is what a valid token already proves, and gating a password change
@@ -94,6 +102,48 @@ caps the rate, the command cannot survive a suspension it did not have at issue
 time, and the password change removes the refresh token that would extend the
 session. Scopes are why a token that leaked without them cannot place an order at
 all.
+
+## A token that opens a stream
+
+The two `/ws/` routes verify the same access token as every other route, from the
+`Authorization` header of the **upgrade request**, through
+`service.Auth.VerifyStreamToken` — which is `VerifyToken` with the expiry returned
+alongside the user id and scopes, because a stream needs to know when to end.
+
+That header is the only place a stream token is read. There is no token in a query
+parameter, because a URL lands in nginx access logs and in a browser's history; there
+is no first-frame handshake, because a socket that has not been authenticated has
+already been opened; and there is no re-read later, because there is no later request.
+A browser's `WebSocket` constructor cannot set a request header, which is a deliberate
+limit rather than a gap: these two endpoints are for services and clients that own
+their own headers. A page that wants them needs something in front of it that holds the
+token and opens the socket on the page's behalf — which this release does not build, and
+`docs/TODO.md` does not promise.
+
+What follows from the token being read once:
+
+- **The connection ends with the token.** A timer fires at the token's `exp`, the
+  frames already queued are written, and the socket answers
+  `{"type":"status","reason":"token_expired"}` and closes at `1000`. A stream cannot
+  outlive the session that authorized it, so the bound on a leaked token stays fifteen
+  minutes rather than becoming however long a socket was allowed to stay open.
+  Refresh and reconnect is the client's next move.
+- **A suspension catches a stream at its upgrade and not afterwards.** The user row is
+  loaded once, the same way every write path loads it, so a user suspended after
+  connecting keeps streaming until their token expires. Nothing can unbind an account
+  in this release, so the accounts a connection was opened for cannot go stale either.
+  Both are stated in `docs/adr/0008` rather than papered over: revoking a live token is
+  in `docs/TODO.md`, and it is the change that would make these two rules stricter.
+- **Which accounts a connection sees is decided at the upgrade.** The binding join is
+  read once and the answer is held for the life of the socket; every event is then
+  filtered against it, so an event for an account another user owns is not delivered to
+  this one. A user with no bound accounts gets an open socket that streams nothing.
+
+The 15-minute window described above now also lets a stolen token *listen*: for its
+lifetime it can hear its own user's order events and every quote batch. Nothing about
+that is a new kind of access — `GET /orders` already reads the same events and quotes
+are public to any token — but it is a leak that keeps working while the socket stays
+open, which is why the socket ends with the token instead of with a timeout.
 
 ## Refresh tokens
 
@@ -216,12 +266,16 @@ a topic after accepting the order.
 `config.Load` reads these plus the trading and message-queue variables —
 `TRADING_DATABASE_URL` (required, the read-only DSN), `TRADING_DB_MAX_CONNS`
 (default 5), `MQ_KIND`, `KAFKA_BROKERS`, `PULSAR_URL`, `TOPIC_ORDERS`,
-`TOPIC_ACCOUNTS`, and `ORDER_RATE_PER_USER_PER_SEC` (default 5). `.env.example`
-documents each one and `docs/DATABASE.md` explains the read pool. `MQ_KIND` and the
-topics are not checked by `Load`, because the auth and account endpoints work
-without a broker: the two processes that publish call `config.RequireMQ`, and
-`cmd/server` additionally requires `TOPIC_ORDERS` while `cmd/accountctl` requires
-`TOPIC_ACCOUNTS`. Any of those missing stops the process at startup.
+`TOPIC_ACCOUNTS`, `TOPIC_TRADES`, `TOPIC_QUOTES`, `ORDER_RATE_PER_USER_PER_SEC`
+(default 5), and the stream knobs `INSTANCE_ID`, `GROUP_TRADES`, `GROUP_QUOTES`,
+`WS_MAX_CONNECTIONS`, `WS_TRADES_MAX_PER_USER`, `WS_SEND_QUEUE_MAX`,
+`WS_PING_INTERVAL`, `WS_QUOTE_MAX_AGE` and `WS_QUOTE_MAX_SKEW`. `.env.example`
+documents each one, `docs/DATABASE.md` explains the read pool, and `docs/DEPLOY.md`
+explains what the broker owes the two consumer groups. `MQ_KIND` and the topics are
+not checked by `Load`, because the auth and account endpoints work without a broker:
+the two processes that publish call `config.RequireMQ`, and `cmd/server` additionally
+requires `TOPIC_ORDERS`, `TOPIC_TRADES` and `TOPIC_QUOTES` while `cmd/accountctl`
+requires `TOPIC_ACCOUNTS`. Any of those missing stops the process at startup.
 
 The two keys have no fallback on purpose. A default secret committed to a
 repository is a secret in the repository, and anyone who can read the source

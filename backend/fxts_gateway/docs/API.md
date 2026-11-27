@@ -1,7 +1,9 @@
 # API
 
-Plain HTTP, JSON both ways, no path prefix. nginx sits in front and terminates
-TLS; the gateway itself never reads `X-Forwarded-For` or `X-Forwarded-Proto`.
+Plain HTTP, JSON both ways. One prefix, `/ws/`, holds the two websockets that deliver
+instead of answering. nginx sits in front and terminates TLS; the gateway itself never
+reads `X-Forwarded-For` or `X-Forwarded-Proto` — and an upgrade needs a proxy block that
+passes it through (`docs/PRODUCTION.md`).
 
 ## Content type
 
@@ -33,9 +35,11 @@ comparison, no publish (`docs/adr/0006`). What needs a lookup comes after, and i
 ```
 
 The access token goes in `Authorization: Bearer <access_token>` on every
-`/users/me`, `/accounts` and `/orders` route, and lives for 15 minutes. The refresh
-token belongs only to `POST /auth/refresh` and `POST /auth/logout`, in the JSON body;
-it is not a bearer token and presenting it as one gets `401 token_invalid`.
+`/users/me`, `/accounts`, `/orders` and `/ws/` route, and lives for 15 minutes. On the
+two `/ws/` routes it is only ever read from the upgrade request — a stream has no later
+request to re-check it on, so the connection ends when the token does (`docs/API.md`).
+The refresh token belongs only to `POST /auth/refresh` and `POST /auth/logout`, in the
+JSON body; it is not a bearer token and presenting it as one gets `401 token_invalid`.
 
 Signing keys are separate per token type, so a refresh token can never verify as
 an access token even if its claims are rewritten. `docs/AUTH.md` has the details.
@@ -46,13 +50,16 @@ An access token also carries a `scope` claim, derived from the user's role when 
 token is issued and again on every refresh. The account and order endpoints each
 require one named scope and refuse a token without it (`403 scope_missing`); the
 `/users/me` and `/auth` routes need none, because they act on the caller's own account.
+`GET /ws/trades` is guarded by `orders:read` rather than by a fifth scope — it is the
+same information the scope already covers, delivered — and `GET /ws/quotes` checks no
+scope at all while still requiring a token (`docs/adr/0004`).
 
-| Scope            | Endpoint        |
-| ---------------- | --------------- |
-| `accounts:read`  | `GET /accounts` |
-| `accounts:write` | `PUT /accounts` |
-| `orders:read`    | `GET /orders`   |
-| `orders:write`   | `POST /orders`  |
+| Scope            | Endpoint                            |
+| ---------------- | ----------------------------------- |
+| `accounts:read`  | `GET /accounts`                     |
+| `accounts:write` | `PUT /accounts`                     |
+| `orders:read`    | `GET /orders` and `GET /ws/trades`  |
+| `orders:write`   | `POST /orders`                      |
 
 Both roles carry all four — `docs/adr/0004` explains why an admin gets no extra
 reach here.
@@ -304,11 +311,12 @@ account, and that is the main reason a deleted account keeps its binding.
 ```
 
 For a place, `order_id` is minted here and is what to search `GET /orders` with; for a
-close it is the order the caller named. `pending` is not a promise: the gateway
-published a command and read nothing back, so it cannot know whether `fxts_trading`
-will accept it, and a command trading rejects — insufficient quota, no quote, account
-deleted — currently looks the same as one that was dropped (`docs/TODO.md`, and
-`docs/adr/0003`).
+close it is the order the caller named. `pending` is not a promise: the gateway published
+a command and read nothing back in this response, so it cannot know whether
+`fxts_trading` will accept it (`docs/adr/0003`). The answer arrives somewhere else — a
+`GET /ws/trades` socket that is already open receives a `trade_event` naming the same
+order with `"status":"rejected"` and an `error_code` (`docs/TODO.md` for what a caller
+that was never connected can still not ask).
 
 Each action accepts exactly its own fields. A `place` that carries `order_id`, or a
 `close` that carries `symbol`, `side` or `amount`, is `422 validation_failed` naming
@@ -361,6 +369,221 @@ Because the gateway publishes at most once and trading executes at least once, a
 client that never received the `202` cannot retry safely: it never learned the
 `order_id`, so publishing again places a second order.
 
+## Live streams
+
+Two endpoints deliver instead of answering: `GET /ws/trades` and `GET /ws/quotes`. Both
+are websockets, both require the access token, and both are one-way — anything a client
+sends after the upgrade is ignored, up to 4 KiB, and crossing that closes the socket at
+`1009`. Nothing here is a request body or a query parameter: the streams carry events,
+not commands, and `POST /orders` stays the only way to place one.
+
+The token is the `Authorization: Bearer <access_token>` header **of the upgrade request**
+and nowhere else. There is no token in a query parameter, because a URL lands in nginx
+access logs, and no first-frame handshake, because a stream that has not been
+authenticated has already been opened. A browser's `WebSocket` cannot set that header, so
+these two endpoints are for services and clients that control their own request headers —
+not for pages (`docs/AUTH.md`, `docs/adr/0007`).
+
+A refusal before the upgrade is the same JSON envelope as every other endpoint: an
+upgrade that is refused answers a status, not a `101` that then streams nothing. Once the
+socket exists, a refusal is a close code, and sometimes a `status` frame first.
+
+| Before the upgrade             | Answer                                       |
+| ------------------------------ | -------------------------------------------- |
+| no token                       | `401 missing_authorization`                  |
+| expired or bad token           | `401 token_expired` / `token_invalid`        |
+| `/ws/trades` without scope     | `403 scope_missing`                          |
+| suspended user                 | `403 user_suspended`                         |
+| a plain `GET`, not an upgrade  | `400 websocket_upgrade_required`             |
+| this gateway is leaving        | `503 gateway_shutting_down`                  |
+| no stream slots left           | `503 stream_limit`                           |
+| every trade stream for a user  | `429 too_many_streams`                       |
+
+The last two additionally carry `Retry-After: 1`. Both say this instance is full rather
+than that the request was wrong, and one second is the only honest answer to "when can I
+connect"; `503 gateway_shutting_down` carries none, because a different instance may take
+the socket immediately.
+
+### Frames
+
+Every frame names itself, so a caller never has to remember which endpoint it opened:
+
+| `type`           | Sent on       | When                                                       |
+| ---------------- | ------------- | ---------------------------------------------------------- |
+| `trade_event`    | `/ws/trades`  | trading answered one of your accounts' order commands      |
+| `quote_batch`    | `/ws/quotes`  | one `fx.quotes` message, as it arrived                     |
+| `quote_snapshot` | `/ws/quotes`  | once, as the connection opens                              |
+| `status`         | both          | something changed about the stream, not about the market   |
+
+Timestamps are RFC 3339 with nanoseconds, in UTC. Money — `order_quote`, `margin`,
+`close_quote`, `balance_change`, `margin_returned`, `balance_after`, `quota_after`,
+`ask`, `bid` — is a JSON **string**, with the decimals exactly as the producer wrote them.
+A JSON float would re-round them, and this API never does that to money
+(`docs/adr/0006`).
+
+### GET /ws/trades
+
+`orders:read` — the same scope `GET /orders` asks for, because this is the same
+information delivered rather than polled.
+
+You receive the trade events of the accounts bound to your user, and no other. Which
+accounts those are is read once, when the upgrade happens; nothing can unbind an account
+today (`DELETE /users/me` answers `409 accounts_exist`), so that set cannot go stale while
+the connection lives. A user with no bound accounts connects and streams nothing: that is
+the honest answer about a user with nothing of theirs in the topic, not an error.
+
+Only order commands are streamed — `place_order`, `close_order`, `force_close`. An account
+command is not a trade, and `GET /accounts` is already the answer about an account.
+
+```json
+{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "place_order",
+ "timestamp": "2026-11-27T05:00:25.39970822Z", "status": "ok",
+ "data": {"order_id": "01a21b60-…", "symbol": "EURUSD", "side": "buy", "amount": 1000,
+          "order_quote": "1.2002400000", "margin": "120.0240000000"}}
+```
+
+A close carries the money that came back, and `balance_after` and `quota_after` only when
+trading read them. `close_id` is the close's own id, not the order's:
+
+```json
+{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "close_order",
+ "timestamp": "2026-11-27T05:00:30.492495816Z", "status": "ok",
+ "data": {"close_id": "01a21b60-5f87-…", "order_id": "01a21b60-579a-…", "symbol": "EURUSD",
+          "close_quote": "1.2002400000", "balance_change": "0.0000000000",
+          "margin_returned": "120.0240000000", "balance_after": "1000000.0000000000",
+          "quota_after": "999759.9520000000"}}
+```
+
+```json
+{"type": "trade_event", "account_id": "01a21b5e-…", "command_type": "place_order",
+ "timestamp": "2026-11-27T05:23:07.152920388Z", "status": "rejected",
+ "error_code": "insufficient_quota",
+ "error": "INSUFFICIENT_QUOTA: quota 999759.952 below the 120024000 account 01a21b5e-… needs for this batch"}
+```
+
+`status` is `ok`, `rejected` or `failed`:
+
+| `status`   | Means                                                             |
+| ---------- | ----------------------------------------------------------------- |
+| `ok`       | the command took effect — not that a position is gone             |
+| `rejected` | trading refused it; `error_code` says why in this API's spelling, `error` in trading's words |
+| `failed`   | trading could not process it; `error` is fixed text, `error_code` names the cause |
+
+`error_code` is present whenever trading gave one, lowercased into this API's spelling
+(`INSUFFICIENT_QUOTA` becomes `insufficient_quota`). A rejection's `error` is trading's own
+sentence, passed through unchanged — which means it repeats the uppercase code inside the
+prose, because that sentence is a message rather than an enum. A failure's `error` is the
+fixed `"the order could not be processed"`, because what trading returns there is a database
+or broker error from another service: it is logged here rather than sent to you.
+
+There is no `command_id` and no `source` on a frame. The first is the wire's idempotency
+key and the second is a provenance claim about another service; you match an event to your
+own request with `order_id` or `close_id`, which is the only key you were ever given.
+
+A place that was refused carries no `data`: there is no order to describe. `balance_after`
+and `quota_after` are absent when trading did not read them — an empty string would read as
+a money value of zero.
+
+The connection ends when the access token that opened it expires. That is not a timeout
+and not an error: a stream cannot outlive the session that authorized it, so the socket
+answers `{"type": "status", "reason": "token_expired", "stream": "trades"}` and closes at
+`1000`. Refresh and reconnect is the next move, and the events that were queued before the
+token went out are sent first.
+
+`WS_TRADES_MAX_PER_USER` (default 4) is how many trade streams one user may have open on
+this instance; above that the upgrade is `429 too_many_streams`.
+
+**This stream is live only.** A message you were not connected for is gone: there is no
+replay, no catch-up, and nothing is stored (`docs/adr/0008`). Read the past from
+`GET /orders`, which is trading's view and was always the record. A caller that never
+connects still cannot tell a refusal from a dropped command — which is what `pending`
+meant before this endpoint existed.
+
+### GET /ws/quotes
+
+A valid access token, and **no scope**: a quote belongs to nobody, so there is nothing to
+scope. A token is still required, because an anonymous broadcast is a free firehose anyone
+can point at a market.
+
+Every connection receives every batch — the same rule as `fxts_trading`'s own quote
+consumer, where one instance's batch is not another's to skip (`docs/adr/0007`).
+
+Two entries from each, verbatim from a local run where `fxts_trading`'s `cmd/loadgen` was
+publishing eight symbols:
+
+```json
+{"type": "quote_snapshot", "quotes": [
+  {"symbol": "AUDUSD", "ask": "2.20739", "bid": "2.20651", "timestamp": "2026-11-27T05:01:18.347612515Z"},
+  {"symbol": "EURUSD", "ask": "1.20024", "bid": "1.19976", "timestamp": "2026-11-27T05:01:18.347612515Z"}]}
+```
+
+```json
+{"type": "quote_batch", "timestamp": "2026-11-27T05:01:18.546623688Z", "quotes": [
+  {"symbol": "EURUSD", "ask": "1.20024", "bid": "1.19976"},
+  {"symbol": "GBPUSD", "ask": "2.23879", "bid": "2.23789"}]}
+```
+
+The snapshot is the first frame, and it is what saves a caller from waiting a whole batch
+interval to learn the current price. Each entry carries its own timestamp, because the
+symbols of a snapshot have usually come from different batches — a producer that quotes
+them all in one message stamps them alike, as the frame above does. A symbol older than
+`WS_QUOTE_MAX_AGE` (default 1s) is left out rather than shown: a connection opened during
+an outage gets the symbols the next batch will price, not a week of prices it might
+mistake for the market. An empty `quotes` array is therefore a normal first frame —
+nothing in `fxts_trading` publishes `fx.quotes` except its own `cmd/loadgen`.
+
+A batch is broadcast as it arrived, after the same drops `fxts_trading` makes: a symbol
+that is not 6 to 9 uppercase letters, a price that is not a positive decimal, a symbol
+named twice in one batch keeping its first entry. A batch stamped more than
+`WS_QUOTE_MAX_SKEW` (default 5s) ahead of this process is neither broadcast nor kept — that
+is a producer's clock being wrong, not a price.
+
+Nothing here is a source of truth. The snapshot is a broadcast buffer that is allowed to be
+wrong for as long as the next batch takes to arrive; the record of what a price was stays
+in trading (`docs/adr/0002`).
+
+### What a `status` frame says
+
+```json
+{"type": "status", "reason": "stream_paused", "stream": "quotes"}
+```
+
+| `reason`          | When                                                                      | Then                                    |
+| ----------------- | ------------------------------------------------------------------------- | --------------------------------------- |
+| `token_expired`   | the access token that opened this stream reached its `exp`                 | closed at `1000`                         |
+| `stream_paused`   | this instance stopped reading the topic — the broker, not the market       | the socket stays open                    |
+| `stream_resumed`  | it is reading again                                                        | frames resume, older ones were lost      |
+
+A broker outage does not close your socket. Re-authenticating and re-choosing accounts for
+an outage that lasts one retry would punish a caller for something it cannot act on, so the
+stream says `stream_paused`, keeps its slot, and says `stream_resumed` when the consumer is
+back. Events published while it was paused are not replayed — a gap, stated rather than
+hidden. A `status` frame is the only frame of this shape, and a caller that ignores
+unknown `type` values keeps working when a fourth one is added.
+
+### From trading's wire to this API
+
+The topics are `fxts_trading`'s dialect — uppercase enums, nanoseconds, money as strings,
+`schema_version`, `command_id`, `source`. This API is not that dialect, and the translation
+happens here rather than asking every caller to do it (`docs/adr/0006`, `docs/adr/0008`):
+
+| On `fx.trades`          | In a `trade_event` frame                                     |
+| ----------------------- | ------------------------------------------------------------- |
+| `status: "OK"`          | `status: "ok"` — and never "filled" or "closed"               |
+| `command_type: "PLACE_ORDER"` | `command_type: "place_order"`                          |
+| `error_code: "INSUFFICIENT_QUOTA"` | `error_code: "insufficient_quota"`           |
+| `data.side: "BUY"`      | `data.side: "buy"`                                            |
+| `timestamp: 1795342502123456789` | `timestamp: "2026-11-27T09:15:02.123456789Z"`    |
+| `error` on a `FAILED`   | `error: "the order could not be processed"`; the real text is logged |
+| `command_id`            | absent — used only to quiet an exact duplicate                |
+| `source`, `schema_version` | absent — another service's provenance and version claim    |
+| `data` field names      | unchanged: `order_id`, `close_id`, `order_quote`, `margin`, … |
+
+`fx.quotes` prices cross as strings taken from the message's own text, never parsed as a
+float, so `1.0840` arrives as `"1.0840"` and not `1.084`. `schema_version` is read rather
+than checked: a gateway that refused a newer version would stop streaming the moment
+trading added one.
+
 ## Errors
 
 Every failure, including the `404` and `405` produced by the router itself, uses
@@ -370,34 +593,38 @@ one envelope:
 {"error": {"code": "route_not_found", "message": "no route matches this request"}}
 ```
 
-| Status | Code                    | Means                                                            |
-| ------ | ----------------------- | ---------------------------------------------------------------- |
-| `400`  | `invalid_content_type`  | `Content-Type` is not `application/json`                         |
-| `400`  | `malformed_json`        | Body is not a JSON object, is over 1 MiB, or has the wrong shape |
-| `400`  | `empty_body`            | Body, or the set of fields in it, is empty                       |
-| `400`  | `field_not_allowed`     | A field this endpoint does not accept                            |
-| `401`  | `missing_authorization` | No `Authorization: Bearer <token>` header                        |
-| `401`  | `token_invalid`         | Bad signature, unknown algorithm, or the wrong token type        |
-| `401`  | `token_expired`         | The token's `exp` has passed                                     |
-| `401`  | `invalid_credentials`   | Wrong username or wrong password                                 |
-| `401`  | `refresh_token_invalid` | A refresh token that is not the user's current one               |
-| `401`  | `user_not_found`        | A valid token pointing at an account that no longer exists       |
-| `403`  | `user_suspended`        | The account exists but writes are blocked                        |
-| `403`  | `scope_missing`         | The token does not carry the scope the endpoint needs            |
-| `404`  | `route_not_found`       | No route matches this path                                       |
-| `404`  | `account_not_found`     | No account of yours matches that id                              |
-| `404`  | `order_not_found`       | No order of yours matches that id                                |
-| `405`  | `method_not_allowed`    | The path exists but not for this method; `Allow` lists them      |
-| `409`  | `duplicate_username`    | Username already taken                                           |
-| `409`  | `duplicate_email`       | Email already taken, comparing lowercased                        |
-| `409`  | `alias_taken`           | Another of your accounts already answers to that alias           |
-| `409`  | `accounts_exist`        | `DELETE /users/me` while accounts are still bound                |
-| `409`  | `account_bound`         | That id is already bound — `cmd/accountctl` only                 |
-| `422`  | `validation_failed`     | A field failed its rule; the message names it, nothing was read  |
-| `429`  | `too_many_requests`     | Over `ORDER_RATE_PER_USER_PER_SEC` a second; nothing published   |
-| `500`  | `internal_error`        | Something the client cannot act on; the detail goes to logs      |
-| `503`  | `trading_unavailable`   | `fxts_trading`'s database could not be read                      |
-| `503`  | `order_publish_failed`  | The order command could not be published                         |
+| Status | Code                         | Means                                                            |
+| ------ | ---------------------------- | ---------------------------------------------------------------- |
+| `400`  | `invalid_content_type`       | `Content-Type` is not `application/json`                         |
+| `400`  | `malformed_json`             | Body is not a JSON object, is over 1 MiB, or has the wrong shape |
+| `400`  | `empty_body`                 | Body, or the set of fields in it, is empty                       |
+| `400`  | `field_not_allowed`          | A field this endpoint does not accept                            |
+| `400`  | `websocket_upgrade_required` | The route is a websocket and this request is not an upgrade      |
+| `401`  | `missing_authorization`      | No `Authorization: Bearer <token>` header                        |
+| `401`  | `token_invalid`              | Bad signature, unknown algorithm, or the wrong token type        |
+| `401`  | `token_expired`              | The token's `exp` has passed                                     |
+| `401`  | `invalid_credentials`        | Wrong username or wrong password                                 |
+| `401`  | `refresh_token_invalid`      | A refresh token that is not the user's current one               |
+| `401`  | `user_not_found`             | A valid token pointing at an account that no longer exists       |
+| `403`  | `user_suspended`             | The account exists but writes are blocked                        |
+| `403`  | `scope_missing`              | The token does not carry the scope the endpoint needs            |
+| `404`  | `route_not_found`            | No route matches this path                                       |
+| `404`  | `account_not_found`          | No account of yours matches that id                              |
+| `404`  | `order_not_found`            | No order of yours matches that id                                |
+| `405`  | `method_not_allowed`         | The path exists but not for this method; `Allow` lists them      |
+| `409`  | `duplicate_username`         | Username already taken                                           |
+| `409`  | `duplicate_email`            | Email already taken, comparing lowercased                        |
+| `409`  | `alias_taken`                | Another of your accounts already answers to that alias           |
+| `409`  | `accounts_exist`             | `DELETE /users/me` while accounts are still bound                |
+| `409`  | `account_bound`              | That id is already bound — `cmd/accountctl` only                 |
+| `422`  | `validation_failed`          | A field failed its rule; the message names it, nothing was read  |
+| `429`  | `too_many_requests`          | Over `ORDER_RATE_PER_USER_PER_SEC` a second; nothing published   |
+| `429`  | `too_many_streams`           | Over `WS_TRADES_MAX_PER_USER` trade streams for this user here   |
+| `500`  | `internal_error`             | Something the client cannot act on; the detail goes to logs      |
+| `503`  | `trading_unavailable`        | `fxts_trading`'s database could not be read                      |
+| `503`  | `order_publish_failed`       | The order command could not be published                         |
+| `503`  | `stream_limit`               | Over `WS_MAX_CONNECTIONS` open streams on this instance          |
+| `503`  | `gateway_shutting_down`      | This instance is leaving; another one can take the stream        |
 
 `404` is deliberately the same answer for "not yours" and "does not exist" on the
 account and order endpoints, which is what keeps `account_id` and `order_id`
@@ -463,6 +690,35 @@ curl -s -X POST $API/orders -H "Authorization: Bearer $ACC" \
 `-balance`, and reads the same environment as the server. The close is answered by
 `GET /orders`, where that order turns up with a `close` once trading has applied it —
 not by `POST /orders`, which only ever says `pending`.
+
+The two streams need a client that speaks websocket frames — curl has no websocket
+support in most builds, and even with it the upgrade is not something `-H 'Upgrade: …'`
+becomes. What curl *can* show is every refusal, which arrives as an ordinary envelope:
+
+```bash
+curl -s -i $API/ws/trades | head -1                              # HTTP/1.1 401
+curl -s -i -H "Authorization: Bearer $ACC" $API/ws/trades | head -1
+# HTTP/1.1 400 — a plain GET is not an upgrade, so it is `websocket_upgrade_required`
+```
+
+`websocat`, or any client that sets request headers, is how you see the frames
+themselves — the token is a header, so a browser's `WebSocket` cannot do this:
+
+```bash
+websocat -H "Authorization: Bearer $ACC" $API/ws/quotes
+
+# and the answer to your own close, arriving instead of being polled
+( sleep 1
+  curl -s -X POST $API/orders -H "Authorization: Bearer $ACC" \
+    -H 'Content-Type: application/json' \
+    -d "{\"action\":\"close\",\"account_id\":\"$ACCT\",\"order_id\":\"$OID\"}" >/dev/null
+) &
+websocat -H "Authorization: Bearer $ACC" $API/ws/trades
+```
+
+A trade stream also ends by itself about fifteen minutes after it opened, when the token
+that opened it expires: the last frame is `{"type":"status","reason":"token_expired"}` and
+the close is `1000`. Refresh, then reconnect.
 
 Every value above is the local shape, and one of them is a one-time setup rather
 than a variable: the read-only role behind `TRADING_DATABASE_URL`, the topics these
