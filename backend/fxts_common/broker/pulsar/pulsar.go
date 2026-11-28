@@ -31,8 +31,8 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	pulsarlog "github.com/apache/pulsar-client-go/pulsar/log"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // clientOptions is what every Pulsar client in the process uses. The Logger

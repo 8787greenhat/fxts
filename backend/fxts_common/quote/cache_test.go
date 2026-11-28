@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // batch builds a quote message the way ParseQuoteBatch hands one to the cache: every

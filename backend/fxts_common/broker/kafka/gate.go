@@ -12,7 +12,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
-	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
 
 // Gate checks that the broker is reachable and that every topic the service

@@ -26,8 +26,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // ConsumerOptions configures one Kafka consumer group.

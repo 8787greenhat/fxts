@@ -18,7 +18,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/env"
 )
 
 // BrokerKafka and BrokerPulsar are the two MQ_KIND values this family accepts.

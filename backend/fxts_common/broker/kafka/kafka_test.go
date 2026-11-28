@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
 
 // One account's commands must arrive in the order they were produced, or a close

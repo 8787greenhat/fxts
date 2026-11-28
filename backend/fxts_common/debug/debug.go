@@ -29,7 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // ready is the process's own statement that its startup gates have passed. It

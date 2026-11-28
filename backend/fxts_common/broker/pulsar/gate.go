@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
 
 // Gate checks that the broker's admin API answers and that every topic this

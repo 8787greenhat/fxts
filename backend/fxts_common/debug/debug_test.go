@@ -12,7 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
-	"github.com/kurotail/fxts_common/metrics"
+	"github.com/kurotail/fxts/backend/fxts_common/metrics"
 )
 
 // serving starts the real server over a registry of the test's own, on a port nobody

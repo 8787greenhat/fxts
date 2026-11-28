@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // String returns the value of name, or fallback when it is unset or empty. An

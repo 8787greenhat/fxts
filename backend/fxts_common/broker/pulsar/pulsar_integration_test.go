@@ -20,8 +20,8 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/stretchr/testify/require"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // These tests need a running Pulsar broker, for the same reason the Kafka suite

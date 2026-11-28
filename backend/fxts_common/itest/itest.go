@@ -19,7 +19,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/env"
 )
 
 // Default endpoints, which are the ports fxts_trading's compose.yaml exposes.
