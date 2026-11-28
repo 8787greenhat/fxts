@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/debug"
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/debug"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"

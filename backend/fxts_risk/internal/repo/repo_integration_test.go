@@ -8,9 +8,9 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/env"
-	"github.com/kurotail/fxts_common/itest"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/itest"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"github.com/stretchr/testify/require"
 )

@@ -24,12 +24,12 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/broker/kafka"
-	"github.com/kurotail/fxts_common/broker/pulsar"
-	"github.com/kurotail/fxts_common/debug"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts/backend/fxts_common/debug"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
 
 	"fxts_risk/internal/config"
 	"fxts_risk/internal/metrics"

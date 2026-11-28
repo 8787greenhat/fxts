@@ -2,14 +2,13 @@ package service
 
 import (
 	"context"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // What this package holds itself. Everything here is private: the handlers and

@@ -1,12 +1,11 @@
 package stream
 
 import (
+	"fxts_gateway/internal/model"
 	"sync/atomic"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/logger"
-
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // Conn is one open stream: what it may be shown, the frames waiting to be written

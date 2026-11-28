@@ -4,16 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"strings"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // Orders places and closes orders on behalf of a user, and reads what

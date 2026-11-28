@@ -5,7 +5,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // What follows is the vocabulary a command becomes once it is ready for the

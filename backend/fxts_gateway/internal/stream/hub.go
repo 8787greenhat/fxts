@@ -23,19 +23,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fxts_gateway/internal/metrics"
+	"fxts_gateway/internal/model"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/quote"
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/metrics"
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // The two refusals a connection can be given at the moment it asks to register.

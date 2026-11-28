@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"github.com/kurotail/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 
 	"fxts_trading/internal/model"
 )

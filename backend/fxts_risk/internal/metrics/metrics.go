@@ -18,8 +18,8 @@
 package metrics
 
 import (
-	"github.com/kurotail/fxts_common/metrics"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/metrics"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"

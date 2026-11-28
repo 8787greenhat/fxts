@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 )
 
 // GatewayReader reads the three views fxts_trading publishes for this service.

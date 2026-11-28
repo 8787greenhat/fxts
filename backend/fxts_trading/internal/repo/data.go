@@ -3,7 +3,7 @@ package repo
 import (
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"fxts_trading/internal/model"
 )

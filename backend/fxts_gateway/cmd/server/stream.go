@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 
 	"fxts_gateway/internal/stream"
 )

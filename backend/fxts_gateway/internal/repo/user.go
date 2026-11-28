@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"fxts_gateway/internal/model"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/kurotail/fxts_common/pguuid"
-
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 )
 
 // userColumns reads id as its own column type: fxts_common/pguuid is what turns it

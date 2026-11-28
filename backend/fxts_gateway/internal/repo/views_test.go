@@ -3,18 +3,17 @@ package repo
 import (
 	"context"
 	"errors"
+	"fxts_gateway/internal/model"
 	"os"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"fxts_gateway/internal/model"
-
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/kurotail/fxts_common/itest"
-	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts/backend/fxts_common/itest"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 )
 
 // These tests drive the two databases at once: account_bindings in this service's
@@ -264,8 +263,10 @@ func TestGatewayViewReads(t *testing.T) {
 	older, newer := time.Now().Add(-time.Hour).UnixNano(), time.Now().UnixNano()
 
 	seedTrading(ctx, t, p.seed, accountID, newer, []seedOrder{
-		{orderID: closed, created: older, symbol: "EURUSD", margin: "1000.5000000000", status: "CLOSED",
-			close: &seedClose{closeID: uuid.New(), quote: "1200.2500000000", change: "200.7500000000", source: "GATEWAY_USER", created: newer}},
+		{
+			orderID: closed, created: older, symbol: "EURUSD", margin: "1000.5000000000", status: "CLOSED",
+			close: &seedClose{closeID: uuid.New(), quote: "1200.2500000000", change: "200.7500000000", source: "GATEWAY_USER", created: newer},
+		},
 		{orderID: open, created: newer, symbol: "GBPJPY", margin: "500.0000000000", status: "OPEN"},
 	})
 	// A second user's account, which must never appear in this service's reads.

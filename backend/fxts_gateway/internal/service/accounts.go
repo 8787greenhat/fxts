@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"strings"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // zeroMargin is the contract's zero at the contract's scale. An account with

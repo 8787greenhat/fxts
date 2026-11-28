@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/kurotail/fxts_common/pguuid"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 )
 
 // Tokens is the refresh_tokens table: at most one active row per user.

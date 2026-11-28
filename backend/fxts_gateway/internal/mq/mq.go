@@ -14,12 +14,11 @@ package mq
 import (
 	"context"
 	"fmt"
-
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/broker/kafka"
-	"github.com/kurotail/fxts_common/broker/pulsar"
-
 	"fxts_gateway/internal/config"
+
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/pulsar"
 )
 
 // Gate asks the configured broker whether every topic exists, and hands back what

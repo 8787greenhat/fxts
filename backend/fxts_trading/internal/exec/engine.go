@@ -22,10 +22,10 @@ import (
 
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/quote"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // Engine is one partition worker: it validates and prices incoming commands,

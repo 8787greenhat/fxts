@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"sort"
 	"strings"
 	"sync"
@@ -10,11 +12,8 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // fakeBindings is the account_bindings table in memory. Ownership is the whole

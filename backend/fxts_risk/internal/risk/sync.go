@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 
 	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/state"

@@ -9,9 +9,9 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/quote"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/state"

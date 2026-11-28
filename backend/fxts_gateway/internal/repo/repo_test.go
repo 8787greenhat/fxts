@@ -3,16 +3,15 @@ package repo
 import (
 	"context"
 	"fmt"
+	"fxts_gateway/internal/model"
 	"os"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/itest"
-	"github.com/kurotail/fxts_common/pguuid"
-
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/itest"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 )
 
 // TestDatabase drives the real queries. It is skipped unless INTEGRATION=1 and

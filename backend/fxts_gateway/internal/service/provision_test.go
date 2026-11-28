@@ -3,14 +3,13 @@ package service
 import (
 	"context"
 	"errors"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"strings"
 	"testing"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // mustSeed is the seed cmd/accountctl hands over after handler.ValidateBalance has

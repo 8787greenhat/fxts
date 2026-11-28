@@ -7,7 +7,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // This file is the streams' edge: what fxts_common's contract says becomes what

@@ -12,13 +12,13 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
 	"github.com/stretchr/testify/require"
 
 	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // The engine is tested against an Applier that records calls rather than a

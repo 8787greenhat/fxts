@@ -19,8 +19,8 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"fxts_gateway/internal/config"
 	"fxts_gateway/internal/handler"

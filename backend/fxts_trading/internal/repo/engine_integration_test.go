@@ -8,14 +8,14 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
 	"github.com/shopspring/decimal"
 
 	"github.com/stretchr/testify/require"
 
 	"fxts_trading/internal/exec"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // These wire the real engine to a real PostgreSQL: validation, batching, the

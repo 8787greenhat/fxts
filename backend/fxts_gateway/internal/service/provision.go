@@ -3,11 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
+	"fxts_gateway/internal/model"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // Provisioner creates trading accounts. It is not an HTTP endpoint: an account id

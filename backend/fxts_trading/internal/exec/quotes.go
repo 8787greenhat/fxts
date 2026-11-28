@@ -5,10 +5,10 @@ import (
 	"time"
 
 	"fxts_trading/internal/metrics"
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/quote"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/quote"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // QuoteWorker keeps the process-wide price snapshot current.

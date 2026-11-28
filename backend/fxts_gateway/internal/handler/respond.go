@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 	"io"
 	"mime"
 	"net/http"
@@ -15,10 +17,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kurotail/fxts_common/logger"
-
-	"fxts_gateway/internal/service"
-	"fxts_gateway/internal/stream"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // maxBodyBytes caps a request body. Auth payloads are a few hundred bytes, and

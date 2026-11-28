@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"fxts_gateway/internal/model"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -10,10 +11,8 @@ import (
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 	"github.com/shopspring/decimal"
-
-	"fxts_gateway/internal/model"
 )
 
 // Every rule a request can be refused for without a database read lives here. None

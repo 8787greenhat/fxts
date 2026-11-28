@@ -15,9 +15,9 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/kurotail/fxts_common/config"
-	"github.com/kurotail/fxts_common/env"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/config"
+	"github.com/kurotail/fxts/backend/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // defaultStopout is the level a deploy that says nothing gets: half the initial

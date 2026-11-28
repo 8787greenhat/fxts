@@ -4,15 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/repo"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/repo"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // newOrderService wires Orders against the in-memory seams. Rate limiting is not

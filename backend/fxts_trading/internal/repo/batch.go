@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/kurotail/fxts_common/pguuid"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"fxts_trading/internal/model"
 )

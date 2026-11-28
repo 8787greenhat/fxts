@@ -37,12 +37,12 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/broker/kafka"
-	"github.com/kurotail/fxts_common/broker/pulsar"
-	"github.com/kurotail/fxts_common/config"
-	"github.com/kurotail/fxts_common/env"
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/kafka"
+	"github.com/kurotail/fxts/backend/fxts_common/broker/pulsar"
+	"github.com/kurotail/fxts/backend/fxts_common/config"
+	"github.com/kurotail/fxts/backend/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 func main() {

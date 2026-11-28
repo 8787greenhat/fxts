@@ -2,15 +2,14 @@ package handler
 
 import (
 	"errors"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/service"
 	"net/url"
 	"strings"
 	"testing"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/service"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // Every rule here is a request's shape, decided without reading anything, which is
@@ -237,8 +236,11 @@ func TestValidateSymbol(t *testing.T) {
 // topic, not this package's business.
 func TestValidateSideAnswersTheAPIsWord(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"buy", model.SideBuy}, {"BUY", model.SideBuy}, {"Buy", model.SideBuy},
-		{"sell", model.SideSell}, {"SELL", model.SideSell},
+		{"buy", model.SideBuy},
+		{"BUY", model.SideBuy},
+		{"Buy", model.SideBuy},
+		{"sell", model.SideSell},
+		{"SELL", model.SideSell},
 	} {
 		got, err := ValidateSide(tc.in)
 		if err != nil || got != tc.want {
@@ -269,8 +271,10 @@ func TestValidateAmount(t *testing.T) {
 
 func TestValidateAction(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"place", model.ActionPlace}, {"PLACE", model.ActionPlace},
-		{"close", model.ActionClose}, {"Close", model.ActionClose},
+		{"place", model.ActionPlace},
+		{"PLACE", model.ActionPlace},
+		{"close", model.ActionClose},
+		{"Close", model.ActionClose},
 	} {
 		got, err := ValidateAction(tc.in)
 		if err != nil || got != tc.want {
@@ -291,8 +295,10 @@ func TestValidateAction(t *testing.T) {
 // only ever answer empty — which is why it is refused rather than accepted quietly.
 func TestValidateStatus(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"open", model.OrderOpen}, {"OPEN", model.OrderOpen},
-		{"closed", model.OrderClosed}, {"Closed", model.OrderClosed},
+		{"open", model.OrderOpen},
+		{"OPEN", model.OrderOpen},
+		{"closed", model.OrderClosed},
+		{"Closed", model.OrderClosed},
 	} {
 		got, err := ValidateStatus(tc.in)
 		if err != nil || got != tc.want {
@@ -345,8 +351,10 @@ func TestValidateBalance(t *testing.T) {
 	}
 	// The seed becomes quota as well as balance, so a malformed one is a broken
 	// account rather than a typo: this is cmd/accountctl's only chance to catch it.
-	for _, in := range []string{"", "   ", "-1", "-0.5", "1.", ".5", "1e3", "1,000", "abc", "1.00000000000",
-		"1000000001", repeat('9', 29)} {
+	for _, in := range []string{
+		"", "   ", "-1", "-0.5", "1.", ".5", "1e3", "1,000", "abc", "1.00000000000",
+		"1000000001", repeat('9', 29),
+	} {
 		if _, err := ValidateBalance(in); !isValidation(err) || !strings.Contains(err.Error(), "balance") {
 			t.Errorf("ValidateBalance(%q) = %v, want a failure naming balance", in, err)
 		}

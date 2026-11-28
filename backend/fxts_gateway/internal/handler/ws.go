@@ -3,17 +3,16 @@ package handler
 import (
 	"context"
 	"errors"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 	"net/http"
 	"strings"
 	"time"
 	"uuid"
 
 	"github.com/coder/websocket"
-	"github.com/kurotail/fxts_common/logger"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/service"
-	"fxts_gateway/internal/stream"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // wsReadLimit caps an inbound frame. Neither stream accepts anything from a

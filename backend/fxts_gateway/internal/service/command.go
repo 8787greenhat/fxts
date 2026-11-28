@@ -3,15 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"fxts_gateway/internal/metrics"
+	"fxts_gateway/internal/model"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-	"github.com/kurotail/fxts_common/logger"
-	"github.com/kurotail/fxts_common/wire"
-
-	"fxts_gateway/internal/metrics"
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 // publish sends one command and waits for the broker's ack.

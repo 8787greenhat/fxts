@@ -4,14 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fxts_gateway/internal/model"
 	"strconv"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/kurotail/fxts_common/broker"
-
-	"fxts_gateway/internal/model"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
 
 var (

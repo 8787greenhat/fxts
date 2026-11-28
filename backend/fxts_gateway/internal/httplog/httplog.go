@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kurotail/fxts_common/logger"
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
 // maxBodyLog caps how many bytes of a request body are rendered at DEBUG so a

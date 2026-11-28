@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kurotail/fxts_common/wire"
+	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
 const hexKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

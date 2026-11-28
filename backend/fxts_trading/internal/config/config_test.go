@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kurotail/fxts_common/config"
+	"github.com/kurotail/fxts/backend/fxts_common/config"
 	"github.com/stretchr/testify/require"
 )
 

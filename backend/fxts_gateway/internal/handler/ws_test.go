@@ -3,6 +3,9 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fxts_gateway/internal/model"
+	"fxts_gateway/internal/service"
+	"fxts_gateway/internal/stream"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,11 +14,7 @@ import (
 	"uuid"
 
 	"github.com/coder/websocket"
-	"github.com/kurotail/fxts_common/broker"
-
-	"fxts_gateway/internal/model"
-	"fxts_gateway/internal/service"
-	"fxts_gateway/internal/stream"
+	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
 
 // wsUser is the caller every stream test dials as and wsAccount the account it owns.
@@ -374,10 +373,14 @@ func TestTradeStreamShowsOnlyWhatYouOwn(t *testing.T) {
 
 	now := time.Now()
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
-			Status: "OK", At: now, Data: placeOrderData}.json(),
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsOtherAccount, CommandType: "PLACE_ORDER",
-			Status: "OK", At: now, Data: placeOrderData}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
+			Status: "OK", At: now, Data: placeOrderData,
+		}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsOtherAccount, CommandType: "PLACE_ORDER",
+			Status: "OK", At: now, Data: placeOrderData,
+		}.json(),
 	)
 
 	frame := readFrame(t, conn)
@@ -430,10 +433,14 @@ func TestRejectedEventExplainsItselfAndFailedOneDoesNot(t *testing.T) {
 
 	now := time.Now()
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CLOSE_ORDER",
-			Status: "REJECTED", At: now, ErrorCode: "QUOTA_EXCEEDED", Text: "quota is not enough"}.json(),
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
-			Status: "FAILED", At: now, ErrorCode: "BROKER_UNAVAILABLE", Text: "pulsar dial failed"}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CLOSE_ORDER",
+			Status: "REJECTED", At: now, ErrorCode: "QUOTA_EXCEEDED", Text: "quota is not enough",
+		}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
+			Status: "FAILED", At: now, ErrorCode: "BROKER_UNAVAILABLE", Text: "pulsar dial failed",
+		}.json(),
 	)
 
 	rejected := readFrame(t, conn)
@@ -466,10 +473,14 @@ func TestAccountCommandIsNotStreamed(t *testing.T) {
 	conn := mustDial(t, serveAPI(t, a), "/ws/trades", "whatever")
 
 	publish(t, a.hub, testTradesTopic,
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CREATE_ACCOUNT",
-			Status: "OK", At: time.Now()}.json(),
-		wireEvent{CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
-			Status: "MAYBE", At: time.Now()}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "CREATE_ACCOUNT",
+			Status: "OK", At: time.Now(),
+		}.json(),
+		wireEvent{
+			CommandID: uuid.NewV7(), AccountID: wsAccount, CommandType: "PLACE_ORDER",
+			Status: "MAYBE", At: time.Now(),
+		}.json(),
 	)
 
 	if !nothingArrives(t, conn) {
