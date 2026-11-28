@@ -1,0 +1,218 @@
+# Local stack for end-to-end testing, run with podman compose:
+#
+#   podman compose --profile kafka  up -d
+#   podman compose --profile pulsar up -d
+#
+# Only one broker profile at a time. The two implementations are compiled into the
+# same binary and MQ_KIND picks one, so this file has to offer both — and running
+# both at once on a laptop measures two brokers competing for the same cores rather
+# than the service.
+#
+# Trading's Postgres is its own container, on its own port and its own volume. It
+# is not the gateway's database and it must not become one: trading has no users
+# table and never validates a user_id it receives. See docs/DATABASE.md.
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    container_name: fxts-trading-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fxts
+      POSTGRES_PASSWORD: fxts
+      POSTGRES_DB: fxts_trading
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - trading-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fxts -d fxts_trading"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Kafka-compatible, single node. Auto topic creation is turned off by the topics
+  # service below: a topic created by a client's metadata fetch has one partition,
+  # which silently caps throughput and cannot reproduce a same-account race that
+  # spans two workers. A missing topic should be an error an operator sees, not a
+  # 1-partition topic. The topics service creates them with the counts production
+  # uses.
+  redpanda:
+    image: docker.io/redpandadata/redpanda:latest
+    container_name: fxts-trading-redpanda
+    profiles: ["kafka"]
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=1GB
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      # Two advertised listeners: PLAINTEXT for clients on the host (127.0.0.1, the
+      # published port) and INTERNAL for clients inside the compose network, where
+      # 127.0.0.1 is the calling container itself. One listener alone cannot serve
+      # both — the topics one-shot below would dial itself instead of the broker.
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:9093
+      - --advertise-kafka-addr=PLAINTEXT://127.0.0.1:9092,INTERNAL://redpanda:9093
+    ports:
+      - "127.0.0.1:9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:[[:space:]]+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot: the partition counts are part of the contract, so a local topic with
+  # one partition cannot reproduce a same-account race that spans two workers.
+  # Idempotent — an existing topic is left alone, which is also why it verifies: a
+  # topic that exists at the wrong count (created earlier, or by an older stack)
+  # wins over the create, so the warning names what to delete.
+  topics:
+    image: docker.io/redpandadata/redpanda:latest
+    container_name: fxts-trading-topics
+    profiles: ["kafka"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |-
+        # Dynamic cluster config, so this has to run after the broker is healthy —
+        # which depends_on above already guarantees. Inside this container
+        # 127.0.0.1:9644 is itself, so the admin host is named explicitly.
+        rpk -X admin.hosts=redpanda:9644 cluster config set auto_create_topics_enabled false || \
+          echo "WARNING: auto topic creation is still on; a client fetch can create a 1-partition topic"
+        rpk topic create fx.orders fx.accounts fx.trades --partitions 6 --brokers redpanda:9093 || true
+        rpk topic create fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq --partitions 1 --brokers redpanda:9093 || true
+        rpk topic list --brokers redpanda:9093
+        rpk topic list --brokers redpanda:9093 | awk '
+          NR > 1 && $1 ~ /^fx\.(orders|accounts|trades)$/ && $2 != 6 {
+            print "WARNING: " $1 " has " $2 " partitions, expected 6; delete it and re-run this service"
+          }
+          NR > 1 && ($1 == "fx.quotes" || $1 ~ /^fx\.(orders|accounts|quotes)\.dlq$/) && $2 != 1 {
+            print "WARNING: " $1 " has " $2 " partitions, expected 1; delete it and re-run this service"
+          }
+        '
+
+  # Pulsar standalone: broker, bookkeeper and function worker in one process, which
+  # is what a laptop can run. Non-persistent is not used — acks are the mechanism
+  # under test.
+  #
+  # Auto topic creation is left at the broker's default because the namespace's own
+  # policy beats it, and `pulsar-topics` below sets that policy for `public/default`:
+  # auto-creation disabled, inactive deletion disabled. A namespace policy rather than
+  # a broker setting for the same reason the Kafka profile sets a cluster config — it is
+  # the setting that governs the topics this stack actually uses, and it is visible with
+  # `namespaces policies public/default` instead of being buried in a container.
+  pulsar:
+    image: docker.io/apachepulsar/pulsar:latest
+    container_name: fxts-trading-pulsar
+    profiles: ["pulsar"]
+    restart: unless-stopped
+    command: bin/pulsar standalone --no-functions-worker -nss
+    ports:
+      - "127.0.0.1:6650:6650"
+      - "127.0.0.1:8082:8080"
+    healthcheck:
+      # The broker launcher and the admin CLI are different binaries — `pulsar admin …`
+      # is not a command at all ("Invalid command 'admin'"), and on Pulsar 5 the CLI has
+      # no `namespaces get` either, only `namespaces policies`. So this check failed on
+      # every attempt and the container read unhealthy however healthy the broker was,
+      # and anything that waits on it waits forever: the `pulsar-topics` service below
+      # starts on `condition: service_healthy`, as the Kafka one-shot does.
+      #
+      # /admin/v2/brokers/health is the broker's own readiness answer — the documented
+      # "is this broker fully initialized" — rather than a configuration-store read like
+      # /admin/v2/clusters, which only proves the HTTP server and the store respond.
+      # curl rather than pulsar-admin because the CLI is a JVM start: measured at 1.8s
+      # wall and 4.7s CPU per invocation against this container's 80ms curl, on a laptop
+      # already running the broker.
+      test: ["CMD-SHELL", "curl -sf -m 5 http://localhost:8080/admin/v2/brokers/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+
+  # One-shot: the Pulsar twin of `topics` above, for the same reason — the partition
+  # counts are part of the contract (`fxts_common/docs/MESSAGES.md`, "Topics"), and nothing here will
+  # get them right by accident. It runs once the healthcheck says the broker is
+  # initialized, which is why that check has to be a real command: a check that never
+  # passes leaves this service, and every topic it creates, never running.
+  #
+  # Creation goes through pulsar-admin rather than the HTTP admin API the services read.
+  # This broker answers `GET …/partitions` — that is what a startup gate needs — but
+  # `PUT …/partitions/N` is 404 on Pulsar 5 and `/admin/v3` serves no topic endpoints, so
+  # the client-facing reads and the administrative writes are different endpoints here in
+  # a way they are not on Kafka. The CLI has to be told the admin URL: its default is
+  # `localhost:8080`, which inside this container is this container.
+  #
+  # Every shell `$` below is written `$$` because compose interpolates `$name` out of its
+  # own environment before the shell ever sees it: a `$t` that arrives empty makes this
+  # script create nothing and still exit 0.
+  #
+  # Idempotent the same way: an existing topic is left alone, so a topic that exists at
+  # the wrong count — auto-created, or created by an older stack — wins over the create,
+  # and the warning names what to delete. Message data is not a fixture this service may
+  # overwrite.
+  pulsar-topics:
+    image: docker.io/apachepulsar/pulsar:latest
+    container_name: fxts-trading-pulsar-topics
+    profiles: ["pulsar"]
+    depends_on:
+      pulsar:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |-
+        # Inside this container 127.0.0.1:8080 is itself, so the admin host is named.
+        url=http://pulsar:8080
+        admin=$$url/admin/v2/persistent/public/default
+        ns=persistent://public/default
+        cli() { pulsar-admin --admin-url "$$url" "$$@"; }
+
+        # Every topic here is partitioned, so the delete a reader needs is
+        # delete-partitioned-topic: `topics delete` answers 409 for one, and the CLI exits
+        # 0 either way, which is why the warning names the command rather than trusting
+        # an exit status.
+        check() {
+          got=$$(curl -sf -m 5 "$$admin/$$1/partitions" | sed -n 's/.*"partitions" *: *\([0-9]*\).*/\1/p')
+          [ "$${got:-none}" = "$$2" ] && return
+          echo "WARNING: $$1 reports $${got:-no answer} partitions, expected $$2"
+          echo "         delete it with topics delete-partitioned-topic -f $$ns/$$1, then re-run this service"
+        }
+
+        # Partitioned at every count, including 1. A partitioned topic's count is the one
+        # thing nobody can change after it exists, and auto-creation only ever makes the
+        # non-partitioned kind, so `topics create` is the wrong command even for
+        # fx.quotes — where the difference is invisible until throughput matters.
+        for t in fx.orders fx.accounts fx.trades; do
+          cli topics create-partitioned-topic "$$ns/$$t" --partitions 6 >/dev/null 2>&1 \
+            || echo "left $$t alone (it already exists)"
+          check "$$t" 6
+        done
+        for t in fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq; do
+          cli topics create-partitioned-topic "$$ns/$$t" --partitions 1 >/dev/null 2>&1 \
+            || echo "left $$t alone (it already exists)"
+          check "$$t" 1
+        done
+
+        # The namespace's two policies, and the readback so a failure is a line in this
+        # service's log rather than a topic nobody can explain later. Auto-creation off
+        # makes a missing topic an error a client sees at startup; inactive deletion off
+        # keeps a dead-letter topic nobody subscribes to from being deleted while this
+        # stack spends its life idle.
+        cli namespaces set-auto-topic-creation --disable public/default \
+          || echo "WARNING: auto topic creation is still enabled on public/default"
+        cli namespaces set-inactive-topic-policies -d -m delete_when_no_subscriptions \
+          -t 60s public/default \
+          || echo "WARNING: inactive topics are still being deleted on public/default"
+        cli namespaces policies public/default \
+          | grep -E "autoTopicCreation|allowAutoTopicCreation|inactiveTopicDeleteMode|deleteWhileInactive"
+
+        cli topics list public/default
+
+volumes:
+  trading-postgres:
