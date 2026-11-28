@@ -73,8 +73,20 @@ The pieces three services had each written once live in
 message contract, `broker` with its `kafka` and `pulsar` implementations for the
 transport seam, `quote` for the price snapshot every worker reads, `logger`, `debug`
 for `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`, and `config`, `env`,
-`httpx`, `metrics`, `pguuid`, `membroker` and `itest` alongside them. What stays here
-is the service: batching, the guards, the SQL, and the dead-letter path.
+`metrics` and `pguuid` alongside them — eleven packages, which is what this repository
+imports and no more:
+
+```bash
+grep -rh 'github.com/kurotail/fxts_common/' --include='*.go' . \
+  | grep -o 'github.com/kurotail/fxts_common/[a-z/]*' | sort -u
+```
+
+`httpx` is not in that list, and it is no longer in the module either: a package no
+service imported was deleted rather than kept as available surface
+(`fxts_common/docs/adr/0010`). It could not have had an importer here — `tradingd`
+serves the operational port and nothing else, so no request body reaches this
+repository to decode. What stays here is the service: batching, the guards, the SQL,
+and the dead-letter path.
 
 ## Run it
 
