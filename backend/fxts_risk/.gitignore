@@ -1,0 +1,6 @@
+.env
+# The binary this repo builds. Anchored at the root, because `riskd` unanchored also
+# matches cmd/riskd — which silently hid the entrypoint from every commit.
+/riskd
+bin/
+*.test
