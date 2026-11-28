@@ -41,6 +41,18 @@ gateway already tests against its own contract.
 - **The general rule, stated for packages as well as options**: published surface that no
   service imports is deleted rather than kept, shimmed, or marked experimental. A package
   comes back when a consumer exists, and the consumer is what makes its promises real.
+- **`membroker` stays, and it is the exception, named rather than left implied.** No
+  service imports it: the three repositories unit-test the seam against `broker.Job` and
+  `broker.Message` values plus a fake producer written in the repository under test
+  (`fxts_trading/internal/exec/engine_test.go`, `fxts_risk/internal/risk/engine_test.go`,
+  `fxts_gateway/internal/stream/hub_test.go`), so an in-memory broker has no importer and
+  is reached only from its own tests. What `httpx` and `membroker` have in common is the
+  measurement; what differs is what the package is for. `httpx` was a second implementation
+  of something one service already implements and publishes promises about. `membroker` is
+  the seam's own semantics written down where no broker is needed — verification of a
+  topic set, partition routing, `Commit`, lag — which is what an adapter is required to
+  match and what an importer count cannot measure. It is kept as the readable statement of
+  the seam, not as surface anyone is expected to import.
 - **Old tags are unaffected.** `v0.5.0` and earlier are releases of what the module was at
   those commits (`docs/adr/0001`), so `httpx` is still in them and nothing a repository
   pins changes shape.
@@ -59,9 +71,13 @@ gateway already tests against its own contract.
   nested-object check. No body this family accepts has a nested object today, so nothing
   a caller could send was protected by it; a future endpoint that takes a nested value
   should decide the question in the service that publishes it.
-- The module's package table gets shorter, and the table is now a list of packages at
-  least one service imports. That is the property to keep checking at release time, not
-  whether a package looks useful.
+- The module's package table gets shorter, and the table now says which packages a service
+  imports and which one none of them do. That is the property to check at release time, not
+  whether a package looks useful, and the check is a command rather than a recollection:
+  `grep -rh 'github.com/kurotail/fxts_common/' --include='*.go' fxts_trading fxts_risk
+  fxts_gateway | grep -o 'github.com/kurotail/fxts_common/[a-z/]*' | sort -u` lists the
+  packages the services import — twelve of the thirteen rows above, `membroker` being the
+  one none of them import.
 - Deleting a package is breaking for a consumer outside this family. The module is the
   family's module, and its three repositories are the consumers: none imports `httpx`,
   which is what made this deletion free rather than a negotiation.

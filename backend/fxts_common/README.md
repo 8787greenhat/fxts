@@ -18,8 +18,12 @@ did not believe it sent.
 
 ## Packages
 
-Every package below is imported by at least one of the three services. A package that
-stops being imported is deleted rather than kept (`docs/adr/0010`).
+Every package below but `membroker` is imported by at least one of the three
+services. `membroker` has no importer: each service's unit tests drive the seam
+with `broker.Job` and a fake producer written in that repository, so an
+in-memory broker is used there only by its own tests. A package that stops being
+imported is deleted rather than kept (`docs/adr/0010`), so keeping this one is a
+decision that ADR names rather than leaving implied.
 
 | Package | What it owns |
 |---|---|
@@ -27,7 +31,7 @@ stops being imported is deleted rather than kept (`docs/adr/0010`).
 | `broker` | The transport seam: `Producer`, `Consumer`, `Job`, `Handler`, `Message`, and the `Topics` set a gate confirmed exists. |
 | `broker/kafka` | The franz-go adapter: batch-shaped jobs, offset commits, consumer groups, lag. |
 | `broker/pulsar` | The pulsar-client-go adapter: shared and key-shared subscriptions, nacks, backlog, admin API. |
-| `membroker` | An in-memory implementation of the seam, for tests that want the seam's promises rather than a broker. |
+| `membroker` | An in-memory implementation of the seam: the seam's promises — topic verification, partition routing, commit, lag — written down where no broker is needed. No service imports it (`docs/adr/0010`). |
 | `config` | `Platform`: the environment every service reads — broker kind and endpoints, instance id, debug port. Each service keeps its own domain settings in its own `internal/config`. |
 | `env` | Reading the environment: defaulted values, required values, and a value that is present and wrong. |
 | `logger` | The process-wide structured logger, one line per record, silent under `go test`. |
