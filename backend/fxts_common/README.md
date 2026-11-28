@@ -18,6 +18,9 @@ did not believe it sent.
 
 ## Packages
 
+Every package below is imported by at least one of the three services. A package that
+stops being imported is deleted rather than kept (`docs/adr/0010`).
+
 | Package | What it owns |
 |---|---|
 | `wire` | The message contract: Command Envelope and payloads, quote batches, status events, money, error codes, sources, command types, topic names. |
@@ -28,7 +31,6 @@ did not believe it sent.
 | `config` | `Platform`: the environment every service reads — broker kind and endpoints, instance id, debug port. Each service keeps its own domain settings in its own `internal/config`. |
 | `env` | Reading the environment: defaulted values, required values, and a value that is present and wrong. |
 | `logger` | The process-wide structured logger, one line per record, silent under `go test`. |
-| `httpx` | HTTP server lifecycle, and a JSON body decoder that refuses what it cannot name. |
 | `debug` | The operational port: `/healthz`, `/readyz`, `/metrics`, pprof. |
 | `metrics` | The naming convention (`fxts_<service>_<metric>`) and the registry each service declares its numbers in. |
 | `quote` | A last-wins price cache: clock-skew rules on the way in, feed-health questions on the way out. |
@@ -43,7 +45,7 @@ that belongs to one service stays in that service's `docs/adr/`.
 ## Using it
 
 ```bash
-go get github.com/kurotail/fxts_common@v0.3.0
+go get github.com/kurotail/fxts_common@latest   # the newest tag; a service pins the tag it migrated on
 ```
 
 A service composes the parts it needs in its own `main`:
@@ -108,6 +110,11 @@ add the `go.sum` entries they need.
 - **A status buffer, a metrics collector, or a config framework.** A knob with
   no observable difference is deleted rather than kept; an option nobody can
   reach is deleted too.
+- **HTTP plumbing for a caller API.** No server shell, request-body decoder, or
+  error envelope: the one service that serves a caller owns that edge, because
+  the refusal codes and messages there are its contract. The operational port is
+  the exception — `debug` serves it, and its answers are a family decision rather
+  than a service's contract (`docs/adr/0006`, `docs/adr/0010`).
 
 ## Releasing
 
@@ -122,3 +129,7 @@ present — and runs once infrastructure is set.
 
 A migration that changes observable behavior on a published API is recorded as
 an ADR in the repository whose behavior changed, not here.
+
+A tag may also remove something. A package no service imports is deleted rather
+than left published, so the tags after it no longer carry it and the tags before
+it keep exactly what they had (`docs/adr/0010`).

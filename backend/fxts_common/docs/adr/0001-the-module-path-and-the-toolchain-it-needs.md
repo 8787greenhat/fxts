@@ -69,3 +69,11 @@ published tag does not carry, and no tag is ever moved or reused:
   moving commit.
 - Nothing pins `v0.2.0`. That is fine: it is a release of what the module was at
   that commit, and anyone who pins it gets exactly that.
+
+## Amendment (2026-11-28)
+
+The package list above is the list as decided, not as it stays. `httpx` has since been
+deleted — a package none of the three services imports, in a module that ships no HTTP
+surface for a caller API (`docs/adr/0010`). The rest of the list is unchanged, and the
+tags before the deletion still carry `httpx` because a tag is a release of what the module
+was at that commit.
