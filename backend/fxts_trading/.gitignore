@@ -1,22 +1,8 @@
-# Local secrets and local configuration. .env is the only file that carries real
-# connection strings.
-.env
-.env.*
-!.env.example
-
-# Built binaries.
-/bin/
+# Built binaries, one per main package: `tradingd` and `loadgen` after their cmd/
+# directories, and the module name for a build that targets the module itself.
+#
+# Anchored at this directory on purpose. Unanchored, `tradingd` also matches
+# `cmd/tradingd` and hides the entrypoint from every commit.
 /tradingd
 /loadgen
-fxts-trading
-
-# Test and coverage output.
-*.test
-coverage.out
-coverage.html
-
-# Editors and OS cruft.
-.DS_Store
-*.swp
-.idea/
-.vscode/
+/fxts_trading

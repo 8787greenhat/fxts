@@ -1,21 +1,9 @@
-# Local secrets. .env is the only file that carries real keys.
-.env
-.env.*
-!.env.example
-
-# Built binaries.
-/bin/
+# Built binaries, named here because `go build ./cmd/...` drops each one into this
+# directory: `server` and `accountctl` after the cmd/ directories, and the module name
+# for a build that targets the module itself.
+#
+# Anchored at this directory on purpose. Unanchored, `server` also matches `cmd/server`
+# and hides the entrypoint from every commit.
+/fxts_gateway
 /server
-/fxts-gateway
-fxts-server
-
-# Test and coverage output.
-*.test
-coverage.out
-coverage.html
-
-# Editors and OS cruft.
-.DS_Store
-*.swp
-.idea/
-.vscode/
+/accountctl

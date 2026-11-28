@@ -1,0 +1,35 @@
+# Rules shared by every service. A package's own .gitignore holds only the binary
+# names that `go build` produces there, because those differ per module.
+
+# Local secrets. `.env` is the only file that carries real values, in every package.
+# `.env.example` is the tracked template, so it is re-included after `.env.*`.
+.env
+.env.*
+!.env.example
+
+# Build output. Unanchored on purpose: a binary lands in the directory `go build`
+# was run from, so a `bin/` can appear under any package, not just at the root.
+bin/
+dist/
+*.exe
+
+# Test, coverage and profiling output. `*.test` is what `go test -c` leaves behind.
+*.test
+coverage.out
+coverage.html
+*.prof
+*.pprof
+
+# Local run output. `scripts/measure.sh` writes logs, pids and metric dumps wherever
+# OUTDIR points, which is inside the repo whenever someone overrides the default.
+*.log
+*.pid
+
+# Vendored dependencies, if a build ever runs `go mod vendor`.
+vendor/
+
+# Editors and OS cruft.
+.DS_Store
+*.swp
+.idea/
+.vscode/

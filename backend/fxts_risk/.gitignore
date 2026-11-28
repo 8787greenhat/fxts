@@ -1,6 +1,7 @@
-.env
-# The binary this repo builds. Anchored at the root, because `riskd` unanchored also
-# matches cmd/riskd — which silently hid the entrypoint from every commit.
+# Built binaries. The binary this repo builds is `riskd`, from cmd/riskd.
+#
+# Anchored at this directory on purpose: unanchored, `riskd` also matches `cmd/riskd`,
+# which silently hid the entrypoint from every commit. `fxts_risk` is what a build
+# naming the module produces, the same name as the module in go.mod.
 /riskd
-bin/
-*.test
+/fxts_risk
