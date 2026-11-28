@@ -49,9 +49,9 @@ that are this API's dialect: `order.go` and `stream.go`.
 **Adopted:** `wire` for commands, events, quote batches, result codes, sources, topic
 names and money; `broker` and its `kafka`/`pulsar` adapters for the seam; `logger` for
 the one `*slog.Logger`; `config` for the platform block; `env` for reading
-environment variables; `httpx` for the server shell; `debug` for the operational
-server; `metrics` for naming; `pguuid` for uuid columns; `quote` for the market
-buffer; `itest` for the infrastructure gate.
+environment variables; `debug` for the operational server; `metrics` for naming;
+`pguuid` for uuid columns; `quote` for the market buffer; `itest` for the
+infrastructure gate.
 
 **Kept local, deliberately:**
 
@@ -98,3 +98,18 @@ where this service used to spell that uuid itself.
 - The retry policy stays in this service. The shared module has no retry loop: the
   reconnect with `hub.Pause` is here, and it is the whole policy
   (`fxts_common/docs/adr/0008`).
+
+## Amendment (2026-11-28)
+
+The list above said `httpx` was adopted for the server shell. It was not, and this
+repository imports nothing from that package: the server is built in
+`cmd/server/main.go`, the request line is what `internal/httplog` says, and body
+decoding is `internal/handler/respond.go`'s `decodeJSON` — whose refusals are what
+this API publishes to a caller, and whose stricter ones
+[ADR-0012](0012-the-streams-decode-through-the-contract-and-four-refusals-got-stricter.md)
+decides. The shared module has since deleted `httpx`, on the rule that published
+surface no service imports is deleted rather than kept
+(`fxts_common/docs/adr/0010`); adopting it here would also have merged two refusals
+this API answers differently — an absent body against a body that names no field.
+What the rule now states is that no HTTP plumbing for a caller API lives in the
+family's module, and `debug` is its only server.
