@@ -5,6 +5,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -209,14 +210,24 @@ func TestCommittedOffsetsAreResumed(t *testing.T) {
 	readOnce(t, ctx, brokers, verified, group, topic, true, committed.add)
 	require.NotEmpty(t, committed.all(), "the topic holds messages, or this test proves nothing")
 
-	// Round two: the same group joining again sees nothing it already committed.
+	// Round two: the same group joining again gets nothing it already committed.
 	// AtEnd is irrelevant here — a group with committed offsets resumes from them.
+	//
+	// The assertion is about what was committed, not about round two being empty. A
+	// dev cluster's command topic is not quiet: `fx.orders` here holds the load runs,
+	// measured at 1132723 records across six partitions
+	// (`rpk topic describe fx.orders -p`), so three seconds of reading cannot drain
+	// it and round two legitimately receives what was published since round one
+	// stopped. What must never happen is a record whose offset round one had
+	// committed arriving again — that is the double apply a trade consumer would
+	// suffer, and the reason this test exists.
 	again := newOffsets()
 	readOnce(t, ctx, brokers, verified, group, topic, false, again.add)
 
-	require.Empty(t, again.all(),
-		"a group that committed %d records across %d jobs must not be handed them again",
-		committed.count(), committed.jobs())
+	replay := again.replayed(committed.all())
+	require.Empty(t, replay,
+		"a group that committed %d records across %d jobs was handed %d of them again, oldest %s",
+		committed.count(), committed.jobs(), len(replay), oldest(replay))
 }
 
 // Nothing in the service creates a topic. On Kafka that rule usually belongs to
@@ -300,13 +311,21 @@ func topicNames(ctx context.Context, brokers []string) ([]string, error) {
 // offsets is what one round of readOnce collected. A consumer gives every partition
 // its own worker, so a handler counting into one map needs the lock: fx.trades has
 // six partitions, and the race this guards is real delivery, not a test artefact.
+// A partition and an offset together name a record. Two partitions number the same
+// offset independently, so "did this partition hand that record again" needs both
+// names or one partition's tail can be mistaken for another's.
+type recordOffset struct {
+	partition int32
+	offset    int64
+}
+
 type offsets struct {
 	mu    sync.Mutex
-	seen  map[int64]bool
+	seen  map[recordOffset]bool
 	jobsN int
 }
 
-func newOffsets() *offsets { return &offsets{seen: make(map[int64]bool)} }
+func newOffsets() *offsets { return &offsets{seen: make(map[recordOffset]bool)} }
 
 func (o *offsets) add(job broker.Job) {
 	o.mu.Lock()
@@ -319,14 +338,45 @@ func (o *offsets) add(job broker.Job) {
 	}
 }
 
-func (o *offsets) all() map[int64]bool {
+func (o *offsets) all() map[recordOffset]bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := make(map[int64]bool, len(o.seen))
+	out := make(map[recordOffset]bool, len(o.seen))
 	for off, ok := range o.seen {
 		out[off] = ok
 	}
 	return out
+}
+
+// replayed is what this round handed that the other round had already committed — the
+// resume promise as names rather than as a count, because a failure has to say which
+// record arrived twice.
+func (o *offsets) replayed(committed map[recordOffset]bool) []recordOffset {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []recordOffset
+	for off := range o.seen {
+		if committed[off] {
+			out = append(out, off)
+		}
+	}
+	return out
+}
+
+// oldest is the smallest of those names, so the message points at one record to look
+// at rather than at a map of them.
+func oldest(replayed []recordOffset) string {
+	if len(replayed) == 0 {
+		return "nothing"
+	}
+	best := replayed[0]
+	for _, off := range replayed[1:] {
+		if off.partition < best.partition ||
+			(off.partition == best.partition && off.offset < best.offset) {
+			best = off
+		}
+	}
+	return fmt.Sprintf("partition %d offset %d", best.partition, best.offset)
 }
 
 func (o *offsets) count() int {
@@ -344,12 +394,12 @@ func (o *offsets) jobs() int {
 // offsetOf is the transport's own offset for a message, which the service itself
 // never looks at — this test does, because "did the group replay it" is a question
 // only an offset answers.
-func offsetOf(m broker.Message) (int64, bool) {
+func offsetOf(m broker.Message) (recordOffset, bool) {
 	r, ok := m.ID.(*kgo.Record)
 	if !ok {
-		return 0, false
+		return recordOffset{}, false
 	}
-	return r.Offset, true
+	return recordOffset{partition: r.Partition, offset: r.Offset}, true
 }
 
 // readOnce joins a group for a few seconds and stops it, which is how a restart is
