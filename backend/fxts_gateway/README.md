@@ -126,7 +126,7 @@ podman compose up -d
 # trading's database and broker, in fxts_trading's checkout
 podman compose up -d postgres          # its Postgres, on 5433
 podman compose --profile kafka up -d   # the broker both services share
-go run ./cmd/server                    # applies trading's schema, including the gateway_* views
+go run ./cmd/tradingd                  # applies trading's schema, including the gateway_* views; stop it once they exist
 psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
   -f backend/fxts_trading/scripts/readonly-role.sql
 ```
