@@ -14,7 +14,7 @@ There was also a second question: the gateway has two roles (`user`, `admin`) an
 `fxts_trading` distinguishes `GATEWAY_USER` from `GATEWAY_ADMIN` on the wire, so the
 scope table could either encode the role difference or not. Trading already answers
 the question that matters there: only `RISK_ENGINE` may `FORCE_CLOSE`
-(`docs/adr/0011` in that repository), so an admin source buys no extra power beyond
+(`docs/adr/fxts_gateway/0011` in that repository), so an admin source buys no extra power beyond
 attribution.
 
 ## Decision
@@ -69,7 +69,7 @@ token the caller owns.
   default is refusal.
 - Revoking scopes from a live token still needs either a claim comparison or a deny
   list, which is the same unbuilt item as revoking a live access token after a
-  password change (`docs/TODO.md`). Scopes narrow what a token can do, not how long it
+  password change (`docs/fxts_gateway/TODO.md`). Scopes narrow what a token can do, not how long it
   lives.
 - The role is read twice, at login and at refresh, from the gateway's own `users` row.
   That is also where `source` comes from on the write path: `account_bindings` is
@@ -79,4 +79,4 @@ token the caller owns.
   with `500 internal_error` rather than publishing an unknown source, because trading
   would reject that anyway — after the order had been accepted into a topic.
 - Nothing in this repository answers any endpoint on an unknown scope: the scope set is
-  a closed table, and `docs/API.md` lists it.
+  a closed table, and `docs/fxts_gateway/API.md` lists it.

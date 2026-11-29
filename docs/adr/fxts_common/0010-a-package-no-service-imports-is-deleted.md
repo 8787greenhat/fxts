@@ -11,14 +11,14 @@ error envelope this family answers with. Its doc comments named `fxts_gateway`'s
 codes as the example of why the failures were sentinels rather than statuses, because the
 gateway's caller API was the consumer it was written for.
 
-None of the three migrations imported it:
+None of the three services imported it:
 
 - **`fxts_trading`** and **`fxts_risk`** serve no caller API. Their only listener is the
   operational port, which is `debug` — a server with fixed handlers and answers that are
-  not anyone's contract (`docs/adr/0006`). Neither decodes a request body.
+  not anyone's contract (`docs/adr/fxts_common/0006`). Neither decodes a request body.
 - **`fxts_gateway`** already had its own decoder in `internal/handler/respond.go`, and it
   kept it: the status, the code string and the message are this family's published HTTP
-  contract (`fxts_gateway/docs/API.md`), and that file is where the contract and its
+  contract (`docs/fxts_gateway/API.md`), and that file is where the contract and its
   implementation sit together.
 
 So the module was publishing 361 lines and 558 lines of tests that no service imports.
@@ -42,8 +42,8 @@ gateway already tests against its own contract.
   service imports is deleted rather than kept, shimmed, or marked experimental. A package
   comes back when a consumer exists, and the consumer is what makes its promises real.
 - **`membroker` stays, and it is the exception, named rather than left implied.** No
-  service imports it: the three repositories unit-test the seam against `broker.Job` and
-  `broker.Message` values plus a fake producer written in the repository under test
+  service imports it: the three services unit-test the seam against `broker.Job` and
+  `broker.Message` values plus a fake producer written in the service under test
   (`fxts_trading/internal/exec/engine_test.go`, `fxts_risk/internal/risk/engine_test.go`,
   `fxts_gateway/internal/stream/hub_test.go`), so an in-memory broker has no importer and
   is reached only from its own tests. What `httpx` and `membroker` have in common is the
@@ -54,7 +54,7 @@ gateway already tests against its own contract.
   match and what an importer count cannot measure. It is kept as the readable statement of
   the seam, not as surface anyone is expected to import.
 - **Old tags are unaffected.** `v0.5.0` and earlier are releases of what the module was at
-  those commits (`docs/adr/0001`), so `httpx` is still in them and nothing a repository
+  those commits (`docs/adr/fxts_common/0001`), so `httpx` is still in them and nothing a service
   pins changes shape.
 - **The module's only HTTP server stays `debug`.** It is a server with a lifecycle, but
   its routes are fixed here and its answers are the operator's question "is this process
@@ -74,12 +74,13 @@ gateway already tests against its own contract.
 - The module's package table gets shorter, and the table now says which packages a service
   imports and which one none of them do. That is the property to check at release time, not
   whether a package looks useful, and the check is a command rather than a recollection:
-  `grep -rh 'github.com/kurotail/fxts_common/' --include='*.go' fxts_trading fxts_risk
-  fxts_gateway | grep -o 'github.com/kurotail/fxts_common/[a-z/]*' | sort -u` lists the
+  `grep -rh 'github.com/kurotail/fxts/backend/fxts_common/' --include='*.go'
+  backend/fxts_trading backend/fxts_risk backend/fxts_gateway
+  | grep -o 'github.com/kurotail/fxts/backend/fxts_common/[a-z/]*' | sort -u` lists the
   packages the services import — twelve of the thirteen rows above, `membroker` being the
   one none of them import.
 - Deleting a package is breaking for a consumer outside this family. The module is the
-  family's module, and its three repositories are the consumers: none imports `httpx`,
+  family's module, and its three services are the consumers: none imports `httpx`,
   which is what made this deletion free rather than a negotiation.
 - A later service that wants a shared HTTP shell starts from the gateway's decoder, not
   from a resurrected `httpx`: the second consumer is what would justify extracting it,

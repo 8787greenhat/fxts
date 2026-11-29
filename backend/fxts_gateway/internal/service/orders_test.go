@@ -92,7 +92,7 @@ func TestSubmitPlacePublishesTheWireContract(t *testing.T) {
 
 // TestSubmitAnswersNothingAboutOutcome: the response is the order id and pending.
 // There is no command_id to hand back and no read-back, so nothing in the result
-// could claim trading accepted the command. See docs/adr/0003.
+// could claim trading accepted the command. See docs/adr/fxts_gateway/0003.
 func TestSubmitAnswersNothingAboutOutcome(t *testing.T) {
 	userID, accountID := uuid.New(), uuid.New()
 	orders, bindings, trading, _ := newOrderService()
@@ -124,7 +124,7 @@ func TestSubmitAnswersNothingAboutOutcome(t *testing.T) {
 
 // TestSubmitSourceFollowsTheLiveRole is the reason the source is not a claim: a
 // demotion recorded in this service's own database changes the next command's
-// attribution, and nothing the caller holds has to change. See docs/adr/0004.
+// attribution, and nothing the caller holds has to change. See docs/adr/fxts_gateway/0004.
 func TestSubmitSourceFollowsTheLiveRole(t *testing.T) {
 	for _, tc := range []struct {
 		role string
@@ -220,8 +220,8 @@ func TestSubmitPublishFailureIsTheOneErrorAClientCanActOn(t *testing.T) {
 
 // TestSubmitSpellsTheAPIsWordsForTheTopic: the handler hands down the API's own
 // vocabulary, and translating it into fxts_trading's is this service's job at the
-// seam (see docs/API.md). What comes back is the order id this service minted and the
-// status it answers for a command trading has not applied — see docs/adr/0003.
+// seam (see docs/fxts_gateway/API.md). What comes back is the order id this service minted and the
+// status it answers for a command trading has not applied — see docs/adr/fxts_gateway/0003.
 func TestSubmitSpellsTheAPIsWordsForTheTopic(t *testing.T) {
 	ctx := context.Background()
 

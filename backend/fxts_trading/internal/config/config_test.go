@@ -47,7 +47,7 @@ func TestLoadRequiresWhatItCannotGuess(t *testing.T) {
 			"MQ_KIND": "pulsar", "KAFKA_BROKERS": "", "PULSAR_URL": "",
 		}, "PULSAR_URL is not set"},
 		// Pulsar without its admin endpoint cannot answer whether fx.quotes exists,
-		// which is the question the startup gate has to ask (fxts_common/docs/adr/0009).
+		// which is the question the startup gate has to ask (docs/adr/fxts_common/0009).
 		{"pulsar without an admin url", map[string]string{
 			"MQ_KIND": "pulsar", "KAFKA_BROKERS": "", "PULSAR_URL": "pulsar://127.0.0.1:6650",
 		}, "PULSAR_ADMIN_URL is not set"},
@@ -155,7 +155,7 @@ func TestLoadWithoutMQNeedsNoBroker(t *testing.T) {
 
 // A MQ_KIND that is present and wrong is a mistake whoever reads it will act on, even
 // in a process that could not have used it: loadgen refuses one rather than ignoring
-// an environment it cannot honour (fxts_common/docs/adr/0002).
+// an environment it cannot honour (docs/adr/fxts_common/0002).
 func TestLoadWithoutMQStillRefusesAMistypedKind(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("MQ_KIND", "nats")

@@ -55,7 +55,7 @@ type tradingReader interface {
 // publisher is the message seam. broker.Producer implements it: a batch of
 // messages, sent once, with no retry here — a command is worth a round trip of its
 // own, and a failed publish is a decision this service re-makes on the next request
-// rather than one it silently repeats (fxts_common/docs/adr/0008).
+// rather than one it silently repeats (docs/adr/fxts_common/0008).
 type publisher interface {
 	Produce(ctx context.Context, msgs []broker.Message) error
 }

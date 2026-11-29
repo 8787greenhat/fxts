@@ -40,7 +40,7 @@ names no account has no connection to send it to.
 
 The edge calls `wire.ParseEvent` and `wire.ParseQuoteBatch`, then translates. Decoding
 and structural refusal are the contract's (`fxts_common/wire/events.go`,
-`fxts_common/docs/MESSAGES.md`); the frame types, the lowercasing into this API's
+`docs/fxts_common/MESSAGES.md`); the frame types, the lowercasing into this API's
 dialect, and the two stream-specific refusals stay in this file.
 
 - **`wire.IsTrade` decides which command types the trade stream forwards.** `CREATE_ACCOUNT`
@@ -52,11 +52,11 @@ dialect, and the two stream-specific refusals stay in this file.
   an account id, which reads as an account that exists.
 - **Money is rendered with `wire.Text`, at the contract's fixed scale**, from the exact
   decimal the parser produced. A frame's money is the contract's money rather than a
-  producer's text, which is what makes `docs/API.md`'s promise of a decimal string
+  producer's text, which is what makes `docs/fxts_gateway/API.md`'s promise of a decimal string
   true regardless of who wrote the message. Prices on the quote stream keep their
   passthrough — `wire.Quote.AskText` and `BidText` are the producer's own bytes, so a
   gateway does not forward its own rounding of a price it did not set.
-- **`docs/API.md` remains the caller-facing shape.** The contract's spellings
+- **`docs/fxts_gateway/API.md` remains the caller-facing shape.** The contract's spellings
   (`OK`, `PLACE_ORDER`, canonical uuids) are translated at this edge into `ok`,
   `place_order`, and this API's `side`, which is
   [ADR-0006](0006-field-rules-live-at-the-http-edge.md)'s rule with the same reasoning
@@ -99,7 +99,7 @@ Also:
   counted (`messages_refused_total`) and worded by the contract, so the two services
   that read `fx.quotes` say the same thing about the same message.
 - **Symbol and price rules are the contract's**, so a symbol the gateway accepts and
-  trading refuses is no longer possible (`fxts_common/docs/adr/0004`). `DistinctBatch`
+  trading refuses is no longer possible (`docs/adr/fxts_common/0004`). `DistinctBatch`
   stays here: the contract deliberately does not dedupe a batch, because a risk engine
   reading a repeated symbol wants to see the repetition.
 - **On the publishing side, the envelope now carries `"schema_version": 1`** where it
@@ -117,4 +117,4 @@ Also:
   whatever the operator typed.
 - **The frame vocabulary is unchanged**: `trade_event`, `quote_batch`,
   `quote_snapshot`, `status`, and the field names within them. A caller written against
-  `docs/API.md` needs no change.
+  `docs/fxts_gateway/API.md` needs no change.

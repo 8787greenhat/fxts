@@ -18,7 +18,7 @@ import (
 // Orders places and closes orders on behalf of a user, and reads what
 // fxts_trading has recorded. Ownership is decided here — trading's rows carry no
 // identity — and every write is a command on a topic rather than a database
-// write. See docs/adr/0002 and docs/adr/0003.
+// write. See docs/adr/fxts_gateway/0002 and docs/adr/fxts_gateway/0003.
 //
 // Rate limiting is not one of its concerns: the handler refuses an over-limit
 // request before it calls Submit, so a command that arrives here is one that has
@@ -138,7 +138,7 @@ func (s *Orders) List(ctx context.Context, userID uuid.UUID, filter OrderFilter)
 
 // Submit publishes one order command. It answers as soon as the broker acks: no
 // read-back, because the command is idempotent by its own ids and the outcome is
-// trading's to record. The status is "pending" for that reason — see docs/adr/0003.
+// trading's to record. The status is "pending" for that reason — see docs/adr/fxts_gateway/0003.
 //
 // Which fields the body had to carry, and what action it named, is decided at the
 // edge before this is called (see internal/handler/validate.go). The caller's rate

@@ -2,13 +2,13 @@
 // open positions from fx.quotes, and publishes FORCE_CLOSE to fx.orders for
 // accounts at or below the stop-out level.
 //
-// Startup is a gate (docs/adr/0005). The broker must be reachable, the three topics
+// Startup is a gate (docs/adr/fxts_risk/0005). The broker must be reachable, the three topics
 // must already exist, the database must answer, the role must have its grants, and
 // the first snapshot must load. Each of those is a thing this process cannot do
 // without, so failing one exits with a message an operator can act on rather than
 // starting a process that looks healthy while watching nothing. What changed since
 // that decision is that there is also a readiness signal: /readyz answers once the
-// gate has been passed and this process is watching the book (docs/adr/0008), which
+// gate has been passed and this process is watching the book (docs/adr/fxts_risk/0008), which
 // reports the fact the gate enforces rather than weakening it.
 package main
 
@@ -39,7 +39,7 @@ import (
 )
 
 // views are the read contract this service is granted: trading's two gateway
-// views, and nothing else. See fxts_trading's scripts/readonly-role.sql.
+// views, and nothing else. See backend/fxts_trading/scripts/readonly-role.sql.
 var views = []string{"gateway_accounts", "gateway_orders"}
 
 // tradeQueueMax bounds the inbound event queue. A dropped event is a balance that
@@ -84,7 +84,7 @@ func (c *consumers) lag() map[string]int64 {
 }
 
 // brokerGate refuses to start without a broker that answers and three topics that
-// already exist (docs/adr/0005). Each transport asks in its own way, and neither
+// already exist (docs/adr/fxts_risk/0005). Each transport asks in its own way, and neither
 // conjures a topic nobody created. What it returns is the set the producers and
 // consumers are built with, so nothing in this process can touch a name that was
 // not checked here.
@@ -295,7 +295,7 @@ func run() error {
 	// Ready is set once everything this process needs is running: the gate has
 	// verified the topics, the view holds the first snapshot, and the consumers and
 	// the loop have been started. /healthz answers for a process that is running;
-	// this says the process is watching the book (docs/adr/0008).
+	// this says the process is watching the book (docs/adr/fxts_risk/0008).
 	debug.SetReady(true)
 
 	err = g.Wait()

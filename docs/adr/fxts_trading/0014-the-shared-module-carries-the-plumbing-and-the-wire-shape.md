@@ -18,7 +18,7 @@ differently in two binaries. Nothing was wrong in isolation; the three of them d
 
 ## Decision
 
-`github.com/kurotail/fxts_common` is a dependency of this module, pinned at a tag, and
+`github.com/kurotail/fxts/backend/fxts_common` is a dependency of this module, pinned at a tag, and
 the packages it owns are deleted here rather than wrapped:
 
 | Gone from this repo       | Now                                        |
@@ -45,12 +45,12 @@ instead of the service's.
 
 ## Consequences
 
-- `go.mod` requires `github.com/kurotail/fxts_common` at a tag, so a fresh clone builds
+- `go.mod` requires `github.com/kurotail/fxts/backend/fxts_common` at a tag, so a fresh clone builds
   without a workspace file. franz-go and pulsar-client-go became indirect: this repo no
   longer imports them, only `broker/kafka` and `broker/pulsar` do.
 - Both this module and `fxts_common` are `go 1.27.3` on the patched toolchain, where a
   bare `import "uuid"` is the standard library. A stock `golang:1.27` image cannot build
-  either (`fxts_common/docs/adr/0001`), so a Dockerfile has to use the patched toolchain
+  either (`docs/adr/fxts_common/0001`), so a Dockerfile has to use the patched toolchain
   or none.
 - `uuid.UUID` is the id type everywhere, including in `internal/repo`, which converts to
   `pgtype.UUID` at the driver boundary through `pguuid`.
@@ -60,8 +60,8 @@ instead of the service's.
   `fx.trades` require that `wire` deliberately does not know about.
 - Behaviour the move changed on purpose is recorded separately, because a migration that
   silently changes what operators see is the failure this whole change is meant to
-  avoid: `docs/adr/0015` (metric names), `docs/adr/0016` (`/healthz`, `/readyz`,
-  `DEBUG_PORT`), `docs/adr/0017` (the broker gate and `PULSAR_ADMIN_URL`).
+  avoid: `docs/adr/fxts_trading/0015` (metric names), `docs/adr/fxts_trading/0016` (`/healthz`, `/readyz`,
+  `DEBUG_PORT`), `docs/adr/fxts_trading/0017` (the broker gate and `PULSAR_ADMIN_URL`).
 - `fxts_common`'s tests are the tests for the deleted code, so a shared-package change
   lands here as a dependency bump rather than as a local patch. That is the price of
   not forking, and it is cheaper than three caches with three staleness rules.

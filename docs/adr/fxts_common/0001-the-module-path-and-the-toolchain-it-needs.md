@@ -74,6 +74,29 @@ published tag does not carry, and no tag is ever moved or reused:
 
 The package list above is the list as decided, not as it stays. `httpx` has since been
 deleted — a package none of the three services imports, in a module that ships no HTTP
-surface for a caller API (`docs/adr/0010`). The rest of the list is unchanged, and the
+surface for a caller API (`docs/adr/fxts_common/0010`). The rest of the list is unchanged, and the
 tags before the deletion still carry `httpx` because a tag is a release of what the module
 was at that commit.
+
+## Amendment (2026-11-28)
+
+The three repositories and this module are now one repository: `backend/fxts_trading`,
+`backend/fxts_risk`, `backend/fxts_gateway`, `backend/fxts_common`. Two things the Decision
+above states change with the layout; the reasons underneath them do not.
+
+- **The module path gained the directory it lives in**: `github.com/kurotail/fxts/backend/fxts_common`.
+  A module in a subdirectory of a repository is fetched at that subdirectory's path, so the
+  path now says where the module is. It is still public, and still needs no `GOPRIVATE` and
+  no `insteadOf`: `go mod download github.com/kurotail/fxts/backend/fxts_common@v0.1.0`
+  resolves from the proxy in a directory with no git configuration of its own.
+- **Tags carry the same prefix** — `backend/fxts_common/v0.1.0`, which is how Go names a tag
+  for a module in a subdirectory. The version after the slash is unchanged, so the release
+  rule above is unchanged: advance when a service needs something the published tag does not
+  carry, never move or reuse a tag. All three services require `v0.1.0`, and that is the tag
+  the proxy serves.
+- **The `go.work` at the repository root is what makes a local edit visible**, and it stays
+  git-ignored (`.gitignore`). Without it a service builds against the tag its `go.mod` pins —
+  the published copy, not the working tree next door. The consequence above about deleting it
+  once every repository pins a tag no longer describes the workspace: the services pin tags
+  and the file remains, because what it is for now is that a change to the shared module is
+  testable against all three services before it is tagged.

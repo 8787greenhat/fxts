@@ -3,12 +3,12 @@
 -- Idempotent by design: every statement is IF NOT EXISTS, so booting against a
 -- fresh database and booting against a populated one run the same SQL. There is
 -- no migration tool here on purpose — the service owns exactly these three tables
--- and nothing else. See docs/adr/0006-schema-is-idempotent-startup-sql.md.
+-- and nothing else. See docs/adr/fxts_trading/0007-schema-is-idempotent-startup-sql.md.
 --
 -- Timestamps are bigint Unix nanoseconds, not timestamptz. They come from the
 -- command envelope and must compare exactly with the timestamps on the wire; a
 -- timestamptz round trip would normalize them. The gateway uses timestamptz for
--- its own tables, which is a deliberate divergence, recorded in docs/DATABASE.md.
+-- its own tables, which is a deliberate divergence, recorded in docs/fxts_trading/DATABASE.md.
 --
 -- Money is numeric(38,10): exact decimal, 10 fixed decimals, no float anywhere.
 
@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS closes_account_id ON closes (account_id);
 -- Brings a database created before the GATEWAY_* vocabulary up to the CHECK
 -- above. An inline CHECK gets the name <table>_<column>_check, which is what
 -- lets this pair be idempotent: drop if present, then add. Keep the value list
--- in step with model.KnownSources.
+-- in step with wire.KnownSources.
 ALTER TABLE closes DROP CONSTRAINT IF EXISTS closes_source_check;
 ALTER TABLE closes ADD CONSTRAINT closes_source_check
     CHECK (source IN ('USER', 'GATEWAY_USER', 'GATEWAY_ADMIN', 'ACCOUNTCTL', 'RISK_ENGINE'));
@@ -89,7 +89,7 @@ ALTER TABLE closes ADD CONSTRAINT closes_source_check
 -- sees nothing else. Money state keyed by account_id, and no identity column —
 -- the gateway owns the user↔account binding, so handing it user_id would be a
 -- second copy of a fact it already decides. See
--- docs/adr/0012-the-gateway-reads-through-views-as-a-readonly-role.md and
+-- docs/adr/fxts_trading/0012-the-gateway-reads-through-views-as-a-readonly-role.md and
 -- scripts/readonly-role.sql.
 --
 -- security_invoker = false is not optional on PostgreSQL 17, where views default

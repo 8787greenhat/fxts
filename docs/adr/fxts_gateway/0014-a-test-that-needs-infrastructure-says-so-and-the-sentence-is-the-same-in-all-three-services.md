@@ -3,7 +3,7 @@
 Status: accepted. Changes the command that runs this repository's database tests. It
 continues [ADR-0009](0009-the-shared-module-owns-the-transport-the-contract-and-the-operational-core.md);
 the rule it adopts is `fxts_common/itest`, and the commands it is part of are
-`README.md`'s gate.
+`fxts_gateway/README.md`'s gate.
 
 ## Context
 
@@ -15,7 +15,7 @@ command mean two different things depending on someone's environment, and it mea
 test suite that writes rows and applies schema is reachable by accident.
 
 There was also no single sentence for the question "did this change pass the gate?".
-`README.md` listed commands, `docs/DEPLOY.md` listed others, and `fxts_trading` and
+`fxts_gateway/README.md` listed commands, `docs/fxts_gateway/DEPLOY.md` listed others, and `fxts_trading` and
 `fxts_risk` each used their own skip condition. The family has one deployment command
 and three repositories; the gate has to be one list per repository rather than three
 dialects of it.
@@ -54,7 +54,7 @@ func TestDatabase(t *testing.T) {
   `fxts_trading`'s gate, where the broker tests do need one.
 - **The gate is commands, not a CI file.** `gofmt -l .`, `go vet ./...`,
   `go test -race -count=2 ./...` for the ordinary case, plus
-  `INTEGRATION=1 go test ./...` once the compose stack is up. `README.md` is where that
+  `INTEGRATION=1 go test ./...` once the compose stack is up. `fxts_gateway/README.md` is where that
   list lives, in the same shape the other two repositories write it.
 
 ## Consequences
@@ -64,7 +64,7 @@ func TestDatabase(t *testing.T) {
   [ADR-0009](0009-the-shared-module-owns-the-transport-the-contract-and-the-operational-core.md)
   exists to keep.
 - The documented way to run the database tests changed: setting `DATABASE_URL` alone is
-  no longer enough, and `README.md` and `docs/DEPLOY.md` say `INTEGRATION=1` too. A
+  no longer enough, and `fxts_gateway/README.md` and `docs/fxts_gateway/DEPLOY.md` say `INTEGRATION=1` too. A
   script or muscle memory that exported only the URL now reports skips rather than
   passing tests, which is the honest answer.
 - A skipped test still names what it needs, so `go test -v ./internal/repo/` says
@@ -73,7 +73,7 @@ func TestDatabase(t *testing.T) {
 - The view tests are the only ones that exercise the read-only role, so a change to
   `fxts_trading`'s `scripts/readonly-role.sql` or its `gateway_*` views is only caught
   here when `INTEGRATION=1` is run against trading's database as that role — which is
-  what `docs/DEPLOY.md` sets up on port `5433`.
+  what `docs/fxts_gateway/DEPLOY.md` sets up on port `5433`.
 - Broker behaviour is not this repository's to test. A transport change lands in
   `fxts_common`, runs its integration suite there, and reaches this service as a tag
   bump — a deployment where a transport bug was caught in the library rather than in a

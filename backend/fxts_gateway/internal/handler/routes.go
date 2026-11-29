@@ -3,14 +3,14 @@ package handler
 import "net/http"
 
 // Routes registers every endpoint, with no path prefix. Rate limiting for
-// POST /auth/login and POST /users is delegated to nginx — see docs/TODO.md;
+// POST /auth/login and POST /users is delegated to nginx — see docs/fxts_gateway/TODO.md;
 // POST /orders is limited in-process, per user, by the handler itself before it
 // calls internal/service, because a runaway client there publishes commands another
 // service executes rather than merely querying.
 //
 // The two /ws/ paths are registered as GET: an upgrade is a GET, and the handlers
 // refuse one that does not actually carry Upgrade: websocket. nginx needs its own
-// location for them — see docs/PRODUCTION.md — because a proxy timeout shorter than
+// location for them — see docs/fxts_gateway/PRODUCTION.md — because a proxy timeout shorter than
 // the ping interval cuts a stream that has nothing to say.
 func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler, ws *WSHandler) *http.ServeMux {
 	mux := http.NewServeMux()

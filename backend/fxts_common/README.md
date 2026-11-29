@@ -9,21 +9,21 @@ service keeps its own `main()` and its own wiring, and imports the parts it
 uses. A service that could not be deleted without touching this module has been
 wired wrong.
 
-The reason it exists is that the three repositories had written the same
-plumbing three times and each version had quietly drifted: two spellings of one
-money field, three definitions of a broker seam, `/healthz` meaning "ready" in
-one service and "alive" in another. Drift between services is not a style
-problem here — it is what makes a command one service sent and another service
-did not believe it sent.
+The reason it exists is that the three services had written the same plumbing
+three times and each version had quietly drifted: two spellings of one money
+field, three definitions of a broker seam, `/healthz` meaning "ready" in one
+service and "alive" in another. Drift between services is not a style problem
+here — it is what makes a command one service sent and another service did not
+believe it sent.
 
 ## Packages
 
 Every package below but `membroker` is imported by at least one of the three
 services. `membroker` has no importer: each service's unit tests drive the seam
-with `broker.Job` and a fake producer written in that repository, so an
-in-memory broker is used there only by its own tests. A package that stops being
-imported is deleted rather than kept (`docs/adr/0010`), so keeping this one is a
-decision that ADR names rather than leaving implied.
+with `broker.Job` and a fake producer written in that service's own tests, so an
+in-memory broker is used only by this module's tests. A package that stops being
+imported is deleted rather than kept (`docs/adr/fxts_common/0010`), so keeping
+this one is a decision that ADR names rather than leaving implied.
 
 | Package | What it owns |
 |---|---|
@@ -31,7 +31,7 @@ decision that ADR names rather than leaving implied.
 | `broker` | The transport seam: `Producer`, `Consumer`, `Job`, `Handler`, `Message`, and the `Topics` set a gate confirmed exists. |
 | `broker/kafka` | The franz-go adapter: batch-shaped jobs, offset commits, consumer groups, lag. |
 | `broker/pulsar` | The pulsar-client-go adapter: shared and key-shared subscriptions, nacks, backlog, admin API. |
-| `membroker` | An in-memory implementation of the seam: the seam's promises — topic verification, partition routing, commit, lag — written down where no broker is needed. No service imports it (`docs/adr/0010`). |
+| `membroker` | An in-memory implementation of the seam: the seam's promises — topic verification, partition routing, commit, lag — written down where no broker is needed. No service imports it (`docs/adr/fxts_common/0010`). |
 | `config` | `Platform`: the environment every service reads — broker kind and endpoints, instance id, debug port. Each service keeps its own domain settings in its own `internal/config`. |
 | `env` | Reading the environment: defaulted values, required values, and a value that is present and wrong. |
 | `logger` | The process-wide structured logger, one line per record, silent under `go test`. |
@@ -41,16 +41,22 @@ decision that ADR names rather than leaving implied.
 | `pguuid` | `uuid.UUID` ⇄ `pgtype.UUID`, including NULL both ways. |
 | `itest` | The gate and the endpoints an integration test needs (`INTEGRATION=1`, `-tags integration`). |
 
-`docs/MESSAGES.md` is the human-readable wire contract and the source of truth
-for what is on the wire; `wire` is what enforces it. `GLOSSARY.md` is the shared
-vocabulary. `docs/adr/` holds the decisions that span repositories — a decision
-that belongs to one service stays in that service's `docs/adr/`.
+`docs/fxts_common/MESSAGES.md` is the human-readable wire contract and the source of truth
+for what is on the wire; `wire` is what enforces it. `GLOSSARY.md` at the repository root is
+the shared vocabulary. Documentation lives in one tree at the root: `docs/<service>/` holds
+the prose, `docs/adr/<service>/` holds the decisions, and a decision about this module is
+written in `docs/adr/fxts_common/` rather than copied into a service's ADR tree.
 
 ## Using it
 
 ```bash
-go get github.com/kurotail/fxts_common@latest   # the newest tag; a service pins the tag it migrated on
+go get github.com/kurotail/fxts/backend/fxts_common@latest   # newest path-scoped tag; a service pins the tag it migrated on
 ```
+
+A gitignored `go.work` at the repository root resolves the module to
+`backend/fxts_common`, so a service here builds against the working tree. Without that
+file a service builds against the tag its `go.mod` pins, fetched from the proxy — which is
+what the command above does, and what any build outside this repository does.
 
 A service composes the parts it needs in its own `main`:
 
@@ -75,7 +81,7 @@ business logic lives below the seam.
 Every file here imports the standard library's `uuid` package as a bare
 `import "uuid"`, which only resolves on the **patched** Go toolchain this family
 builds on (`go 1.27.3`). A stock `golang:1.27` image cannot compile any of these
-repositories, and neither can a toolchain that resolves `uuid` to an external
+four modules, and neither can a toolchain that resolves `uuid` to an external
 module. `uuid.UUID` is the shared id type everywhere: no alias, no wrapper, and
 `pguuid` handles the Postgres side.
 
@@ -105,7 +111,7 @@ add the `go.sum` entries they need.
 - **Retry, backoff, and error classification.** A failed publish is reported and
   the decision is re-made on the service's next pass; a database error that is
   worth retrying is worth retrying with the service's own budget and jitter
-  (`docs/adr/0008`).
+  (`docs/adr/fxts_common/0008`).
 - **Business rules.** The trading engine, the stop-out rule, the gateway's
   streams and account API, and the dead-letter queue all live above the seam.
 - **Infrastructure files.** No `compose.yaml`, no `.env.example`, no scripts.
@@ -118,22 +124,24 @@ add the `go.sum` entries they need.
   error envelope: the one service that serves a caller owns that edge, because
   the refusal codes and messages there are its contract. The operational port is
   the exception — `debug` serves it, and its answers are a family decision rather
-  than a service's contract (`docs/adr/0006`, `docs/adr/0010`).
+  than a service's contract (`docs/adr/fxts_common/0006`, `docs/adr/fxts_common/0010`).
 
 ## Releasing
 
 Tags are the only release mechanism, and they are pushed before anything depends
 on them. A tag is never moved or reused; it is bumped whenever a migration needs
 something the published tag does not carry, so the number says nothing about which
-service it was for. A repository pins the newest tag at the time it migrates —
-three repositories on three different tags is normal, and none of them builds
-against a moving commit. Once all three pin a tag, the workspace file goes away and
-each repository builds from a fresh clone with no infrastructure and no `.env`
-present — and runs once infrastructure is set.
+service it was for. A service pins the newest tag at the time it migrates —
+three services on three different tags is normal, and none of them builds
+against a moving commit. The tags in this repository are path-scoped
+(`backend/fxts_common/v0.1.0`), and the three services require `v0.1.0`, which is the tag
+the proxy serves. The gitignored `go.work` stays: it is what makes an edit here visible to
+all three services before it is tagged, and no service's build depends on it.
 
 A migration that changes observable behavior on a published API is recorded as
-an ADR in the repository whose behavior changed, not here.
+an ADR in that service's own tree — `docs/adr/fxts_trading/`,
+`docs/adr/fxts_risk/` or `docs/adr/fxts_gateway/` — not here.
 
 A tag may also remove something. A package no service imports is deleted rather
 than left published, so the tags after it no longer carry it and the tags before
-it keep exactly what they had (`docs/adr/0010`).
+it keep exactly what they had (`docs/adr/fxts_common/0010`).

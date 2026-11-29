@@ -20,7 +20,7 @@ const accountColumns = `account_id, user_id, alias, created_at, updated_at`
 // Bindings is the account_bindings table: who owns which trading account, and
 // what they call it. fxts_trading's rows are not here — this table only decides
 // ownership, which is why it can be written without coordinating with the other
-// database. See docs/adr/0002.
+// database. See docs/adr/fxts_gateway/0002.
 type Bindings struct {
 	pool *pgxpool.Pool
 }
@@ -91,7 +91,7 @@ func (b *Bindings) ListByUser(ctx context.Context, userID uuid.UUID) ([]model.Ac
 // Owner answers who owns an account id, with the user's role and status joined in.
 // Both come from this database's live row, not from the caller's token: a demotion
 // or a suspension changes what a command says about itself immediately. That is
-// what makes the source claim worth recording. See docs/adr/0004.
+// what makes the source claim worth recording. See docs/adr/fxts_gateway/0004.
 type AccountOwner struct {
 	UserID uuid.UUID
 	Alias  string

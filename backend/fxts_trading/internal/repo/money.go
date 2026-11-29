@@ -12,7 +12,7 @@ import (
 // Postgres' numeric(38,10) is where this service's money is stored, and these two
 // functions are the only way a value crosses that boundary. They live here rather
 // than in the shared module's contract because the column is this service's schema:
-// the wire says a money value is an exact decimal text (fxts_common/docs/adr/0005),
+// the wire says a money value is an exact decimal text (docs/adr/fxts_common/0005),
 // and only the repository has to turn that decimal into numeric's coefficient and
 // exponent.
 

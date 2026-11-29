@@ -19,7 +19,7 @@ shape, two different meanings, and only one of them named for its service.
 ## Decision
 
 Every name this service publishes is `fxts_trading_<metric>`, built through
-`metrics.Name("trading", …)` from `fxts_common/metrics` (`fxts_common/docs/adr/0007`),
+`metrics.Name("trading", …)` from `fxts_common/metrics` (`docs/adr/fxts_common/0007`),
 over a registry from the same package. The seventeen names are:
 
 | Before                            | After                       |
@@ -56,8 +56,8 @@ environment, so a process cannot rename itself out of its own dashboards.
   they are changed where they live.
 - The counter names are now a rule rather than a habit: `metrics.Name` is the only way to
   build one, so a metric added here cannot forget the prefix.
-- `scripts/measure.sh`, `docs/DEPLOYING.md` and `docs/MEASUREMENT.md` use the new names.
-  The recorded runs in `docs/MEASUREMENT.md` were measured before the rename; their
+- `scripts/measure.sh`, `docs/fxts_trading/DEPLOY.md` and `docs/fxts_trading/MEASUREMENT.md` use the new names.
+  The recorded runs in `docs/fxts_trading/MEASUREMENT.md` were measured before the rename; their
   numbers are unchanged and the file says so, because a raw snapshot in `$OUTDIR` still
   carries the old spelling.
 - `fxts_quote_symbols` keeps its name and its meaning — it is the number of symbols this

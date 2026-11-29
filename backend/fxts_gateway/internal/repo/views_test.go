@@ -237,7 +237,7 @@ func TestAccountBindings(t *testing.T) {
 		t.Errorf("the binding disappeared with the refused Delete: %v", err)
 	}
 
-	// There is no unbind path yet — docs/TODO.md parks it — so this is how the
+	// There is no unbind path yet — docs/fxts_gateway/TODO.md parks it — so this is how the
 	// row goes away, and only then does the user become deletable.
 	if _, err := p.db.Pool.Exec(ctx, `DELETE FROM account_bindings WHERE user_id = $1`, pguuid.To(stranger.ID)); err != nil {
 		t.Fatalf("drop the second user's bindings: %v", err)

@@ -1,8 +1,8 @@
 # Architecture
 
-How the pieces fit, and why they are shaped that way. `GLOSSARY.md` is the vocabulary,
-`docs/adr/` is the reasoning behind the decisions that could have gone otherwise, and
-`fxts_common/docs/MESSAGES.md` is the wire contract this service reads rather than
+How the pieces fit, and why they are shaped that way. `GLOSSARY.md` at the repository root is the vocabulary,
+`docs/adr/fxts_risk/` is the reasoning behind the decisions that could have gone otherwise, and
+`docs/fxts_common/MESSAGES.md` is the wire contract this service reads rather than
 redefines.
 
 ## The shape
@@ -20,7 +20,7 @@ redefines.
 ```
 
 One goroutine owns the account view, and that goroutine is the decision loop
-(`docs/adr/0001`). Every input arrives through a channel — quote batches, event
+(`docs/adr/fxts_risk/0001`). Every input arrives through a channel — quote batches, event
 batches, snapshot results, a tick — so there is no lock around the view and no
 possibility of a decision made against a half-applied batch. A wrong `FORCE_CLOSE`
 cannot be un-said, so the model that removes the possibility is worth more than the
@@ -53,7 +53,7 @@ the accounts that came through it.
 ## Money
 
 Everything is `shopspring/decimal`, and nothing is ever a float
-(`fxts_trading`'s `docs/adr/0006`): the comparison that ends a position's life must
+(`docs/adr/fxts_common/0005`): the comparison that ends a position's life must
 not depend on binary rounding. Division is `DivRound(used, 10)`, the precision the
 money columns store, because an exact quotient of two decimals can be non-terminating
 and a Level that cannot divide would otherwise be a Level nobody can compare.
@@ -101,7 +101,7 @@ ten thousand findings.
 ## Prices
 
 `fx.quotes` is broadcast, so this service consumes it in its own per-instance group and
-every instance sees every price (`docs/adr/0004`). The cache is copy-on-write, so the
+every instance sees every price (`docs/adr/fxts_risk/0004`). The cache is copy-on-write, so the
 evaluation loop reads it without a lock while the consumer writes it.
 
 Three rules, all copied from trading's quote handling so both services agree about what
@@ -121,11 +121,14 @@ a usable price is:
 
 The quote queue is bounded and drops the oldest entry when full, because a superseded
 price is worthless and the quote path must never block. The event queue is bounded too
-but blocks, because a dropped event is a balance that never moved; backpressure there
-shows up as consumer lag, which is what `fxts_risk_consumer_lag` exists to show. On
+but blocks, because a dropped event is a balance that never moved: it is 256, a constant
+rather than a knob, and the transport's own bound is set to the same number so the
+pressure lands on the broker — as Kafka poll backpressure, as Pulsar receiver-queue flow
+control — rather than in memory. Backpressure there shows up as consumer lag, which is
+what `fxts_risk_consumer_lag` exists to show. On
 Pulsar the same bound is the consumer's receiver queue, so the messages that cannot be
 read stay on the broker and the metric reads the subscription's backlog from the admin
-API — one meaning for the metric on both transports (docs/adr/0006).
+API — one meaning for the metric on both transports (docs/adr/fxts_risk/0006).
 
 ## The close plan
 
@@ -144,13 +147,14 @@ Claims are per `order_id`, and one order can only ever be closed once:
 | TTL passed | the **same** `close_id` is tried again, with a fresh `command_id` and a fresh timestamp |
 | `CLOSE_MAX_ATTEMPTS` reached | the claim goes cold for one more TTL, then is released so a fresh `close_id` asks again |
 | Retriable refusal (`QUOTE_STALE`, `NO_QUOTE`, `INTERNAL`, `STALE_COMMAND`, `FUTURE_TIMESTAMP`) | the claim stays and its cooldown clears, so the next pass retries promptly |
-| Permanent refusal (`VALIDATION`, `ORDER_NOT_OPEN`, `ACCOUNT_NOT_FOUND`, `ORDER_CONFLICT`) | the position leaves the view — trading knows something about that order this process does not |
+| Permanent refusal (`ORDER_NOT_OPEN`, `ORDER_CONFLICT`, `ACCOUNT_NOT_FOUND`, `ACCOUNT_DELETED`) | the position leaves the view — trading knows something about that order this process does not |
+| `VALIDATION` or `UNKNOWN_COMMAND` against this engine's own envelope, or a refusal carrying no code at all | the claim is held for one more TTL and marked exhausted: the same `close_id` would only earn the same answer, and dropping the position would leave the account unwatched |
 
 `close_id` is what trading deduplicates on, so it survives a retry; `command_id` is what
 it ages against `CMD_MAX_AGE`, so a fresh one per attempt is what stops a retry being
 refused `STALE_COMMAND` before it is considered. `user_id` is the zero UUID: trading
 requires the field to parse as a UUID and records nothing from it, because this service
-has no idea who owns an account (`docs/adr/0002`). The message also carries a `source`
+has no idea who owns an account (`docs/adr/fxts_risk/0002`). The message also carries a `source`
 header so a consumer of `fx.orders` can filter this service's commands without decoding
 the payload.
 
@@ -172,15 +176,15 @@ every close refused while nothing else on this dashboard looks broken.
   reconcile replaces everything. A snapshot failure *at startup* is fatal, though —
   a service that started with an empty view would decide nothing while its `/metrics`
   looked fine.
-- **Startup is a gate** (`docs/adr/0005`): broker reachable, three topics existing,
+- **Startup is a gate** (`docs/adr/fxts_risk/0005`): broker reachable, three topics existing,
   database answering, grants present, first snapshot loaded. On Pulsar the topics are
   asked of the admin API rather than found by subscribing, because a subscribe or a send
-  would create the topic it is checking for (`docs/adr/0009`). What the gate confirmed
+  would create the topic it is checking for (`docs/adr/fxts_risk/0009`). What the gate confirmed
   becomes the topic set every producer and consumer in the process is built with, so a
   name nobody created is refused locally rather than offered to a broker that would
   invent one. What the gate refused to start without is also reported: `/healthz` answers
   `ok` whenever the process is running, and `/readyz` answers `ok` once that gate has
-  been passed and the book is being watched (`docs/adr/0008`).
+  been passed and the book is being watched (`docs/adr/fxts_risk/0008`).
 - **Shutdown stops emitting first.** A SIGTERM stops queueing closes before it stops the
   loop, so a process never liquidates accounts on its way out; a signal is an expected
   ending and exits zero, while a consumer or the debug server giving up exits non-zero.
@@ -211,33 +215,67 @@ process and trading. A breach is written once with its numbers rather than once 
 because an account below the level is a state and repeating it buries the number an
 operator came to read.
 
+## What it reports
+
+Seventeen names, all `fxts_risk_`, on the family's one registry
+(`docs/adr/fxts_common/0007`). A pass writes the gauges about itself; a 5s timer refreshes
+the ones no pass knows — cache size and age, queue depth, pending closes, the size of the
+view, consumer lag — so a quiet feed still shows up rather than reading as a stopped process.
+
+| Metric | What it answers |
+| ------ | ------------- |
+| `fxts_risk_accounts_cached` | accounts in the view |
+| `fxts_risk_accounts_evaluated` | accounts decided on the last pass |
+| `fxts_risk_accounts_unpriced` | accounts held but not decided, for want of a fresh price |
+| `fxts_risk_accounts_below_threshold` | accounts at or below `STOPOUT_LEVEL` on the last pass |
+| `fxts_risk_quote_symbols` | symbols with a quote held, fresh or not |
+| `fxts_risk_quote_age_seconds` | age of the oldest quote held — it climbs before any account becomes `Unpriced` |
+| `fxts_risk_queue_depth` | quote batches waiting for a pass |
+| `fxts_risk_consumer_lag` (`topic`) | records behind the high watermark |
+| `fxts_risk_close_pending` | closes asked for and not yet answered |
+| `fxts_risk_close_published_total` | FORCE_CLOSE commands published |
+| `fxts_risk_close_refusals_total` (`code`) | refusals from trading, by `error_code` |
+| `fxts_risk_close_clock_faults_total` | the subset of those that mean a clock disagrees |
+| `fxts_risk_close_attempts_exhausted_total` | claims that used their attempts and will be re-decided under a fresh `close_id` |
+| `fxts_risk_state_drift_total` | accounts whose quota did not match balance minus used margin at a reconcile |
+| `fxts_risk_sync_failures_total` | reconcile reads that failed, leaving the view held from the last one |
+| `fxts_risk_decode_failures_total` | messages the contract refused, skipped rather than applied |
+| `fxts_risk_evaluate_duration_seconds` | one pass, including the publish it produces |
+
+Three of them exist for the ways this service fails quietly, and each looks like a calm
+market from outside: `accounts_unpriced` (a book nobody is pricing), `close_pending` held
+flat with refusals at zero (trading is not answering), and a lagging `fx.trades` consumer
+(ceases to hear about closes while the view keeps deciding from what it last knew). They
+are gauges with help text rather than log lines so that an alert can read them
+(`docs/adr/fxts_risk/0008` keeps them out of `/readyz` for the same reason).
+
 ## What this service shares, and what it keeps
 
-`github.com/kurotail/fxts_common` carries the plumbing three services had each written
+`github.com/kurotail/fxts/backend/fxts_common` carries the plumbing three services had each written
 once, and it is imported rather than forked: `wire` for the message contract, `broker`
 with its `kafka` and `pulsar` implementations for the transport seam, `quote` for the
 price snapshot, `logger`, `debug` for `/healthz`, `/readyz`, `/metrics` and
 `/debug/pprof`, and `config` and `env` for the platform part of the environment
-(`docs/adr/0007`).
+(`docs/adr/fxts_risk/0007`).
 
 What is shared is plumbing and contracts, never a framework: this process has its own
 `main`, nothing registers with anything, and there is no compose file, no `.env.example`
 and no script in the shared module — this service runs against trading's stack, which is
-described in `README.md`.
+described in `fxts_risk/README.md`.
 
 Importing the parser is what mattered more than importing the seam. Two parsers that
 disagree about what a valid quote or a valid event is means this service prices something
 trading would refuse, so the parsing rules are now literally the same code — including
 the refusal of the original spec's `qoutes` spelling, which no decoder in this family
 accepts any more. What a refused batch costs this service is a metric and a warning line,
-not a dead-letter entry (`docs/adr/0010`).
+not a dead-letter entry (`docs/adr/fxts_risk/0010`).
 
 Three things are deliberately kept here rather than shared:
 
 - **The freshness rule.** The shared cache answers "what is the newest price I hold, and
   how old is the stalest"; whether that is fresh enough to liquidate an account with is
   this service's question, so `QUOTE_MAX_AGE` and the `tooOld` comparison are local and
-  the cache takes only the clock-skew limit as a parameter (`docs/adr/0007`).
+  the cache takes only the clock-skew limit as a parameter (`docs/adr/fxts_risk/0007`).
 - **The stop-out vocabulary.** Margin Level, Equity, Used Margin, Unpriced and the close
   claim exist nowhere else in this family, and trading holds no opinion about any of them.
 - **The claim and its attempts.** One `close_id` reused across retries with a fresh
@@ -246,27 +284,27 @@ Three things are deliberately kept here rather than shared:
 No service dead-letters except trading, which owns `<topic>.dlq` for the topics it
 consumes. Two services writing to one dead-letter topic would make it ambiguous who wrote
 the entry, and this service's refusal of a message costs it nothing it cannot report in a
-counter (`docs/adr/0010`).
+counter (`docs/adr/fxts_risk/0010`).
 
 ## Where this diverges, and why
 
 - **Two transports behind one seam, and the facts Pulsar's client cannot give come from
   its admin API.** Trading compiles both transports and lets `MQ_KIND` pick one, and so
-  does this service, through the same `broker` package (`fxts_common/docs/adr/0002`). The
+  does this service, through the same `broker` package (`docs/adr/fxts_common/0002`). The
   transport requirement it was said to have was never Kafka-specific: it is a cursor that
   moves only after the decision was published, and Pulsar acknowledges a message on
   exactly that condition. What this service needs from that seam is the two reads the Go
   client has no way to answer — whether a topic already exists, and how many messages a
   subscription still owes — because a startup gate and `fxts_risk_consumer_lag` have no
   other source on Pulsar, which is why `PULSAR_ADMIN_URL` is required wherever the kind
-  is Pulsar (`fxts_common/docs/adr/0009`, `docs/adr/0006`). A subscribe would have
+  is Pulsar (`docs/adr/fxts_common/0009`, `docs/adr/fxts_risk/0006`). A subscribe would have
   answered the first question by creating the topic, which is the failure the gate exists
   to catch. Running a real broker is what settled which endpoints those two reads are: a
   topic's `/partitions`, because `/metadata` answers 404 for a topic that exists, and the
   stats of each `…-partition-N`, because a partitioned topic answers 404 at its own name.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
   command on `fx.orders`, which is what makes trading's re-decision the real check
-  (`docs/adr/0001`).
+  (`docs/adr/fxts_risk/0001`).
 - **No topic is created, by anything in this process.** `fx.orders`, `fx.quotes` and
   `fx.trades` exist before it starts, and neither client can be told to decline a
   broker's offer to make one: Pulsar's Go client has no auto-creation option at all and
@@ -274,7 +312,7 @@ counter (`docs/adr/0010`).
   allows it, and on Kafka whether a send creates a topic is a broker setting this
   service cannot read. So the gate's answer is kept as a set and carried into every
   producer and consumer, which refuses a name outside it before contacting the broker
-  (`fxts_common/docs/adr/0003`, `docs/adr/0009`). What that rules out is a typo in
+  (`docs/adr/fxts_common/0003`, `docs/adr/fxts_risk/0009`). What that rules out is a typo in
   `TOPIC_*` becoming a one-partition topic nobody publishes to; learning a new topic name
   means creating it in trading's stack and restarting.
 - **The snapshot is two queries, no pagination.** The book is bounded by what trading
@@ -286,7 +324,7 @@ counter (`docs/adr/0010`).
   would credit the same balance twice against a snapshot that already contains them.
   On Pulsar those are the subscription's `Latest` and `Earliest` initial positions for
   the same reason, and a cursor that survives the broker restarting is why a
-  `non-persistent://` topic is refused rather than mapped (`fxts_common/docs/adr/0002`).
+  `non-persistent://` topic is refused rather than mapped (`docs/adr/fxts_common/0002`).
 - **Both transports are tested against the broker they talk to.** The adapter's unit tests
   drive it against a fake — a fake admin API for Pulsar, a fake consumer for both — and
   they live with the adapter in `fxts_common/broker`, because that is the code making
@@ -307,16 +345,17 @@ counter (`docs/adr/0010`).
   fire is a number someone has to keep correct.
 - **No second instance.** No leader election, no sharding, no distributed claims. Two
   engines would both ask for the same close, and the `close_id` they each invent would
-  be different (`docs/adr/0004`). Trading's own serialization makes that harmless rather
+  be different (`docs/adr/fxts_risk/0004`). Trading's own serialization makes that harmless rather
   than dangerous, which is why one instance is a simplicity choice rather than a
   correctness requirement. Running a second one with the same `INSTANCE_ID` is the
   interesting case: they share the quote group, so one process gets no partitions, holds
-  no prices, and reports every account `Unpriced` — `quotes_held=0` on `/metrics`, and it
-  decides nothing. That is the safe direction rather than a wrong liquidation, which is
+  no prices, and reports every account `Unpriced` — `quotes_held=0` on its `risk.evaluate`
+  line and `fxts_risk_quote_symbols=0` on `/metrics`, and it decides nothing. That is the
+  safe direction rather than a wrong liquidation, which is
   the same property that makes a stopped feed safe.
 - **No partial closes,** because `closes.order_id` is unique and `orders.status` has no
   partial state: there is nothing to represent.
-- **No per-account or per-symbol metric labels.** The book is bounded by nothing, and a
+- **No per-account or per-symbol metric labels.** The view is the whole book, and a
   label per account would make `/metrics` the expensive thing about this service. The two
   labels that exist — refusal `code` and lagging `topic` — are the two an operator can
   act on.
@@ -325,8 +364,9 @@ counter (`docs/adr/0010`).
   being decided without anything saying so.
 - **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
   The `user_id` a `FORCE_CLOSE` carries is the contract's named no-owner id,
-  `wire.UserUnknown`, and an event that arrives with a real one is skipped as something
-  that should not have reached this topic (`docs/adr/0002`).
+  `wire.UserUnknown`, and `user_id` on an incoming event is a field this service never
+  reads: an event that arrives with an owner is applied for its `account_id` effects the
+  same as one that arrives without (`docs/adr/fxts_risk/0002`).
 - **No dead-letter producer.** Trading owns `<topic>.dlq` for the topics it consumes. A
   second writer would make an entry's author ambiguous, and this service cannot repair a
   message it cannot parse any better than trading can.

@@ -10,7 +10,7 @@
 // /healthz is deliberately dumb: it answers 200 whenever the process is running,
 // with no readiness fields, because the things a liveness check could report are
 // either startup requirements — which the process refused to start without
-// (fxts_common/docs/adr/0003) — or the market's state, which a restart cannot fix.
+// (docs/adr/fxts_common/0003) — or the market's state, which a restart cannot fix.
 // Whatever this body said, someone would eventually depend on it.
 //
 // /readyz is the opposite: it answers only once the process has said it is ready,
@@ -105,7 +105,7 @@ func (s *Server) Serve(ctx context.Context, budget time.Duration) error {
 	}
 	// The address the listener reports, not the one this process asked for: a port
 	// written as a service name resolves to a number, and the line an operator
-	// reads has to say which number got bound (fxts_common/docs/adr/0006).
+	// reads has to say which number got bound (docs/adr/fxts_common/0006).
 	logger.L.Info("debug server listening", "addr", ln.Addr().String())
 
 	done := make(chan struct{})

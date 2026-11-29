@@ -68,9 +68,9 @@ nobody can recover.
   id and a binding row, and `GET /accounts` never has to wonder about an account it
   did not create.
 - Provisioning is not a user-facing flow: an admin endpoint that calls this logic is
-  the natural next step, and `docs/TODO.md` parks it. Deleting an account is parked
+  the natural next step, and `docs/fxts_gateway/TODO.md` parks it. Deleting an account is parked
   for the same reason — there is no `DELETE_ACCOUNT` command, so a deleted trading
   account would keep its binding.
 - `accountctl` needs both databases configured, which is why `config.Load()` validates
   `TRADING_DATABASE_URL` for every entrypoint rather than only the server. See
-  `docs/adr/0003` for what a published command may promise.
+  `docs/adr/fxts_gateway/0003` for what a published command may promise.

@@ -33,7 +33,7 @@ platform and honest on the other is worse than no metric.
 
 The hub commits each job after it has fanned the job out, in both handlers, via
 `defer commit(job)` on the shared `broker.Job.Commit` — the handler's decision, not the
-adapter's (`fxts_common/docs/adr/0002`).
+adapter's (`docs/adr/fxts_common/0002`).
 
 - **Committing is per job, after the work**, which is what Pulsar already did per
   message. A message refused by the edge — undecodable, not a trade, names no account —
@@ -48,7 +48,7 @@ adapter's (`fxts_common/docs/adr/0002`).
 - **Kafka starts at the topic's end and Pulsar subscribes from the latest position**,
   both only when the group or subscription has no position — which is what
   `FromEarliest: false` says in `cmd/server/stream.go`. A gateway that replayed a topic
-  on every start would flood every caller with old events, and `docs/API.md` promises no
+  on every start would flood every caller with old events, and `docs/fxts_gateway/API.md` promises no
   catch-up.
 - **The group names stay per-instance** ([ADR-0007](0007-every-instance-receives-every-message.md)).
   Committing a position does not make the group shared: each instance has its own
@@ -78,7 +78,7 @@ adapter's (`fxts_common/docs/adr/0002`).
 - **A gateway that dies and is replaced by one with a different `INSTANCE_ID` starts at
   the tail**, as before, because a fresh group has no position. Setting `INSTANCE_ID`
   deliberately is therefore what decides whether a restart catches up or not —
-  `docs/DEPLOY.md` says so where it says why the group names carry the id.
+  `docs/fxts_gateway/DEPLOY.md` says so where it says why the group names carry the id.
 - **Refusing to commit is no longer an option this service can choose** by doing
   nothing: `Job.Commit` exists on both adapters, so it is either called or deliberately
   not, and the reason for not is this file.

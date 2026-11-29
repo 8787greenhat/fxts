@@ -1,7 +1,7 @@
 // Command accountctl provisions a trading account for an existing user: it mints
 // an account id, records that the user owns it, and publishes CREATE_ACCOUNT to
 // fxts_trading. It is a maintainer's tool, not an endpoint — nobody creates an
-// account over HTTP. See docs/adr/0001.
+// account over HTTP. See docs/adr/fxts_gateway/0001.
 //
 // It reads the same environment as the server, including TRADING_DATABASE_URL,
 // which it uses only to confirm the command landed.
@@ -101,7 +101,7 @@ func run() error {
 	// The same startup rule the server follows, over the one topic this tool
 	// publishes to: topics are created by the deployment, with the partition count
 	// fxts_trading was built for, and a name nobody created is refused here rather
-	// than published to (fxts_common/docs/adr/0003).
+	// than published to (docs/adr/fxts_common/0003).
 	verified, err := mq.Gate(ctx, []string{config.TopicAccounts})
 	if err != nil {
 		return err
@@ -121,7 +121,7 @@ func run() error {
 	// What the operator typed is held to the same rules the API answers a caller
 	// with, before anything is minted or published: a wrongly typed alias or seed
 	// should be a message at the terminal, not a binding and a command nobody can
-	// undo (see docs/adr/0001).
+	// undo (see docs/adr/fxts_gateway/0001).
 	label, err := handler.ValidateAlias(*alias)
 	if err != nil {
 		return err

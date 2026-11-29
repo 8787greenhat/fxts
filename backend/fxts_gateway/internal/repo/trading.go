@@ -16,7 +16,7 @@ import (
 // GatewayReader reads the three views fxts_trading publishes for this service.
 // It is read-only by construction: the role behind the pool has SELECT on those
 // views and nothing else, so a write here fails in the database rather than in a
-// code review. See docs/adr/0002.
+// code review. See docs/adr/fxts_gateway/0002.
 type GatewayReader struct {
 	pool *pgxpool.Pool
 }
@@ -41,7 +41,7 @@ type TradingAccount struct {
 // The view publishes orders, not aggregates, so this is the arithmetic the
 // published contract leaves to the reader. UsedMargin is money text at the
 // contract's scale, and an account with nothing open has no entry at all: zero is
-// the service's answer to make, not this one (`docs/adr/0017`).
+// the service's answer to make, not this one (`docs/adr/fxts_gateway/0017`).
 type OpenTotals struct {
 	OpenOrders int64
 	UsedMargin string
@@ -91,7 +91,7 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 // OpenTotalsByAccount reports how many orders are still open per account, and the
 // margin those orders still hold. An account with nothing open has no row to group,
 // so it is absent here — and the service answers zero for it, never an empty string
-// (`docs/adr/0017`).
+// (`docs/adr/fxts_gateway/0017`).
 func (g *GatewayReader) OpenTotalsByAccount(ctx context.Context, accountIDs []uuid.UUID) (map[uuid.UUID]OpenTotals, error) {
 	if len(accountIDs) == 0 {
 		return map[uuid.UUID]OpenTotals{}, nil
@@ -238,7 +238,7 @@ func (g *GatewayReader) Orders(ctx context.Context, q OrdersQuery) ([]TradingOrd
 // service can check an order id: gateway_orders has no identity column, so the
 // answer is an account id and the caller's bindings decide whether it is theirs.
 // Closing someone else's order gets the same ErrNoOrder as closing one that does
-// not exist. See docs/adr/0002.
+// not exist. See docs/adr/fxts_gateway/0002.
 func (g *GatewayReader) OrderAccount(ctx context.Context, orderID uuid.UUID) (uuid.UUID, error) {
 	var (
 		accountID pgtype.UUID
@@ -288,7 +288,8 @@ func tradingErr(err error) error {
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
-		return fmt.Errorf("%w (the read-only role needs SELECT on the gateway_* views: run fxts_trading's scripts/readonly-role.sql)", err)
+		return fmt.Errorf("%w (the read-only role needs SELECT on the gateway_* views: run "+
+			"backend/fxts_trading/scripts/readonly-role.sql)", err)
 	}
 	return err
 }

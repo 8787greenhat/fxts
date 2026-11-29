@@ -15,12 +15,12 @@ consumed. Both look like "no such order in `GET /orders`".
 `GET /ws/trades` closes half of that: trading's rejection now arrives as a `trade_event` with
 `"status":"rejected"` and an `error_code` while a caller is watching, and an infrastructure
 failure arrives as `"status":"failed"` with `error_code":"internal"` and trading's own text in
-this process's log rather than in the frame (`docs/API.md`). What is still missing is the half
+this process's log rather than in the frame (`docs/fxts_gateway/API.md`). What is still missing is the half
 that outlives the socket:
 
 - **Nothing stores an outcome.** A caller that reconnects, or one that was never connected,
   cannot ask what happened — the stream shows what happens from the moment it opens
-  (`docs/adr/0008`), and `GET /orders` only knows about orders trading opened.
+  (`docs/adr/fxts_gateway/0008`), and `GET /orders` only knows about orders trading opened.
 - **A gateway-side store** of submitted commands would answer "what happened to the order I
   placed an hour ago". That is a second copy of trading's state with a staleness window, and
   it needs a retention rule.
@@ -28,7 +28,7 @@ that outlives the socket:
   true, and still cannot answer for an event that has aged out of memory.
 
 Until one exists, the only record of a publish is the `info` log line described in
-`docs/AUTH.md`, and `docs/adr/0003` is the reason the response says nothing more.
+`docs/fxts_gateway/AUTH.md`, and `docs/adr/fxts_gateway/0003` is the reason the response says nothing more.
 
 ## Refresh-token replay detection
 
@@ -110,7 +110,7 @@ today, and dropping the binding would drop that history with it.
 would make it a query, and would be the natural place to hang the `fx.trades`
 consumer above: the correlation is exactly what a status event has to be matched
 against. It is not here because nothing can fill it in with a result yet
-(`docs/adr/0003`).
+(`docs/adr/fxts_gateway/0003`).
 
 ## Audit trail
 
@@ -123,9 +123,9 @@ nobody can query.
 
 ## Metrics
 
-Built: `docs/adr/0013` is the metric set, on `/metrics` on the operational port
-(`docs/adr/0011`), named `fxts_gateway_*` like the other two services
-(`fxts_common/docs/adr/0007`). Publishes by command type and outcome, the rate-limit
+Built: `docs/adr/fxts_gateway/0013` is the metric set, on `/metrics` on the operational port
+(`docs/adr/fxts_gateway/0011`), named `fxts_gateway_*` like the other two services
+(`docs/adr/fxts_common/0007`). Publishes by command type and outcome, the rate-limit
 refusal, stream rejections by reason, open sockets and slots spent, frames dropped per
 stream, messages received and refused per topic, duplicated events, quote symbols and
 age, per-topic consumer lag, and both pools' in-use connections — including the
@@ -141,7 +141,7 @@ What is still deliberately not there:
   only by parsing logs. A `fxts_gateway_trading_read_seconds` histogram would answer it;
   it is not built because nothing alerts on a latency curve today, and a series nobody
   reads is a series nobody maintains.
-- **Per-user, per-account, per-symbol labels.** Refused outright (`docs/adr/0013`): this
+- **Per-user, per-account, per-symbol labels.** Refused outright (`docs/adr/fxts_gateway/0013`): this
   service holds sockets for many users and reads two databases, and a `/metrics` that runs
   out of memory is a worse failure than not knowing which client drifted. Which client
   drifted is a log line with a user id in it.
@@ -170,7 +170,7 @@ Whatever limits nginx gains must not cover `location /ws/`. An upgrade is one re
 however long the socket lives, so a `limit_req` there refuses the reconnect that follows a
 roll — the moment when every client is connecting at once. The ceilings that fit a stream
 are the gateway's own, `WS_MAX_CONNECTIONS` and `WS_TRADES_MAX_PER_USER`
-(`docs/PRODUCTION.md`, "What is limited, and where").
+(`docs/fxts_gateway/PRODUCTION.md`, "What is limited, and where").
 
 ## Request and write timeouts
 
@@ -202,18 +202,22 @@ longer than the 7-day refresh TTL would allow a clean rollover.
 
 ## HTTP surface
 
-- No `PUT`-style full replacement, no `HEAD`, no conditional requests.
+- No `PUT`-style full replacement, and no conditional requests: nothing sets `ETag`
+  or `Last-Modified`, so `If-None-Match` and `If-Modified-Since` are ignored. `HEAD`
+  needs no work — `net/http.ServeMux` matches a `HEAD` against a `GET` pattern, so every
+  `GET` route already answers it with the same status and headers, including the
+  `Content-Length` the body would have had, and lists `HEAD` in `Allow`.
 - No request id propagated into logs, so a log line cannot be quoted back to a
   client. A `RequestID` middleware in front of the router is the natural fix.
-- No OpenAPI document. `docs/API.md` is the contract today and would drift; a
+- No OpenAPI document. `docs/fxts_gateway/API.md` is the contract today and would drift; a
   generated spec is worth adding once the endpoints settle.
 - No sequence number on a stream frame. A caller cannot tell a quiet topic from a frame
   this process dropped because its queue was full — the drop is a log line here and
-  invisible there (`docs/PRODUCTION.md`). A monotonic per-connection count, or a gap in
+  invisible there (`docs/fxts_gateway/PRODUCTION.md`). A monotonic per-connection count, or a gap in
   the snapshot's own numbering, is what would make "I lost some events" knowable; it
   would not recover them, only say so.
 - Nothing tells a caller what it missed while it was not connected. The streams are
-  live-only (`docs/adr/0008`), so a reconnect gets the snapshot and whatever happens
+  live-only (`docs/adr/fxts_gateway/0008`), so a reconnect gets the snapshot and whatever happens
   next. Closing that gap is the store described in "What happened to an order", not a
   stream change.
 
@@ -227,8 +231,8 @@ warning line. A first-run admin password handed out on startup, or an explicit
 ## Testing
 
 The service and HTTP layers are covered against in-memory fakes, and the
-repository is covered against real databases when `INTEGRATION=1` is set alongside the
-DSNs (`docs/adr/0014`): `DATABASE_URL` for this service's own tables, and
+`internal/repo` is covered against real databases when `INTEGRATION=1` is set alongside the
+DSNs (`docs/adr/fxts_gateway/0014`): `DATABASE_URL` for this service's own tables, and
 `TRADING_DATABASE_URL` plus `TRADING_DATABASE_URL_ADMIN` for
 `internal/repo/views_test.go`, which seeds `fxts_trading` as its owner and reads the
 result back as `fxts_gateway`. Without those, the view tests skip rather than pretend —
@@ -237,19 +241,19 @@ covered:
 
 - consuming through a real broker: the hub is tested against a fake feed, so an adapter
   that hands back a message in a shape `internal/model` cannot read is a `warn` line and a
-  `messages_refused_total` increment in production rather than a failing test here
-  (`docs/PRODUCTION.md`, "What you can see"). The adapters themselves are
+  `fxts_gateway_messages_refused_total` increment in production rather than a failing test here
+  (`docs/fxts_gateway/PRODUCTION.md`, "What you can see"). The adapters themselves are
   `fxts_common/broker/kafka` and `fxts_common/broker/pulsar`, and they are tested there
   against a real cluster — a transport regression lands in the library's suite and reaches
-  this service as a tag bump, so the gap is this repository's own wiring rather than the
-  driver (`docs/adr/0014`),
+  this service as a tag bump, so the gap is this service's own wiring rather than the
+  driver (`docs/adr/fxts_gateway/0014`),
 - `cmd/accountctl`, including the alias collision that must abort before the
   publish, and the wait for `gateway_accounts` to appear,
 - end-to-end tests against the running server (today that is the manual curl
-  sequence in `docs/API.md`), and the streams with it: they need a client that speaks
-  websocket frames, and there is no such client in this repository. Both streams were
+  sequence in `docs/fxts_gateway/API.md`), and the streams with it: they need a client that speaks
+  websocket frames, and there is no such client in this service. Both streams were
   verified by hand against a real broker with a throwaway program that was deleted
-  afterwards, which is why `docs/DEPLOY.md`'s stream check describes what to look for
+  afterwards, which is why `docs/fxts_gateway/DEPLOY.md`'s stream check describes what to look for
   rather than a command to run,
 - the two socket paths that need a peer which misbehaves on purpose: a ping that gets no
   pong, and an inbound frame over the 4 KiB read limit. Everything else about a socket's
@@ -269,5 +273,5 @@ covered:
 The shared logger, `fxts_common/logger`, imports `testing` to silence itself under
 `go test` — `testing.Testing()` — which puts a test dependency in production code. A build
 tag or an injected writer would remove it; it is cosmetic, so it stayed. It is no longer
-this repository's to change: the three services now share that one logger, so the fix
+this service's to change: the three services now share that one logger, so the fix
 belongs to the module and reaches here as a tag bump.

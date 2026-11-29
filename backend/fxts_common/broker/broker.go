@@ -12,11 +12,11 @@
 // Adapters are chosen in a service's own main: nothing here decides which
 // transport a process uses, and nothing here retries. A failed publish is
 // reported, and the decision it carried is re-made by the service on its next
-// pass (fxts_common/docs/adr/0008).
+// pass (docs/adr/fxts_common/0008).
 //
 // Every adapter is gated: a Producer or Consumer refuses a topic name that Gate
 // did not confirm exists, because neither transport lets a process decline to
-// create one (fxts_common/docs/adr/0002, fxts_common/docs/adr/0003).
+// create one (docs/adr/fxts_common/0002, docs/adr/fxts_common/0003).
 package broker
 
 import (

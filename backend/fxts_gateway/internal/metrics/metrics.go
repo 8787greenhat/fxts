@@ -2,7 +2,7 @@
 // it refuses, and what its two live streams are actually doing.
 //
 // Every name is fxts_gateway_<metric>, built through the shared module's naming
-// convention (fxts_common/docs/adr/0007), over a registry from the same package.
+// convention (docs/adr/fxts_common/0007), over a registry from the same package.
 // What is declared here is the gateway's alone — no other service holds sockets
 // open, drops a frame because one client stopped reading, or reads two databases.
 //
@@ -40,7 +40,7 @@ func name(metric string) string { return metrics.Name("gateway", metric) }
 
 var (
 	// Commands, by type and by whether the broker took them. A publish that failed
-	// is a caller that was told nothing about the outcome (docs/adr/0003), so the
+	// is a caller that was told nothing about the outcome (docs/adr/fxts_gateway/0003), so the
 	// only honest answer about it is a count beside the one that succeeded.
 	CommandsPublished = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
 		Name: name("commands_published_total"),
@@ -100,7 +100,7 @@ var (
 	}, []string{"topic"})
 	// Events the duplicate ring quieted. It is a redelivery counter, not a ledger:
 	// seeing it climb says the broker is handing the same message twice, which the
-	// ring exists to make harmless (docs/adr/0008).
+	// ring exists to make harmless (docs/adr/fxts_gateway/0008).
 	EventsDuplicated = promauto.With(Registry).NewCounter(prometheus.CounterOpts{
 		Name: name("events_duplicated_total"),
 		Help: "Trade events dropped as exact duplicates of one already forwarded.",

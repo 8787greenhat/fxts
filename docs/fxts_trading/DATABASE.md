@@ -25,7 +25,7 @@ SELECT on nothing else, which is the exception spelled out in ADR-0012, ADR-0013
 and no migration of theirs runs here.
 
 Deployed against a server you already run rather than this container, the ownership
-rules are the same and only the container goes away: `docs/DEPLOYING.md`, "Pointing it
+rules are the same and only the container goes away: `docs/fxts_trading/DEPLOY.md`, "Pointing it
 at an existing PostgreSQL" covers what the role needs and how to give trading its own
 database or schema.
 
@@ -116,7 +116,7 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
 - **No `user_id` in any of them.** The gateway owns the user↔account binding and
   filters by `account_id`; a copy of the owner here would be a second source of truth
   for a fact trading does not decide. The risk engine names no owner either
-  (`fxts_risk/docs/adr/0002`).
+  (`docs/adr/fxts_risk/0002`).
 - **No translation.** Timestamps stay bigint nanoseconds and statuses stay `OPEN` /
   `CLOSED` / `ACTIVE` / `DELETED`. The gateway renders RFC3339 and lowercase at its own
   edge, so the view stays a column projection and cannot drift from the table.
@@ -125,7 +125,8 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
 - Setup is one-time and out of band, and creates both roles:
 
 ```bash
-psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
+  -f backend/fxts_trading/scripts/readonly-role.sql
 ```
 
 To see what the roles can reach. The script ends with that query, and a run of it on
@@ -143,7 +144,7 @@ base table anywhere:
 ```
 
 `gateway_closes` as the gateway's third row is the entire difference between the two
-readers (`docs/adr/0013`), and no row naming `accounts`, `orders` or `closes` is the
+readers (`docs/adr/fxts_trading/0013`), and no row naming `accounts`, `orders` or `closes` is the
 point of the whole check.
 
 ## The invariant
@@ -188,8 +189,9 @@ different questions: the gateway's are wall-clock audit times, ours are wire val
 that must survive a round trip unchanged.
 
 **UUIDs are `uuid` columns.** Go uses the stdlib `uuid` package, matching the gateway;
-pgx has no UUID codec, so `internal/repo` converts at the boundary with
-`uuidArg`/`uuidArgs`/`uuidOf` and `pgtype.UUID`.
+pgx speaks `pgtype.UUID` instead, so `fxts_common/pguuid` is the only bridge —
+`pguuid.To` and `pguuid.ToSlice` send an id, `pguuid.From` and `pguuid.MustFrom` read
+one back, and `pguuid.Nullable` is what stores nothing rather than an id of zeroes.
 
 ## Indexes
 
@@ -205,7 +207,8 @@ pgx has no UUID codec, so `internal/repo` converts at the boundary with
 The CHECK constraints and the unique index are the last line of defence, not
 decoration: `orders.status IN ('OPEN','CLOSED')`, `closes.order_id UNIQUE`,
 `amount > 0 AND amount <= 1000000000`, `margin > 0`, `order_quote > 0`,
-`close_quote > 0`, `source IN ('USER','RISK_ENGINE')`.
+`close_quote > 0`, and `source IN` the five names `wire.KnownSources` lists —
+`USER`, `GATEWAY_USER`, `GATEWAY_ADMIN`, `ACCOUNTCTL`, `RISK_ENGINE` (`docs/adr/fxts_trading/0011`).
 
 A constraint violation from a bug in the application is surfaced by the drain as a
 business rejection — never retried as an infrastructure error — so a bug fails one
@@ -234,10 +237,11 @@ Postgres is the serialization point (ADR-0002). The rules that keep it that way:
 - **`TX_TIMEOUT`** bounds one batch transaction (default 5s). A transaction that blows
   it is rolled back and the batch is drained item by item.
 
-`DB_MAX_CONNS` bounds the pool. Raise it together with the number of partition
-workers, or workers queue on the pool instead of on the broker;
-`fxts_trading_db_acquire_waits_total` tells you which is happening, and
-`fxts_trading_db_connections` shows what the pool is holding.
+`DB_MAX_CONNS` bounds the pool. Two partition workers means at most two transactions are
+open at a time in one instance, so the default 16 is headroom rather than a working set;
+what has to be planned is the instances together staying under Postgres' own
+`max_connections`. `fxts_trading_db_acquire_waits_total` tells you which limit is being
+hit, and `fxts_trading_db_connections` shows what the pool is holding.
 
 ## What is deliberately not here
 

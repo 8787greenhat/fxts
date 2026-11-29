@@ -31,7 +31,7 @@ which is indistinguishable from creating it on a broker that auto-creates. So
 every name.
 
 Asking costs something too: Kafka needs a metadata request, Pulsar needs its HTTP
-admin API — which is why `PULSAR_ADMIN_URL` becomes mandatory (`docs/adr/0009`).
+admin API — which is why `PULSAR_ADMIN_URL` becomes mandatory (`docs/adr/fxts_common/0009`).
 
 ## Decision
 
@@ -52,7 +52,7 @@ Every adapter is gated, at startup, before it connects anything to a Handler:
 - A service builds its own `*Topics` with `broker.NewTopics` only in tests, where
   there is no broker to ask; `membroker.Hub` reports its own set.
 - Auto-topic-creation stays off everywhere. Trading's `kgo.AllowAutoTopicCreation()`
-  is removed rather than carried across (`docs/adr/0002`).
+  is removed rather than carried across (`docs/adr/fxts_common/0002`).
 
 The names a service asks about are its own: trading gates the topics it executes and
 dead-letters, gateway gates what it publishes and streams, risk gates what it
@@ -68,7 +68,7 @@ consumes and the one topic it publishes to.
   handler maps to a status. Its text names the remedy because the person reading it
   has to know who creates topics.
 - A Pulsar deploy needs its admin endpoint, and so does every integration test that
-  gates a topic (`docs/adr/0009`).
+  gates a topic (`docs/adr/fxts_common/0009`).
 - Trading's `MQ_KIND=kafka` deploys lose a fallback nobody was relying on: with
   auto-creation off, a mistyped topic name is now a startup error instead of a new
   one-partition topic and a consumer that receives nothing.

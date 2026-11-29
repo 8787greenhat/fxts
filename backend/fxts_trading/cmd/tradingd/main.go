@@ -4,7 +4,7 @@
 // Postgres in batches, and publishes the outcome of each command to fx.trades.
 // The broker is chosen by MQ_KIND: both implementations are compiled in, so the
 // binary deployed to Kafka and the one deployed to Pulsar are the same binary
-// (fxts_common/docs/adr/0002).
+// (docs/adr/fxts_common/0002).
 package main
 
 import (
@@ -118,7 +118,7 @@ func main() {
 // of the contract, plus the dead-letter topics of the three it reads. It is what the
 // broker gate checks before anything connects, so a stack with a missing topic is a
 // startup failure that names it rather than a service that accepts commands and
-// answers into nowhere (fxts_common/docs/adr/0003).
+// answers into nowhere (docs/adr/fxts_common/0003).
 func topicList() []string {
 	topics := []string{config.TopicOrders, config.TopicAccount, config.TopicQuotes, config.TopicTrades}
 	for _, t := range []string{config.TopicOrders, config.TopicAccount, config.TopicQuotes} {
@@ -169,7 +169,7 @@ func build(ctx context.Context) (*runtime, error) {
 // topic is split across instances, and fx.quotes is read whole by this one.
 //
 // Each consumer is built with the set the gate verified, so neither can subscribe a
-// name nobody created (fxts_common/docs/adr/0003).
+// name nobody created (docs/adr/fxts_common/0003).
 func (rt *runtime) buildBroker(quotes *quote.Cache, db *repo.DB, verified *broker.Topics) error {
 	switch {
 	case config.Platform.IsKafka():
@@ -244,7 +244,7 @@ func (rt *runtime) buildPulsar(quotes *quote.Cache, db *repo.DB, verified *broke
 	// KeyShared routes a message key — the account id — to exactly one consumer,
 	// which is what keeps one account's commands in order. This client has no
 	// Broadcast subscription type, so broadcast is a subscription name that only
-	// this instance uses: fxts_trading/docs/adr/0004-quote-fan-out-is-broadcast.md.
+	// this instance uses: docs/adr/fxts_trading/0004-quote-fan-out-is-broadcast.md.
 	for _, topic := range []string{config.TopicOrders, config.TopicAccount} {
 		sub := config.GroupOrders
 		if topic == config.TopicAccount {

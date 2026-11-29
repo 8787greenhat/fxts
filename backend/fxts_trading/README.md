@@ -28,32 +28,32 @@ float.
 
 - **At-least-once, and the ids absorb the duplicates.** Offsets commit after the
   transaction commits, so a crash replays the batch and replays answer from the stored
-  row (`docs/adr/0001`).
+  row (`docs/adr/fxts_trading/0001`).
 - **Postgres is the serialization point, not the partitioner.** Quota, "this order is
   OPEN" and "this position has not been closed" are decided in SQL after the row lock
   is held, and the process holds no account state that could pre-empt them
-  (`docs/adr/0002`, `docs/adr/0010`).
+  (`docs/adr/fxts_trading/0002`, `docs/adr/fxts_trading/0010`).
 - **A batch is an optimization, never a semantic.** It reads the rows it is about to
   write before it writes any of them, commits what it can and answers the rest per
   item; only what it cannot diagnose rolls back and drains one command at a time in
-  arrival order (`docs/adr/0003`, `docs/adr/0010`).
+  arrival order (`docs/adr/fxts_trading/0003`, `docs/adr/fxts_trading/0010`).
 - **Quotes are broadcast, commands are partitioned.** Every instance sees every price,
   because a close must be priced from a price this process saw; command topics have six
-  partitions keyed by `account_id` (`docs/adr/0004`).
+  partitions keyed by `account_id` (`docs/adr/fxts_trading/0004`).
 
 ## Where to read next
 
 | Question | Where the answer is |
 | ----------------------------------------------- | --------------------- |
-| What do the words mean here — balance, quota, margin? | `GLOSSARY.md`, and `fxts_common/GLOSSARY.md` for the words the wire defines |
-| What is the shape of the system, and why that shape? | `docs/ARCHITECTURE.md` |
-| What is on the wire, including every status and error code? | `fxts_common/docs/MESSAGES.md` |
-| What is in the database, and what does an invariant check look like? | `docs/DATABASE.md` |
-| How do I deploy it against a Postgres and a broker I already run? | `docs/DEPLOYING.md` |
-| What may be read from outside this service, and by whom? | `docs/DATABASE.md`, "What other services read" |
-| Why was a decision made this way? | `docs/adr/0001…0013` |
-| How do I measure it, and what can a laptop prove? | `docs/MEASUREMENT.md` |
-| What is deliberately missing? | `docs/ARCHITECTURE.md`, "What is deliberately not here" |
+| What do the words mean here — balance, quota, margin? | `GLOSSARY.md`, including the words the wire defines |
+| What is the shape of the system, and why that shape? | `docs/fxts_trading/ARCHITECTURE.md` |
+| What is on the wire, including every status and error code? | `docs/fxts_common/MESSAGES.md` |
+| What is in the database, and what does an invariant check look like? | `docs/fxts_trading/DATABASE.md` |
+| How do I deploy it against a Postgres and a broker I already run? | `docs/fxts_trading/DEPLOY.md` |
+| What may be read from outside this service, and by whom? | `docs/fxts_trading/DATABASE.md`, "What other services read" |
+| Why was a decision made this way? | `docs/adr/fxts_trading/0001…0017` |
+| How do I measure it, and what can a laptop prove? | `docs/fxts_trading/MEASUREMENT.md` |
+| What is deliberately missing? | `docs/fxts_trading/ARCHITECTURE.md`, "What is deliberately not here" |
 
 ## Layout
 
@@ -65,27 +65,30 @@ internal/repo/      Postgres: pool, schema.sql, batch applies, one-at-a-time app
 internal/model/     the apply seam — the database-side vocabulary over the wire's types
 internal/metrics/   what a batch looked like and why commands were refused
 internal/config/    environment reading; nothing guessable has a default
-docs/adr/           the decisions, and why
+scripts/            readonly-role.sql, measure.sh
 ```
 
+The prose and the decisions are not here: `docs/fxts_trading/` and
+`docs/adr/fxts_trading/` live at the repository root, as they do for every service.
+
 The pieces three services had each written once live in
-`github.com/kurotail/fxts_common` and are imported rather than forked: `wire` for the
+`github.com/kurotail/fxts/backend/fxts_common` and are imported rather than forked: `wire` for the
 message contract, `broker` with its `kafka` and `pulsar` implementations for the
 transport seam, `quote` for the price snapshot every worker reads, `logger`, `debug`
 for `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`, and `config`, `env`,
-`metrics` and `pguuid` alongside them — eleven packages, which is what this repository
+`metrics` and `pguuid` alongside them — eleven packages, which is what this service
 imports and no more:
 
 ```bash
-grep -rh 'github.com/kurotail/fxts_common/' --include='*.go' . \
-  | grep -o 'github.com/kurotail/fxts_common/[a-z/]*' | sort -u
+grep -rh 'github.com/kurotail/fxts/backend/fxts_common/' --include='*.go' . \
+  | grep -o 'github.com/kurotail/fxts/backend/fxts_common/[a-z/]*' | sort -u
 ```
 
 `httpx` is not in that list, and it is no longer in the module either: a package no
 service imported was deleted rather than kept as available surface
-(`fxts_common/docs/adr/0010`). It could not have had an importer here — `tradingd`
+(`docs/adr/fxts_common/0010`). It could not have had an importer here — `tradingd`
 serves the operational port and nothing else, so no request body reaches this
-repository to decode. What stays here is the service: batching, the guards, the SQL,
+service to decode. What stays here is the service: batching, the guards, the SQL,
 and the dead-letter path.
 
 ## Run it
@@ -105,7 +108,7 @@ Without `MQ_KIND`, the broker endpoints or `DATABASE_URL`, the process exits at 
 rather than guessing. For Pulsar: `podman compose --profile pulsar up -d` and
 `MQ_KIND=pulsar` with `PULSAR_URL=pulsar://127.0.0.1:6650` and
 `PULSAR_ADMIN_URL=http://127.0.0.1:8082` — the admin endpoint is what the startup gate
-asks whether the topics exist, and nothing creates them (`fxts_common/docs/adr/0003`).
+asks whether the topics exist, and nothing creates them (`docs/adr/fxts_common/0003`).
 One broker profile at a time. Then drive it:
 
 ```bash
@@ -115,23 +118,23 @@ go run ./cmd/loadgen -rate 200 -duration 20s -accounts 100
 which prints the rate it actually published, round-trip percentiles from publish to
 `fx.trades`, the rejection breakdown by code, and how much of what it sent was
 answered. It only emits well-formed commands, so the dead-letter path has to be
-exercised by hand: `docs/DEPLOYING.md`, "Verifying a deployment", has the three `rpk`
+exercised by hand: `docs/fxts_trading/DEPLOY.md`, "Verifying a deployment", has the three `rpk`
 commands that do it.
 
 For a measurement rather than a drive, `scripts/measure.sh` resets the broker and the
 database first and checks the ledger afterwards. It is destructive, and
-`docs/MEASUREMENT.md` explains why a measurement has to start from an empty state.
+`docs/fxts_trading/MEASUREMENT.md` explains why a measurement has to start from an empty state.
 
 The same binary against infrastructure you already run — a Postgres server, an existing
-Kafka or Pulsar cluster — needs no code change and no compose file. `docs/DEPLOYING.md`
+Kafka or Pulsar cluster — needs no code change and no compose file. `docs/fxts_trading/DEPLOY.md`
 is the checklist: what the database role must be able to do, which topics exist at which
 partition counts, why `INSTANCE_ID` has to be unique, and what to verify afterwards.
 
-On `DEBUG_PORT` (8081 by default, `8090` for local runs — see `docs/MEASUREMENT.md`):
+On `DEBUG_PORT` (8081 by default, `8090` for local runs — see `docs/fxts_trading/MEASUREMENT.md`):
 
 | Path             | What                                   |
 | ---------------- | -------------------------------------- |
-| `/healthz`       | liveness: 200 whenever the process is running (`fxts_common/docs/adr/0006`) |
+| `/healthz`       | liveness: 200 whenever the process is running (`docs/adr/fxts_common/0006`) |
 | `/readyz`        | 200 once the database, the schema and the broker clients are up; 503 while starting |
 | `/metrics`       | Prometheus: batch size, tx duration, rejections by code, queue depth, pool state |
 | `/debug/pprof/`  | CPU and heap profiles                  |
@@ -168,7 +171,7 @@ command is then a refusal, and the service answers all of them: 100% answered,
 back to zero. Before this change, the same workload answered 36% of what it was given and
 spent 12 549 commands outside batching — because a refusal used to roll the batch back and
 drain it, item by item, refusing 8 675 of them for a price that had gone stale while the
-commands waited in the backlog (`docs/adr/0010`, `docs/MEASUREMENT.md`).
+commands waited in the backlog (`docs/adr/fxts_trading/0010`, `docs/fxts_trading/MEASUREMENT.md`).
 
 Latency is a range on this machine, not a number: sweeps of identical configuration, an
 hour apart, gave p99 13.4ms and 39.9ms at 200/s and 29.2ms and 216.5ms at 500/s, while
@@ -179,6 +182,6 @@ round trip is not the service.
 
 2 000 commands per second — the SLO's rate — cannot be offered here at all: the generator
 publishes at most ~1.5k/s with the service stopped. So the p99 ≤ 50ms at 2 000 cmd/s
-target is a load-platform measurement. `docs/MEASUREMENT.md` has the protocol, all three
+target is a load-platform measurement. `docs/fxts_trading/MEASUREMENT.md` has the protocol, all three
 recorded sweeps, the quota-exhausted pair, the service-side counters behind them, and the
 ceiling experiment.

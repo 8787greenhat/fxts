@@ -16,7 +16,7 @@ import (
 // than a stream that stopped answering an hour ago and never says so again.
 //
 // The loop is this service's own, and stays so: the shared module publishes no retry
-// policy on purpose (fxts_common/docs/adr/0008). What a retry means here is not a
+// policy on purpose (docs/adr/fxts_common/0008). What a retry means here is not a
 // resend — it is a socket that stays open and a caller that is told the stream paused
 // and then told it resumed, which only the process holding the sockets can decide.
 const (

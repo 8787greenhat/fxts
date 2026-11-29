@@ -16,7 +16,7 @@ import (
 // Every instance consumes the whole quotes topic: Kafka through a per-instance
 // consumer group, Pulsar through a per-instance subscription name. A shared group
 // would split the feed between instances, so half the fleet would price orders
-// against prices it never saw. See docs/adr/0004-quote-fan-out-is-broadcast.md.
+// against prices it never saw. See docs/adr/fxts_trading/0004-quote-fan-out-is-broadcast.md.
 //
 // It shares Engine's queue discipline with nothing: quotes are applied straight
 // into the cache, because a superseded price is worth nothing and the queue for

@@ -3,7 +3,7 @@
 // The platform settings — broker kind and endpoints, the operational address, this
 // instance's identity — are fxts_common's config.Platform, so all three services
 // read the same variables by the same rules and a value one service accepts cannot
-// mean something else in another (fxts_common/docs/adr/0006). What stays here is
+// mean something else in another (docs/adr/fxts_common/0006). What stays here is
 // what belongs to this service alone: the level that decides a stop-out, how often
 // the view is reconciled, and the ceilings on a close this process has asked for.
 // No other service holds a book or waits for a close.
@@ -48,7 +48,7 @@ var (
 
 	// GroupTrades is shared: partition ownership splits fx.trades across
 	// instances on Kafka, and a shared subscription name does the same on Pulsar.
-	// Only one instance is meant to run (docs/adr/0004).
+	// Only one instance is meant to run (docs/adr/fxts_risk/0004).
 	GroupTrades string
 	// GroupQuotes is per-instance so this process receives every quote batch.
 	// A shared group would hand each instance a fraction of the prices.
@@ -96,7 +96,7 @@ func Load() error {
 	// `http://localhost:8082`, so a Pulsar-configured riskd would collide with the
 	// admin it has to reach. The port a process serves is not the port a transport
 	// answers on, and taking the free one means one default works under both broker
-	// profiles (docs/adr/0008). The variable is DEBUG_PORT, which is what the other
+	// profiles (docs/adr/fxts_risk/0008). The variable is DEBUG_PORT, which is what the other
 	// two services read; this service used to call it PORT.
 	p, err := config.LoadPlatform("risk", config.WithDebugPort("8083"))
 	if err != nil {
@@ -125,7 +125,7 @@ func Load() error {
 
 	// A typo here is fatal rather than defaulted: STOPOUT_LEVEL=10 would stop out
 	// the whole book on the first tick, and a level that decides a liquidation is
-	// not a number to read through a float (fxts_common/docs/adr/0005).
+	// not a number to read through a float (docs/adr/fxts_common/0005).
 	level, err := env.Decimal("STOPOUT_LEVEL", defaultStopout)
 	if err != nil {
 		return err

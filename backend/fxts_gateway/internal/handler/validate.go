@@ -109,7 +109,7 @@ func ValidatePassword(password string) error {
 // Neither is checked any further: an unknown username must still cost a bcrypt
 // comparison so a missing account is not distinguishable from a wrong password, and
 // a password of any length is compared, since the answer for a wrong one is the same
-// whatever its length (see docs/AUTH.md).
+// whatever its length (see docs/fxts_gateway/AUTH.md).
 func ValidateCredential(cred model.Credential) (model.Credential, error) {
 	if cred.Username == "" {
 		return cred, invalid("username", "is required")
@@ -166,13 +166,13 @@ func ValidateAlias(alias string) (string, error) {
 // Trading values: the ones fxts_trading would refuse on its own CHECK, copied
 // rather than negotiated. A value it would reject must fail here with something a
 // client can read, instead of vanishing onto a topic and landing in a dead-letter
-// queue. The one place they may not drift is the wire contract — see docs/API.md.
+// queue. The one place they may not drift is the wire contract — see docs/fxts_gateway/API.md.
 
 // ValidateSymbol is the contract's symbol rule (fxts_common/wire), which is
 // fxts_trading's own: ^[A-Z]{6,9}$. It is case-sensitive on purpose — EURUSD and
 // eurusd are not the same instrument to the service that prices them — and sharing
 // the pattern is what means a symbol this edge accepts is one trading will fill
-// rather than one that lands in a dead-letter queue (fxts_common/docs/adr/0004).
+// rather than one that lands in a dead-letter queue (docs/adr/fxts_common/0004).
 func ValidateSymbol(symbol string) (string, error) {
 	if !wire.ValidSymbol(symbol) {
 		return "", invalid("symbol", "must be 6-9 uppercase letters, such as EURUSD")

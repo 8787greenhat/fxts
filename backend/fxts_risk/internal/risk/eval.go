@@ -7,7 +7,7 @@
 // comparison that ends a position's life is `level <= STOPOUT_LEVEL` — inclusive,
 // because a level exactly at the threshold is the level at which the engine acts.
 //
-// See GLOSSARY.md for the vocabulary and docs/ARCHITECTURE.md for how a pass is
+// See GLOSSARY.md for the vocabulary and docs/fxts_risk/ARCHITECTURE.md for how a pass is
 // triggered.
 package risk
 
@@ -54,7 +54,7 @@ type Verdict struct {
 
 // ClosePrice is the price a position settles at: a long buys back at the ask, a
 // short sells into the bid. This mirrors fxts_trading's rule
-// (internal/repo/batch.go:556) rather than re-deriving it — pricing a close at the
+// (internal/repo/batch.go's closePrice) rather than re-deriving it — pricing a close at the
 // other side of the book would make this engine's Level disagree with the credit
 // trading actually posts.
 func ClosePrice(side string, q wire.Quote) wire.Money {

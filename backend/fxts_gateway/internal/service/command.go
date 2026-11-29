@@ -18,7 +18,7 @@ import (
 // command_id is minted by fxts_common's wire, fresh, and never returned: it is the
 // key fxts_trading uses to answer "duplicate", not a handle a client retries with.
 // A caller that never saw its 202 has nothing to correlate a retry against, so a
-// resent request is a second order — see docs/adr/0003.
+// resent request is a second order — see docs/adr/fxts_gateway/0003.
 //
 // The timestamp is the contract's own, stamped from this process's clock at the
 // moment the command is built: a gateway that stamped it differently is a gateway
@@ -72,7 +72,7 @@ func (p *commandPublisher) publish(ctx context.Context, topic string, c command)
 // and does not need these, but a human reading the topic does — and the account id
 // is the message key, so this is where the key and the header cannot drift. The
 // source is the caller's role as this service last read it, which is where a
-// command's provenance comes from. See docs/adr/0004.
+// command's provenance comes from. See docs/adr/fxts_gateway/0004.
 func commandHeaders(cmd wire.Command, accountID uuid.UUID) map[string]string {
 	return map[string]string{
 		"command_id":   cmd.CommandID.String(),
@@ -86,7 +86,7 @@ func commandHeaders(cmd wire.Command, accountID uuid.UUID) map[string]string {
 // sourceForRole is the whole source vocabulary this service can produce. Unknown
 // roles are an error rather than a guess: recording a made-up source would put a
 // lie in fxts_trading's audit trail. The names are the contract's, so a demotion and
-// a suspension answer the same words trading checks (docs/adr/0004).
+// a suspension answer the same words trading checks (docs/adr/fxts_gateway/0004).
 func sourceForRole(role string) (string, error) {
 	switch role {
 	case model.RoleUser:

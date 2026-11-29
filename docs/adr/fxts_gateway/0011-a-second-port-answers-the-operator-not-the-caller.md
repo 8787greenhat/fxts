@@ -3,15 +3,15 @@
 Status: accepted. Adds a listening port and three endpoints that did not exist, and
 withdraws readiness during shutdown. It continues
 [ADR-0009](0009-the-shared-module-owns-the-transport-the-contract-and-the-operational-core.md);
-the port rule is `fxts_common/docs/adr/0006`, and the metric names it carries are
+the port rule is `docs/adr/fxts_common/0006`, and the metric names it carries are
 [ADR-0013](0013-metric-names-carry-the-service-and-the-gauges-are-refreshed-on-a-timer.md).
 
 ## Context
 
 Until this change, the only way to learn anything about a running gateway was its log
 and a request that happened to fail. There was no `/healthz`, no `/readyz`, no
-`/metrics` and no pprof — `docs/TODO.md` had the metric set as an open item, and
-`docs/DEPLOY.md` told an operator to verify a deployment by reading the startup log.
+`/metrics` and no pprof — `docs/fxts_gateway/TODO.md` had the metric set as an open item, and
+`docs/fxts_gateway/DEPLOY.md` told an operator to verify a deployment by reading the startup log.
 
 That was cheap while the service had one thing to go wrong. It stopped being cheap
 for two reasons the adoption made visible:
@@ -29,7 +29,7 @@ for two reasons the adoption made visible:
 The hazard of putting operational endpoints on the caller's port is concrete rather
 theoretical here: this port is the one a browser talks to, it carries the login
 endpoints, and `/debug/pprof` on it is a heap profile of every session token this
-process holds. `docs/PRODUCTION.md` already tells an operator to put a proxy in front
+process holds. `docs/fxts_gateway/PRODUCTION.md` already tells an operator to put a proxy in front
 of it.
 
 ## Decision
@@ -68,7 +68,7 @@ endpoint set is the same one `fxts_trading` and `fxts_risk` answer (`fxts_common
 ## Consequences
 
 - A deployment now has two ports to publish, and only one of them should reach the
-  public interface. `docs/DEPLOY.md` and `docs/PRODUCTION.md` say which one the proxy
+  public interface. `docs/fxts_gateway/DEPLOY.md` and `docs/fxts_gateway/PRODUCTION.md` say which one the proxy
   routes, and a compose mapping or a firewall rule that used to expose "the gateway"
   must not expose `DEBUG_PORT`.
 - `/debug/pprof` exists for the first time, which is what makes the hub's fan-out and
@@ -83,7 +83,7 @@ endpoint set is the same one `fxts_trading` and `fxts_risk` answer (`fxts_common
   read makes every caller's socket stale, but restarting this process would not make
   the topic produce again. It reports through the metrics in
   [ADR-0013](0013-metric-names-carry-the-service-and-the-gauges-are-refreshed-on-a-timer.md)
-  and the `status` frames in `docs/API.md` instead.
+  and the `status` frames in `docs/fxts_gateway/API.md` instead.
 - Shutdown has an order now: withdraw readiness, end the hub so each caller gets a
   close frame, then `server.Shutdown`, all inside the same 10-second window. A caller
   mid-frame sees a close frame rather than a socket that vanished.

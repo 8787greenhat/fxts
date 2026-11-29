@@ -94,11 +94,11 @@ refusal, and rolls back where they cannot.
   two or three. It is now incremented where the `fx.trades` event is built, which is the
   only place that knows a command was actually answered — the counter and the events on the
   topic are then the same number, which is what makes the quota run's rows reconcile
-  (`docs/MEASUREMENT.md`, "What the rejection counters count").
+  (`docs/fxts_trading/MEASUREMENT.md`, "What the rejection counters count").
 - Every order pays for the locked account read it already paid for. Deleting the cache
   removes a lookup from the accepted path and a wrong answer from the refused one; it does
   not add a round trip. The measurement that matters is the quota-exhausted run in
-  `docs/MEASUREMENT.md`, which is the only run where the guard fires at all.
+  `docs/fxts_trading/MEASUREMENT.md`, which is the only run where the guard fires at all.
 - Answers no longer depend on what else was in the flush, except by the two rules above.
   `TestQuotaIsJudgedAgainstTheWholeDemandForOneAccount` and
   `TestAPlaceBatchWritesWhatItCanAndAnswersTheRest` pin them.

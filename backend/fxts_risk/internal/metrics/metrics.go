@@ -2,7 +2,7 @@
 // it decided, and what it asked trading to close.
 //
 // Every name is fxts_risk_<metric>, built through the shared module's naming
-// convention (fxts_common/docs/adr/0007), over a registry from the same package.
+// convention (docs/adr/fxts_common/0007), over a registry from the same package.
 // What is declared here is risk's alone — no other service holds the whole book,
 // prices positions, or waits for a close it asked for.
 //

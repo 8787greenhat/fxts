@@ -8,7 +8,7 @@ import (
 // Order status values as the HTTP API renders them. fxts_trading stores 'OPEN'
 // and 'CLOSED'. A command the gateway published but trading has not applied yet
 // has no row anywhere, so it is "pending" in the POST response and invisible to
-// GET /orders until it becomes open. See docs/TODO.md for the consumer that would
+// GET /orders until it becomes open. See docs/fxts_gateway/TODO.md for the consumer that would
 // make a rejected order visible.
 const (
 	OrderPending = "pending"
@@ -66,7 +66,7 @@ type OrderCommandRequest struct {
 // OrderResult is the body of POST /orders. Status is always "pending": the
 // gateway published a command and read nothing back, so it cannot know whether
 // trading accepted it. command_id is deliberately absent — it is the wire's
-// idempotency key, not something a client needs. See docs/API.md.
+// idempotency key, not something a client needs. See docs/fxts_gateway/API.md.
 type OrderResult struct {
 	OrderID string `json:"order_id"`
 	Status  string `json:"status"`

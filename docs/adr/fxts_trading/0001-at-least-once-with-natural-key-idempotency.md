@@ -44,7 +44,7 @@ key the idempotency key.
   `ORDER_NOT_OPEN`. Both are business answers, not retries.
 - The rule cuts the other way too, and is worth stating plainly: a flush that runs
   out of its shutdown budget publishes its answers but does not acknowledge, so the
-  same command can be answered `FAILED` and then, on redelivery, `OK`. `docs/
-  MESSAGES.md` documents this as part of the contract.
+  same command can be answered `FAILED` and then, on redelivery, `OK`.
+  `docs/fxts_common/MESSAGES.md` documents this as part of the contract.
 - There is no DLQ for failures and no produce retry: see ADR-0008 for why a lost
   event is recoverable from Postgres.

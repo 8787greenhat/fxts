@@ -208,7 +208,7 @@ func TestDuplicatesAreQuietedButAFailureThenAnOkIsNot(t *testing.T) {
 
 	// The contract requires command_id, so an event without one is refused rather
 	// than forwarded: this edge cannot quiet a replay of it, and it cannot tell a
-	// caller which command it answers (docs/adr/0012).
+	// caller which command it answers (docs/adr/fxts_gateway/0012).
 	feed(t, hub.Trades, "fx.trades",
 		wireEvent(uuid.Nil(), accountA, "PLACE_ORDER", "OK", ""),
 	)

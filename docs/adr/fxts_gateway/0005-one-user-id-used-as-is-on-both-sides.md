@@ -12,7 +12,7 @@ with a mapping.
 A mapping table (`gateway_user_id ↔ trading_user_id`) is what a cross-service identity
 usually gets, and it would be needed if trading minted its own ids. It costs a join on
 every publish, a second id to keep unique, and a place where a mismatch can appear —
-for no benefit, because trading never looks a user up. `docs/adr/0009` there decides
+for no benefit, because trading never looks a user up. `docs/adr/fxts_gateway/0009` there decides
 that `user_id` there is an opaque label with no foreign key and no validation, so a
 mapping buys no safety and only adds a failure mode.
 
@@ -51,7 +51,7 @@ supplies in `POST /orders` is checked the same way before it is published.
 - A user's id is one value with one meaning in both databases, so a log line from
   either service can be read against the other without a lookup. It also means a
   gateway-side deletion has no echo in trading, which is why deleting a user with
-  accounts is refused (`409 accounts_exist`) rather than cascaded — `docs/TODO.md`
+  accounts is refused (`409 accounts_exist`) rather than cascaded — `docs/fxts_gateway/TODO.md`
   parks the `DELETE_ACCOUNT` command that would make it possible.
 - Trading can change its `user_id` semantics freely (it decides nothing with it), and
   the gateway remains the only place a user id is minted.

@@ -12,11 +12,11 @@ import (
 
 // This file is the streams' edge: what fxts_common's contract says becomes what
 // this API says. Decoding and structural refusal are the contract's
-// (fxts_common/wire, fxts_common/docs/MESSAGES.md); what stays here is the
+// (fxts_common/wire, docs/fxts_common/MESSAGES.md); what stays here is the
 // translation a caller of GET /ws/trades and GET /ws/quotes is promised, and the
 // two refusals that belong to a stream rather than to a contract — a command type
 // that moves an account rather than an order, and an event with no account to
-// send it to. See docs/adr/0006 for why field rules live here at all.
+// send it to. See docs/adr/fxts_gateway/0006 for why field rules live here at all.
 //
 // Money and prices cross this edge as the text the producer wrote. The contract
 // also holds them as exact decimals, and a stream that forwarded those would be
@@ -36,7 +36,7 @@ const (
 
 // Trade event statuses, spelled as this API spells them. fxts_trading writes
 // OK/REJECTED/FAILED, and the translation happens here rather than in a query: the
-// same rule that lowercases an order status (docs/adr/0006). `ok` says the
+// same rule that lowercases an order status (docs/adr/fxts_gateway/0006). `ok` says the
 // command took effect, never that a position is gone.
 const (
 	EventOK       = "ok"
@@ -77,7 +77,7 @@ const (
 // TradeEvent is one fx.trades message in this API's dialect. CommandID is kept
 // for one use only — quieting an exact duplicate — and is never sent: a caller
 // matches an event to its own request with order_id or close_id, which is the
-// only key it was ever given (docs/adr/0008). Detail is fxts_trading's own text,
+// only key it was ever given (docs/adr/fxts_gateway/0008). Detail is fxts_trading's own text,
 // for the logs; what a caller sees is MessageFor.
 type TradeEvent struct {
 	CommandID   uuid.UUID
@@ -134,7 +134,7 @@ func (e TradeEvent) Frame() TradeEventFrame {
 
 // StreamPlaceOrder is the data block of an accepted place_order event. Trading's
 // field names survive; `side` becomes this API's spelling. order_quote and
-// margin stay strings, because money cannot be a JSON float (docs/adr/0006).
+// margin stay strings, because money cannot be a JSON float (docs/adr/fxts_gateway/0006).
 type StreamPlaceOrder struct {
 	OrderID    string `json:"order_id"`
 	Symbol     string `json:"symbol"`

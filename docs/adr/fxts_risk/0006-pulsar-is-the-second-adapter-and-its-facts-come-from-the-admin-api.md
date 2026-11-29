@@ -6,7 +6,7 @@ Status: accepted. Supersedes [ADR-0003](0003-the-broker-seam-is-copied-and-kafka
 Amended by [ADR-0007](0007-the-shared-module-carries-the-plumbing-and-keeps-the-freshness-rule.md):
 this adapter is now `fxts_common/broker/pulsar`, and its fake admin API and real-broker
 tests moved with it. `PULSAR_ADMIN_URL` is required of every service whose kind is
-Pulsar rather than of this one alone (`fxts_common/docs/adr/0009`, `docs/adr/0009`).
+Pulsar rather than of this one alone (`docs/adr/fxts_common/0009`, `docs/adr/fxts_risk/0009`).
 Where the two facts come from is unchanged — this is what the shared adapter does.
 
 ## Context
@@ -87,7 +87,7 @@ trading's Pulsar profile maps that admin API onto the host's 8082.
   matters. Reading the policy over HTTP is a namespace `GET`, which answers it as
   `autoTopicCreationOverride`; the `…/policies/auto-topic-creation` path 404s, and
   `pulsar-admin namespaces set-auto-topic-creation` is the only way to write it. So
-  turning auto-creation off stays trading's stack's job (`docs/DEPLOYING.md`), and its
+  turning auto-creation off stays trading's stack's job (`docs/fxts_trading/DEPLOY.md`), and its
   `pulsar-topics` one-shot is what creates the topics at the contract's counts. What this
   service does instead is refuse the name itself, on both transports: a producer and a
   consumer are built from the set the gate verified, so an unverified name never becomes a

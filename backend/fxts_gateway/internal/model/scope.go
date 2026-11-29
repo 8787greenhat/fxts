@@ -14,7 +14,7 @@ const (
 // because the difference between them is not what they may do with their own
 // accounts: it is what a published command says about who sent it, and that is
 // decided from the users row at publish time. GATEWAY_ADMIN grants nothing here —
-// see docs/adr/0004.
+// see docs/adr/fxts_gateway/0004.
 //
 // An unrecognized role gets no scopes at all. The users table's CHECK makes that
 // impossible today; it stays a rule rather than a default so a future role cannot

@@ -3,7 +3,7 @@
 How to run `fxts_gateway` against a PostgreSQL server and a message queue you already
 operate. `compose.yaml` is a development convenience — this service's Postgres container
 and nothing else — and everything in it is replaceable. The gateway's three dependencies
-all live outside this repository: a database it owns, `fxts_trading`'s database read
+all live outside this service: a database it owns, `fxts_trading`'s database read
 through its published views, and the broker `fxts_trading` consumes from. A deployment
 that already runs Postgres and Kafka/Redpanda or Pulsar needs no container from either
 compose file, and running two brokers is the one thing it must not do: the gateway
@@ -21,10 +21,10 @@ lines are the ones that came out.
 |---|---|
 | One binary, plus its operator's tool | `go build ./cmd/server` and `go build ./cmd/accountctl`. Both Kafka and Pulsar adapters are compiled in — they come from `fxts_common/broker` — and `MQ_KIND` picks one at startup, so the artifact deployed to either broker is the same artifact. Both binaries read the same environment. |
 | A PostgreSQL it can write | `DATABASE_URL`, no default. It applies `internal/repo/schema.sql` on every start and owns three tables: `users`, `refresh_tokens`, `account_bindings`. |
-| A PostgreSQL it can read as a role that cannot write | `TRADING_DATABASE_URL`, no default. `fxts_trading`'s database, three `gateway_*` views, one role (`docs/adr/0002`). |
-| A broker it can produce to and read from | `KAFKA_BROKERS` or `PULSAR_URL` — and, under Pulsar, `PULSAR_ADMIN_URL`, which is what the startup gate and `consumer_lag` ask the cluster through (`docs/adr/0010`). The two streams consume `fx.trades` and `fx.quotes` under a group named after this instance, and acknowledge what they have fanned out, so there are offsets and a lag of ours (`docs/adr/0015`). |
+| A PostgreSQL it can read as a role that cannot write | `TRADING_DATABASE_URL`, no default. `fxts_trading`'s database, three `gateway_*` views, one role (`docs/adr/fxts_gateway/0002`). |
+| A broker it can produce to and read from | `KAFKA_BROKERS` or `PULSAR_URL` — and, under Pulsar, `PULSAR_ADMIN_URL`, which is what the startup gate and `fxts_gateway_consumer_lag` ask the cluster through (`docs/adr/fxts_gateway/0010`). The two streams consume `fx.trades` and `fx.quotes` under a group named after this instance, and acknowledge what they have fanned out, so there are offsets and a lag of ours (`docs/adr/fxts_gateway/0015`). |
 | A clock that agrees with `fxts_trading` | The command envelope is stamped here and judged there; token `exp` and `iat` are judged here. |
-| Two ports | `HOST:PORT` (`8080`) for callers, behind nginx; `HOST:DEBUG_PORT` (`8084`) for `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`, which the proxy must not route (`docs/adr/0011`). |
+| Two ports | `HOST:PORT` (`8080`) for callers, behind nginx; `HOST:DEBUG_PORT` (`8084`) for `/healthz`, `/readyz`, `/metrics` and `/debug/pprof`, which the proxy must not route (`docs/adr/fxts_gateway/0011`). |
 
 With a signing key, either DSN, `MQ_KIND`, or a broker endpoint that kind needs missing,
 the process exits at startup rather than guessing. Four starts, four reasons, each exit
@@ -47,16 +47,16 @@ both binaries check the broker settings before they can answer anything — incl
 ```
 
 The middle of the first block has no `config:` prefix because it comes from the shared
-environment reader, which all three services use (`docs/adr/0010`); the two signing-key
-lines are this repository's own check.
+environment reader, which all three services use (`docs/adr/fxts_gateway/0010`); the two signing-key
+lines are this service's own check.
 
 Build from a pinned release and record it in your deployment metadata: `go.mod` pins
-`github.com/kurotail/fxts_common` to a tag, and the command envelope is that module's
-contract (`fxts_common/docs/MESSAGES.md`). A gateway built against a different tag of it
+`github.com/kurotail/fxts/backend/fxts_common` to a tag, and the command envelope is that module's
+contract (`docs/fxts_common/MESSAGES.md`). A gateway built against a different tag of it
 than the `fxts_trading` it publishes to is a contract question you will answer from log
 lines. The toolchain matters too: `uuid` is a standard-library package in the patched
 Go this family builds with, so a stock `golang:1.27` image cannot compile any of the three
-services (`fxts_common/docs/adr/0001`).
+services (`docs/adr/fxts_common/0001`).
 
 ## Pointing it at an existing PostgreSQL
 
@@ -99,7 +99,7 @@ what a restart against an existing deployment looks like:
 Anything else is a deployment pointed at the wrong database, and the fix is the DSN, not
 the table.
 
-**A dedicated database** — the simplest thing, and the shape `docs/DATABASE.md` assumes:
+**A dedicated database** — the simplest thing, and the shape `docs/fxts_gateway/DATABASE.md` assumes:
 
 ```sql
 CREATE ROLE fxts_gateway_app LOGIN PASSWORD '…';
@@ -154,7 +154,7 @@ The read pool has a second ceiling the server cannot raise for you — the role'
 connection limit, below.
 
 Nothing here opens a transaction: the DDL is one multi-statement `Exec`, and token rotation
-is a single statement (`docs/DATABASE.md`, "Queries"). So no session state is held across
+is a single statement (`docs/fxts_gateway/DATABASE.md`, "Queries"). So no session state is held across
 statements and the server settings that matter are the cluster-wide ones:
 
 | Setting | What to make sure of |
@@ -186,10 +186,12 @@ protocol — and the read pool needs the same setting if it sits behind the same
 The three views are created by `fxts_trading`'s schema at its startup, so the grant runs
 after trading has started at least once against that database:
 
-Run it from a `fxts_trading` checkout, where the script is `scripts/readonly-role.sql`:
+Run it from the repository root, where that script is
+`backend/fxts_trading/scripts/readonly-role.sql`:
 
 ```bash
-psql 'postgres://<trading-owner>@db-host:5432/fxts_trading' -f scripts/readonly-role.sql
+psql 'postgres://<trading-owner>@db-host:5432/fxts_trading' \
+  -f backend/fxts_trading/scripts/readonly-role.sql
 ```
 
 That script is idempotent and creates `fxts_gateway` with `CONNECT`, `USAGE` and `SELECT`
@@ -242,7 +244,7 @@ ceiling must stay under 20 — four instances at the default 5 is exactly 20, an
 instance is a deployment that fails only under load, because the startup `Ping` needs a
 single connection. `503 trading_unavailable` is the only thing a request shows — the
 Postgres error behind it is never logged — so `psql` as the role is how you tell this
-ceiling apart from a wrong grant, and `docs/PRODUCTION.md` says which of the two to take.
+ceiling apart from a wrong grant, and `docs/fxts_gateway/PRODUCTION.md` says which of the two to take.
 
 ```sql
 SELECT count(*) FROM pg_stat_activity WHERE usename = 'fxts_gateway';
@@ -255,7 +257,7 @@ Two things the deployed process does **not** need:
 
 - No writes anywhere in trading's database, and no `gateway_*` table standing in for a
   view: `repo.RequireViews` accepts `relkind` `v` or `m` only, so a copied table is a
-  startup failure rather than a silent drift (`docs/DATABASE.md`).
+  startup failure rather than a silent drift (`docs/fxts_gateway/DATABASE.md`).
 - No `TRADING_DATABASE_URL_ADMIN`. That variable exists for `internal/repo/views_test.go`,
   which needs trading's owner to seed rows it then reads back as `fxts_gateway`. The
   deployed process never reads it, and putting it in a production environment file buys
@@ -264,20 +266,20 @@ Two things the deployed process does **not** need:
 ## Pointing it at an existing Kafka or Redpanda
 
 The gateway produces and consumes: order commands and account provisioning go out, and
-the two live streams read `fx.trades` and `fx.quotes` back (`docs/adr/0007`). Four topics
+the two live streams read `fx.trades` and `fx.quotes` back (`docs/adr/fxts_gateway/0007`). Four topics
 matter, and all four belong to trading's contract
-(`fxts_common/docs/MESSAGES.md`):
+(`docs/fxts_common/MESSAGES.md`):
 
 | Topic | Variable | Partitions | Who consumes it |
 |---|---|---|---|
 | `fx.orders` | `TOPIC_ORDERS` | 6 | `fxts_trading`, shared group |
 | `fx.accounts` | `TOPIC_ACCOUNTS` | 6 | `fxts_trading`, shared group |
-| `fx.trades` | `TOPIC_TRADES` | 6 | this gateway, one group **per instance** (`docs/adr/0007`) |
+| `fx.trades` | `TOPIC_TRADES` | 6 | this gateway, one group **per instance** (`docs/adr/fxts_gateway/0007`) |
 | `fx.quotes` | `TOPIC_QUOTES` | 1 | this gateway and `fxts_trading`, each per instance |
 
 Names are configurable, so an existing cluster can use its own naming; trading must be
 configured with the same names, because it consumes the two command topics and its own
-`cmd/loadgen` is what produces `fx.quotes` (`fxts_common/docs/MESSAGES.md`).
+`cmd/loadgen` is what produces `fx.quotes` (`docs/fxts_common/MESSAGES.md`).
 
 **Create the topics yourself, with trading's counts, and turn auto-creation off.** The
 Kafka client is built without `kgo.AllowAutoTopicCreation()`, so a missing topic is a
@@ -294,7 +296,7 @@ Verified on 2026-11-28 against a cluster with auto-creation disabled, pointing
 `TOPIC_ORDERS` at a name that did not exist:
 
 ```
-2026-11-28T03:01:59.562+08:00 ERROR kafka: topics do not exist: fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (fxts_common/docs/adr/0003)
+2026-11-28T03:01:59.562+08:00 ERROR kafka: topics do not exist: fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (docs/adr/fxts_common/0003)
 exit=1
 ```
 
@@ -307,7 +309,7 @@ never lands.
 which is what makes a `202` mean something to the caller — but "the leader acked it" is not
 "it survived a leader loss". At replication factor 1, losing that leader loses a command a
 client was told was accepted, and trading's deduplication can only make a duplicate
-harmless: it cannot invent a command that never arrived (`docs/adr/0003`). Retention on the
+harmless: it cannot invent a command that never arrived (`docs/adr/fxts_gateway/0003`). Retention on the
 command topics has to outlast trading's consumer lag, since offsets there are committed
 only after trading's write committed.
 
@@ -334,15 +336,17 @@ unless a client opts out, and `fxts_common/broker/kafka` does not, so the broker
 deduplicates a retry inside one producer session. Trading's `order_id` primary key is still
 what answers `duplicate` rather than double-executing, and it is still what covers the case
 idempotence does not: a publish that reached the broker before this process died and is sent
-again after, under a new producer id (`docs/adr/0003`, `docs/adr/0016`). It needs a broker
+again after, under a new producer id (`docs/adr/fxts_gateway/0003`, `docs/adr/fxts_gateway/0016`). It needs a broker
 that supports idempotent producer sessions — Kafka 0.11 or newer, Redpanda among them — and
 franz-go falls back to non-idempotent writes when the broker reports it unsupported, so an
 old broker behaves as this service used to rather than failing to start.
 
-**A broker that is not reachable stops the process**, with the reason:
+**A broker that is not reachable stops the process**, with the reason. Verified on
+2026-11-29 by pointing `KAFKA_BROKERS` at a port nothing listens on, with both databases
+reachable so the gate is the step that fails:
 
 ```
-2026-11-25T16:55:16.221+08:00 ERROR server: cannot check whether topic "fx.orders" exists: broker: metadata request for fx.orders: unable to dial: dial tcp 127.0.0.1:9092: connect: connection refused
+2026-11-29T00:21:13.838+08:00 ERROR kafka: broker unreachable at 127.0.0.1:9099: unable to dial: dial tcp 127.0.0.1:9099: connect: connection refused
 exit=1
 ```
 
@@ -350,15 +354,15 @@ A crash loop here is the correct behaviour, and it is the reason an orchestrator
 restart rather than page on a startup failure: the alternative is a service answering `202`
 while publishing nothing. During a request, a publish failure answers
 `503 order_publish_failed` and nothing is retried or stored: the command exists nowhere
-(`docs/adr/0003`), and the client has no id to retry it with (`GLOSSARY.md`, "Command id").
+(`docs/adr/fxts_gateway/0003`), and the client has no id to retry it with (`GLOSSARY.md`, "Command id").
 
 ## Pointing it at an existing Pulsar
 
 `MQ_KIND=pulsar` needs two URLs: `PULSAR_URL=pulsar://broker:6650` for the traffic and
-`PULSAR_ADMIN_URL=http://broker:8080` for the questions (`docs/adr/0010`,
-`fxts_common/docs/adr/0009`). The admin endpoint is not optional: the Go client has no
+`PULSAR_ADMIN_URL=http://broker:8080` for the questions (`docs/adr/fxts_gateway/0010`,
+`docs/adr/fxts_common/0009`). The admin endpoint is not optional: the Go client has no
 `TopicExists`, so asking whether the topics already exist is an admin call, and
-`consumer_lag` is read the same way. Naming the kind without it is a startup failure
+`fxts_gateway_consumer_lag` is read the same way. Naming the kind without it is a startup failure
 (verified 2026-11-28):
 
 ```
@@ -379,12 +383,12 @@ TOPIC_QUOTES=persistent://fx/trading/fx.quotes
 **Auto-creation must be off, or the deployment can still get a topic of the wrong type.**
 The gate asks the admin API for metadata and refuses a name it cannot see
 (`fxts_common/broker/pulsar`), which is why nothing here can conjure a topic by asking for it
-(`fxts_common/docs/adr/0003`). A namespace with auto-creation enabled is still a hazard:
+(`docs/adr/fxts_common/0003`). A namespace with auto-creation enabled is still a hazard:
 whatever else creates a topic gets the namespace's default type, which is `non-partitioned`,
 and a partitioned topic's count cannot be changed after it exists — so the quiet outcome is a
 topic that can never be widened. Per-account ordering does not depend on the partition count
 (`Key_Shared` dispatches on the message key at the consumer, as
-`fxts_trading/docs/DEPLOYING.md` explains), but the spread across brokers does. Create
+`docs/fxts_trading/DEPLOY.md` explains), but the spread across brokers does. Create
 everything partitioned first, then disable auto-creation:
 
 ```bash
@@ -406,7 +410,7 @@ The namespace's other policy is the one this service can be hurt by: a namespace
 `delete_when_no_subscriptions` removes a command topic that `fxts_trading` has not
 subscribed to yet — before trading has started, or after it has been stopped for long
 enough. That is a startup failure naming the topic rather than an outage, and trading's
-`DEPLOYING.md` is where the two policies and their measurements are argued.
+`docs/fxts_trading/DEPLOY.md` is where the two policies and their measurements are argued.
 
 **Producers are cached per topic for the life of the process**, built on first use. The
 client closes a producer whose topic the broker reports gone, and the gateway drops its
@@ -418,7 +422,7 @@ deleted is enough, without restarting anything.
 producer uses and the ones this service had, with the blocking reversed because the shared
 adapter's other caller is a decision loop that must not stall). A caller therefore gets
 `503 order_publish_failed` as soon as the queue is full instead of after a wait
-(`docs/adr/0016`). `SendTimeout` is still 5 seconds, so a broker that accepts the message but
+(`docs/adr/fxts_gateway/0016`). `SendTimeout` is still 5 seconds, so a broker that accepts the message but
 stops answering shows up as that same `503` after up to five seconds rather than as a hung
 request.
 
@@ -438,7 +442,7 @@ defaulting to the hostname and to `0` when the hostname is not usable. Every ins
 receive every message, because a trade stream is filtered by ownership afterwards: an
 instance holding half the topic can only ever stream half of a user's events. Pulsar has no
 broadcast subscription, so a distinct subscription name per instance is the mechanism, and
-Kafka gets the same shape from a distinct group per instance (`docs/adr/0007`).
+Kafka gets the same shape from a distinct group per instance (`docs/adr/fxts_gateway/0007`).
 
 Two consequences of that naming:
 
@@ -457,9 +461,9 @@ Two consequences of that naming:
 **Both topics start at the topic's end, and everything read is acknowledged.** A gateway
 that replayed a topic on every start would flood sockets that have no use for it — a quote
 batch from an hour ago is not a price, and an order event from yesterday is already in
-`GET /orders` (`docs/adr/0008`). "Start at the end" applies to a group or subscription that
+`GET /orders` (`docs/adr/fxts_gateway/0008`). "Start at the end" applies to a group or subscription that
 has no position: because the hub now acknowledges what it has fanned out
-(`docs/adr/0015`), an instance that restarts under the same `INSTANCE_ID` resumes where it
+(`docs/adr/fxts_gateway/0015`), an instance that restarts under the same `INSTANCE_ID` resumes where it
 stopped and reads what the topic still holds from the gap.
 
 | Driver | Offsets | What the broker sees |
@@ -468,10 +472,10 @@ stopped and reads what the topic still holds from the gap.
 | Pulsar | acknowledged per message, after the fan-out | a real cursor, whose backlog is worth watching |
 
 That is what makes `fxts_gateway_consumer_lag{topic}` a number on both transports
-(`docs/adr/0013`), and it means a restart has a consequence worth stating: a caller who
+(`docs/adr/fxts_gateway/0013`), and it means a restart has a consequence worth stating: a caller who
 connects a second after one may be handed events published during the gap, bounded by the
 topic's retention — the broker's memory, not this process's, and still no endpoint offers
-catch-up on request (`docs/adr/0008`).
+catch-up on request (`docs/adr/fxts_gateway/0008`).
 
 Measured on 2026-11-28 on the local stack, with the gateway stopped for the ~14 seconds
 `cmd/loadgen` was publishing:
@@ -493,7 +497,7 @@ since no socket was open.
 retained for trading's consumers and for whoever is debugging, and the retention window is
 now also how long a restart can catch up on. Keep retention past trading's worst lag plus
 the window you want to be able to read by hand; a gap longer than the retention is
-unrecoverable however the group is named (`docs/adr/0008`).
+unrecoverable however the group is named (`docs/adr/fxts_gateway/0008`).
 
 **A consumer that dies does not take the sockets with it.** The process goes back to the
 broker with a backoff from 250 ms to 10 s, and each open connection is told, once per
@@ -508,7 +512,7 @@ INFO stream: reading stream=quotes
 Between the first two lines a caller gets `{"type":"status","reason":"stream_paused"}` and
 then `stream_resumed`, with the gap in between unrecoverable. Closing the sockets instead
 would make a caller re-authenticate and re-choose its accounts for an outage lasting one
-retry (`docs/adr/0007`).
+retry (`docs/adr/fxts_gateway/0007`).
 
 Verified on 2026-11-28 against the local stack — PostgreSQL on 5432 and 5433, Redpanda on
 9092, `INSTANCE_ID` left unset so the hostname is the instance. These two follow the startup
@@ -526,15 +530,15 @@ A missing stream topic stops the process in the same words as a missing command 
 because the gate is one pass over every topic this process touches:
 
 ```
-2026-11-28T03:11:28.722+08:00 ERROR kafka: topics do not exist: fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (fxts_common/docs/adr/0003)
+2026-11-28T03:11:28.722+08:00 ERROR kafka: topics do not exist: fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (docs/adr/fxts_common/0003)
 exit=1
 ```
 
 Point two of them at names that do not exist and both are named in the one line, so a
-deployment with two typos is one restart rather than two (`docs/adr/0010`):
+deployment with two typos is one restart rather than two (`docs/adr/fxts_gateway/0010`):
 
 ```
-2026-11-28T03:11:28.961+08:00 ERROR kafka: topics do not exist: fx.also.nope (UNKNOWN_TOPIC_OR_PARTITION), fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (fxts_common/docs/adr/0003)
+2026-11-28T03:11:28.961+08:00 ERROR kafka: topics do not exist: fx.also.nope (UNKNOWN_TOPIC_OR_PARTITION), fx.nope (UNKNOWN_TOPIC_OR_PARTITION) — they are created by a one-shot or an operator before the service starts, and nothing here creates them (docs/adr/fxts_common/0003)
 exit=1
 ```
 
@@ -557,15 +561,15 @@ frame: {"type":"quote_batch","timestamp":"2026-11-27T18:59:12.597455657Z","quote
 ```
 
 Prices cross this edge as the ten-digit text trading published them, never as a float
-(`docs/adr/0012`), and the snapshot is what a caller that connects between two batches is
+(`docs/adr/fxts_gateway/0012`), and the snapshot is what a caller that connects between two batches is
 handed. `fxts_gateway_quote_symbols` and `fxts_gateway_quote_age_seconds` say the same thing
-without a socket (`docs/adr/0013`): `0` and no age line is an idle topic, a growing age is a
+without a socket (`docs/adr/fxts_gateway/0013`): `0` and no age line is an idle topic, a growing age is a
 producer that stopped.
 
 **Not everything on `fx.trades` is an order event, and this edge says so rather than
 forwarding it.** Trading publishes account events on that topic too, and it answers a command
 it judged stale before it read the payload, which is an event that cannot name an account
-(`fxts_common/docs/MESSAGES.md`). Each is refused with one `WARN` and counted, so the noise is
+(`docs/fxts_common/MESSAGES.md`). Each is refused with one `WARN` and counted, so the noise is
 bounded by something you can watch rather than by a log level:
 
 ```
@@ -577,7 +581,7 @@ On the restart measured in "Verifying a deployment" below, the process resumed f
 committed position and read 19,005 messages on `fx.trades`, refusing 1,000 of them — all
 account events — and `/metrics` reported exactly the log's number:
 `fxts_gateway_messages_refused_total{topic="fx.trades"} 1000` against
-`messages_received_total{topic="fx.trades"} 19005`.
+`fxts_gateway_messages_received_total{topic="fx.trades"} 19005`.
 
 The other refusal came from a clock, on an earlier run of the same stack where `cmd/loadgen`
 was publishing behind a trading consumer far enough behind to judge commands stale. Trading
@@ -589,11 +593,11 @@ messages on the topic were all `OK` with an account id — the no-account class 
 own. That is how the two are told apart: `fxts_gateway_messages_refused_total{topic}` rising
 with `fxts_trading_rejections_total{code="STALE_COMMAND"}` rising with it is trading's lag or
 someone's clock, and a refusal count that only ever names `CREATE_ACCOUNT` is this edge doing
-its job on an account topic that shares the name (`docs/adr/0012`, `docs/adr/0013`).
+its job on an account topic that shares the name (`docs/adr/fxts_gateway/0012`, `docs/adr/fxts_gateway/0013`).
 
 The consequence belongs to the caller rather than to the log: a command refused here has no
 frame, so a `POST /orders` that trading answered with `STALE_COMMAND` leaves that caller
-holding an `order_id` that never appears in `GET /orders` either (`docs/adr/0003`). It is
+holding an `order_id` that never appears in `GET /orders` either (`docs/adr/fxts_gateway/0003`). It is
 another reason a deployment should keep its clocks honest and its broker lag small
 ("Clocks are part of the deployment" below): staleness is a rejection this service cannot
 report.
@@ -605,7 +609,7 @@ nothing in it that a second instance has to know about the first. Two things are
 instance rather than per deployment, and both are worth knowing before scaling:
 
 - **The order limit.** `ORDER_RATE_PER_USER_PER_SEC` is an in-memory token bucket held by
-  `internal/handler`, so N instances let one user publish N × the ceiling. `docs/TODO.md`
+  `internal/handler`, so N instances let one user publish N × the ceiling. `docs/fxts_gateway/TODO.md`
   has the shared-counter option and why it is not built.
 - **The refresh-token purge.** Every instance sweeps every `TOKEN_SWEEP_INTERVAL`. One row
   per user makes the duplicate work trivial and the delete is idempotent, but N instances
@@ -619,7 +623,7 @@ instance rather than per deployment, and both are worth knowing before scaling:
   one user. They are memory ceilings, not politeness: every connection is a goroutine pair
   and a queue of up to `WS_SEND_QUEUE_MAX` frames.
 - **The consumer group names.** `INSTANCE_ID` has to be unique per process, not per host
-  (`docs/adr/0007`). Two instances that resolve the same name read as one consumer, and each
+  (`docs/adr/fxts_gateway/0007`). Two instances that resolve the same name read as one consumer, and each
   then streams part of the topic while looking healthy. A rolling deploy that overlaps an
   old and a new instance on one host is exactly that situation, so give each process its own
   `INSTANCE_ID` rather than relying on the hostname.
@@ -632,7 +636,7 @@ A restart is not an event for the request path — SIGINT and SIGTERM drain in-f
 requests for ten seconds, and the purge finishes the batch already running before the pools
 close — but drain does not make a rolling deploy lossless. A request cut off mid-publish may
 or may not have reached the broker, and the client has no id with which to ask
-(`docs/adr/0003`). Roll when order traffic is low rather than claiming the swap is free.
+(`docs/adr/fxts_gateway/0003`). Roll when order traffic is low rather than claiming the swap is free.
 
 ## The whole environment
 
@@ -647,22 +651,22 @@ should not have — `TRADING_DATABASE_URL_ADMIN`, under the read grant.
 | `DATABASE_URL`                      | —                                   | libpq-style DSN; TLS, pooler and exec-mode options go here.                                                                                                                                                             |
 | `DB_MAX_CONNS`                      | 10                                  | Pool ceiling on this service's own database, per instance.                                                                                                                                                              |
 | `HOST` / `PORT`                     | `0.0.0.0` / `8080`                  | Bind address. nginx terminates TLS and proxies to this.                                                                                                                                                                 |
-| `DEBUG_PORT`                        | `8084`                              | The operational port: `/healthz`, `/readyz`, `/metrics`, `/debug/pprof`. `0` turns it off, which removes readiness and metrics from the deployment (`docs/adr/0011`).                                                     |
+| `DEBUG_PORT`                        | `8084`                              | The operational port: `/healthz`, `/readyz`, `/metrics`, `/debug/pprof`. `0` turns it off, which removes readiness and metrics from the deployment (`docs/adr/fxts_gateway/0011`).                                                     |
 | `TOKEN_SWEEP_INTERVAL`              | 5m                                  | How often expired refresh tokens are purged. A Go duration; `0` turns the purge off and logs a warning.                                                                                                                 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | —                                   | Optional seed pair, used only when no admin exists yet. Both must be set; a malformed pair fails the deploy in that case and an existing admin makes the pair a no-op whatever it says (`docs/TODO.md`, Configuration). |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | —                                   | Optional seed pair, used only when no admin exists yet. Both must be set; a malformed pair fails the deploy in that case and an existing admin makes the pair a no-op whatever it says (`docs/fxts_gateway/TODO.md`, Configuration). |
 | `LOG_LEVEL`                         | `info`                              | `debug`, `info`, `warn`, `error`, anything else being `info`. `debug` dumps request bodies with credential and token fields redacted.                                                                                   |
 | `TRADING_DATABASE_URL`              | —                                   | `fxts_trading`'s database, as the read-only role. TLS options here too.                                                                                                                                                 |
 | `TRADING_DB_MAX_CONNS`              | 5                                   | Ceiling on that pool, per instance. The role's own limit of 20 bounds it further.                                                                                                                                       |
-| `MQ_KIND`                            | —                                    | `kafka` or `pulsar`. Fatal if unset or misspelled, in both binaries: neither kind is a default, and a gateway with no broker would answer `POST /orders` with `503` forever (`docs/adr/0010`).           |
+| `MQ_KIND`                            | —                                    | `kafka` or `pulsar`. Fatal if unset or misspelled, in both binaries: neither kind is a default, and a gateway with no broker would answer `POST /orders` with `503` forever (`docs/adr/fxts_gateway/0010`).           |
 | `KAFKA_BROKERS`                      | —                                    | Comma-separated seed brokers, when `MQ_KIND=kafka`. The client refreshes metadata itself, so seeds are only how it finds the cluster. An empty entry — a trailing comma — is refused rather than dropped. |
 | `PULSAR_URL`                         | —                                    | Pulsar service URL, when `MQ_KIND=pulsar`.                                                                                                                                                               |
-| `PULSAR_ADMIN_URL`                 | —                                    | Pulsar's HTTP admin endpoint, required under `MQ_KIND=pulsar`: it is how the startup gate asks whether the topics exist and how `consumer_lag` is read (`docs/adr/0010`, `fxts_common/docs/adr/0009`).                                                                |
-| `TOPIC_ORDERS`                       | `fx.orders`                          | What `POST /orders` publishes to. The contract's name, so a deployment that says nothing publishes where `fxts_trading` is already listening; an override is a deploy where two services agreed to disagree (`docs/adr/0010`). |
+| `PULSAR_ADMIN_URL`                 | —                                    | Pulsar's HTTP admin endpoint, required under `MQ_KIND=pulsar`: it is how the startup gate asks whether the topics exist and how `fxts_gateway_consumer_lag` is read (`docs/adr/fxts_gateway/0010`, `docs/adr/fxts_common/0009`).                                                                |
+| `TOPIC_ORDERS`                       | `fx.orders`                          | What `POST /orders` publishes to. The contract's name, so a deployment that says nothing publishes where `fxts_trading` is already listening; an override is a deploy where two services agreed to disagree (`docs/adr/fxts_gateway/0010`). |
 | `TOPIC_ACCOUNTS`                     | `fx.accounts`                        | What `cmd/accountctl` publishes to. Same default, and it is the only topic that process asks the broker about.                                                                                           |
 | `ORDER_RATE_PER_USER_PER_SEC`       | 5                                   | Per-user ceiling on `POST /orders`, per instance. `0` refuses every order command — a deployment that means to stop them.                                                                                               |
 | `TOPIC_TRADES`                       | `fx.trades`                          | What `GET /ws/trades` reads. A socket that answers `101` and then delivers nothing is worse than no socket, so the gate checks it exists.                                                                |
 | `TOPIC_QUOTES`                       | `fx.quotes`                          | What `GET /ws/quotes` reads, same rule. Nothing in `fxts_trading` produces it except `cmd/loadgen`, so an idle topic is a normal deployment rather than a broken consumer.                               |
-| `INSTANCE_ID`                       | hostname, else `0`                  | Names this instance's consumer groups. Unique per **process**, not per host: two instances that resolve one name split the topic between them (`docs/adr/0007`).                                                        |
+| `INSTANCE_ID`                       | hostname, else `0`                  | Names this instance's consumer groups. Unique per **process**, not per host: two instances that resolve one name split the topic between them (`docs/adr/fxts_gateway/0007`).                                                        |
 | `GROUP_TRADES`                      | `fxts-gateway-trades-<INSTANCE_ID>` | Group or subscription for `fx.trades`. Set it only to match a name the broker already has; `fxts-trading-…` is refused at startup.                                                                                      |
 | `GROUP_QUOTES`                      | `fxts-gateway-quotes-<INSTANCE_ID>` | Same for `fx.quotes`. A Pulsar subscription left by a retired instance is unsubscribed by hand.                                                                                                                         |
 | `WS_MAX_CONNECTIONS`                | 1000                                | Open streams on this instance; above it an upgrade answers `503 stream_limit`. A memory ceiling, since each socket is a goroutine pair and a queue.                                                                     |
@@ -674,7 +678,7 @@ should not have — `TRADING_DATABASE_URL_ADMIN`, under the read grant.
 
 Configuration comes from the process environment and nothing else: the binary never opens
 `.env`, and `compose.yaml` does not either — that file is a convenience for the shell, and
-the documented way to use it is `set -a; . ./.env; set +a` (`README.md`, `docs/API.md`).
+the documented way to use it is `set -a; . ./.env; set +a` (`fxts_gateway/README.md`, `docs/fxts_gateway/API.md`).
 Sourcing it *overwrites* whatever was exported in that shell, so an exported variable only
 wins if you do not source the file. Under systemd, use `EnvironmentFile` and keep the two
 apart.
@@ -688,7 +692,7 @@ host that is 30 seconds behind looks like from here: every `POST /orders` answer
 pending`, the client polls `GET /orders`, and the order never appears — because trading
 rejected the command as stale. Nothing here counts those rejections; trading's
 `fxts_trading_rejections_total{code="STALE_COMMAND"}` is the only place the failure is visible
-(`fxts_trading/docs/DEPLOYING.md`). On this side the same period arrives as
+(`docs/fxts_trading/DEPLOY.md`). On this side the same period arrives as
 `WARN stream: cannot use a trade message error=trade event names no account`, because trading
 answers a stale command before it reads the payload and such an event cannot name an account
 ("Consuming the two live streams" above).
@@ -703,7 +707,7 @@ The same clock decides how this service spells a timestamp. A process's zone com
 owns — a user's `created_at` and `updated_at`, an account's `created_at` — are rendered in
 it: the same account row answered `"2026-11-28T03:38:41.604349+08:00"` from a process that
 inherited this host's zone and `"2026-11-27T19:38:41.604349Z"` from one run with `TZ=UTC`.
-Neither is wrong, and a caller has to parse rather than assume (`docs/API.md`). Set `TZ` in
+Neither is wrong, and a caller has to parse rather than assume (`docs/fxts_gateway/API.md`). Set `TZ` in
 the environment file anyway, so every instance of one deployment answers the same way and
 the log lines that explain a request are stamped in a zone you chose rather than the
 machine's. Everything derived from `fxts_trading`'s bigint nanoseconds — order timestamps,
@@ -733,15 +737,15 @@ WantedBy=multi-user.target
 
 `ExecStart` is the binary from `go build ./cmd/server`, installed under whatever name you
 prefer; `MemoryMax` has to cover `WS_MAX_CONNECTIONS` sockets at their send-queue limit,
-which is the biggest thing this process holds (`docs/PRODUCTION.md`). `TimeoutStopSec` is
+which is the biggest thing this process holds (`docs/fxts_gateway/PRODUCTION.md`). `TimeoutStopSec` is
 above the ten-second drain, so the process is not killed while a request is still answering
 or a purge batch is still running. Keep the environment file 0600 and owned by the service
-user: it holds both signing keys, and `docs/PRODUCTION.md` says what those keys are worth to
+user: it holds both signing keys, and `docs/fxts_gateway/PRODUCTION.md` says what those keys are worth to
 anyone who reads them.
 
 Keep `HOST` on an interface only nginx can reach. The gateway never reads `X-Forwarded-*`,
 so nothing can spoof its way into a decision here — but that also means nothing here can
-tell a real client address, which is why the edge rules in `docs/PRODUCTION.md` are nginx's
+tell a real client address, which is why the edge rules in `docs/fxts_gateway/PRODUCTION.md` are nginx's
 job.
 
 ## Verifying a deployment
@@ -754,7 +758,7 @@ Each covers something the previous one cannot. Everything quoted here is from on
 its default 8084.
 
 1. **The operational port answers.** This is what a load balancer and a monitor look at, and
-   it needs no token, no database and no broker request (`docs/adr/0011`):
+   it needs no token, no database and no broker request (`docs/adr/fxts_gateway/0011`):
 
    ```
    $ curl -s http://127.0.0.1:8084/healthz ; curl -s http://127.0.0.1:8084/readyz
@@ -766,13 +770,13 @@ its default 8084.
    pools pinged, trading's views present, the topics gate passed, the two stream consumers
    started — and answers `not ready` again while a drain is running, which is how a rolling
    deploy stops sending work to a process that is leaving. `/metrics` is the Prometheus text of
-   every series in `docs/PRODUCTION.md`, and `/debug/pprof/` answers `200` on the same port.
+   every series in `docs/fxts_gateway/PRODUCTION.md`, and `/debug/pprof/` answers `200` on the same port.
 
    A freshly started process prints only the gauges. The labelled counters
-   (`messages_received_total`, `consumer_lag`, `commands_published_total`,
-   `frames_dropped_total`, `stream_rejections_total`) appear at their first event, because a
+   (`fxts_gateway_messages_received_total`, `fxts_gateway_consumer_lag`, `fxts_gateway_commands_published_total`,
+   `fxts_gateway_frames_dropped_total`, `fxts_gateway_stream_rejections_total`) appear at their first event, because a
    zero series with labels is a claim about a topic this instance has never fetched
-   (`docs/adr/0013`).
+   (`docs/adr/fxts_gateway/0013`).
 
    ```
    $ curl -s http://127.0.0.1:8084/metrics | grep '^fxts_gateway'
@@ -798,11 +802,11 @@ its default 8084.
    Read the last three lines of that block as a diagnosis: eight symbols held with an age of
    934 seconds is a quote producer that stopped fifteen minutes ago, and `0` on both stream
    gauges is nobody connected. On Kafka, a topic this instance has never fetched reports no
-   `consumer_lag` series at all rather than a `0` (`fxts_common/broker/kafka`), so "no series"
+   `fxts_gateway_consumer_lag` series at all rather than a `0` (`fxts_common/broker/kafka`), so "no series"
    and "zero lag" are different statements and only one of them is reassuring.
 
 2. **The caller port refuses those paths.** They are not on the tree nginx routes, and that is
-   the point — a `/metrics` a client can reach is a pprof a client can reach (`docs/adr/0011`):
+   the point — a `/metrics` a client can reach is a pprof a client can reach (`docs/adr/fxts_gateway/0011`):
 
    ```
    $ curl -s http://127.0.0.1:8085/healthz
@@ -832,19 +836,29 @@ its default 8084.
    ```
 
    The two `streaming` lines name the group this instance reads under, which is the only place
-   that answer is written down (`docs/adr/0007`), and `instance identity` is the `INSTANCE_ID`
+   that answer is written down (`docs/adr/fxts_gateway/0007`), and `instance identity` is the `INSTANCE_ID`
    they were built from. `debug server listening` is the shared module's own line about the
    same port (`fxts_common/debug`). The two `reading` lines come after `listening` because a
    stream is a goroutine rather than a gate, and they are what says the topics have a broker at
    all.
 
    That `WARN` is the true state of a deployment that set neither admin pair, and it is the one
-   startup line not to ignore (`docs/TODO.md`, Configuration). Failure modes are exit 1 naming
-   the reason: an unset variable, an unreachable database, missing views, a missing topic — the
-   first three quoted above, and a missing view is this:
+   startup line not to ignore (`docs/fxts_gateway/TODO.md`, Configuration). Every failure mode is
+   exit 1 naming the reason, and they surface in the order the checks run — a config value, this
+   service's own database, trading's views, the broker. A database that is not listening, from a
+   real run against a port nothing holds:
 
    ```
-   2026-11-25T16:55:16.286+08:00 ERROR repo: fxts_trading's database has no view gateway_accounts, gateway_orders, gateway_closes; start fxts_trading once and run its scripts/readonly-role.sql
+   2026-11-29T00:21:51.448+08:00 ERROR repo: cannot reach the database: failed to connect to `user=fxts database=fxts_trading`: 127.0.0.1:5599 (127.0.0.1): dial error: dial tcp 127.0.0.1:5599: connect: connection refused
+   exit=1
+   ```
+
+   An unset variable (`config: JWT_KEY is not set`, quoted earlier) and a missing topic
+   (`kafka: topics do not exist: …`, quoted earlier) bookend that. A view nobody published is
+   the step between the two pools:
+
+   ```
+   2026-11-29T01:17:01.435+08:00 ERROR repo: fxts_trading's database has no view gateway_accounts, gateway_orders, gateway_closes; start fxts_trading once and run backend/fxts_trading/scripts/readonly-role.sql
    ```
 
 4. **An unauthenticated request answers the envelope**, which proves the HTTP layer and the
@@ -888,7 +902,7 @@ its default 8084.
 
    Fifty-ish milliseconds on a wrong password is the cost of the hash, not of the database: the
    same cost for an unknown username is deliberate, so timing does not list accounts
-   (`docs/AUTH.md`).
+   (`docs/fxts_gateway/AUTH.md`).
 
 6. **A real token, then the paths that reach trading.** Signup answers `201` with the user and
    no tokens, so get the token from `POST /auth/login` (or the seeded admin). `GET /accounts`
@@ -902,9 +916,9 @@ its default 8084.
    ```
 
    Money in that body is fixed-scale text, not a number, because it crossed a view and this
-   service does not round it (`docs/DATABASE.md`). An account with nothing open reports
+   service does not round it (`docs/fxts_gateway/DATABASE.md`). An account with nothing open reports
    `0` and `"0.0000000000"` rather than an empty string — trading publishes orders, not
-   aggregates, so there is no aggregate row for it (`docs/adr/0017`), and a check that
+   aggregates, so there is no aggregate row for it (`docs/adr/fxts_gateway/0017`), and a check that
    expected `""` was checking the absence of a row rather than the state of the account.
    `GET /orders` is the same shape with a cursor: `{"items":[],"next_cursor":null}` when
    the user has none. A `503 trading_unavailable` is trading's database, not the caller.
@@ -912,7 +926,7 @@ its default 8084.
 7. **Publish through it.** `cmd/accountctl` mints an account id, records the binding, publishes
    `CREATE_ACCOUNT`, and then watches `gateway_accounts` for ten seconds to report whether
    trading applied it — the publish path plus trading's consumer, reported rather than assumed
-   (`docs/adr/0001`):
+   (`docs/adr/fxts_gateway/0001`):
 
    ```
    2026-11-28T02:57:31.936+08:00 INFO service: command published topic=fx.accounts command_id=01a21e5e-b11c-7ceb-b21a-25e7fa0e6632 command_type=CREATE_ACCOUNT source=ACCOUNTCTL user_id=01a21e5e-9ede-7c4e-a19d-5da95c6e3eba account_id=01a21e5e-b11a-779f-8a0f-1bf0152e3bdb
@@ -934,14 +948,14 @@ its default 8084.
    {"order_id":"01a21e60-c6bb-7863-9f1b-0f4fe35c7e7c","symbol":"EURUSD","status":"open","amount":1000}
    ```
 
-   There is no `command_id` in that body to retry with (`docs/adr/0003`), and `pending` is not
+   There is no `command_id` in that body to retry with (`docs/adr/fxts_gateway/0003`), and `pending` is not
    trading's verdict — it is this service having published. What trading did arrives on
-   `GET /ws/trades`, which is the next step; `docs/API.md` has the full curl sequence.
+   `GET /ws/trades`, which is the next step; `docs/fxts_gateway/API.md` has the full curl sequence.
    `fxts_gateway_commands_published_total{type,outcome}` counts the publish either way, so a
-   publish path that started failing is a rate rather than a log line (`docs/adr/0016`).
+   publish path that started failing is a rate rather than a log line (`docs/adr/fxts_gateway/0016`).
 
 8. **Open both streams**, because every check above can pass with a broken consumer. The two
-   refusals an upgrade can answer are in `docs/API.md`; what an accepted one looks like, from a
+   refusals an upgrade can answer are in `docs/fxts_gateway/API.md`; what an accepted one looks like, from a
    raw socket with a real token while `cmd/loadgen` was running and one order was placed and
    closed through the API:
 
@@ -964,11 +978,11 @@ its default 8084.
    shows this user's events and nobody else's, and `fx.quotes` is being produced by something
    rather than sitting empty. The snapshot frame holds what this process has seen for each
    symbol within `WS_QUOTE_MAX_AGE`, so eight entries mean a producer running and an empty
-   array means nobody is publishing (`docs/adr/0007`). A deployment where step 7 published an
+   array means nobody is publishing (`docs/adr/fxts_gateway/0007`). A deployment where step 7 published an
    order and this step shows nothing has a working HTTP path and a broken consumer, and
    `GET /orders` cannot tell those apart.
 
-9. **Check the broker agrees with the lag metric**, because `consumer_lag` is this instance's
+9. **Check the broker agrees with the lag metric**, because `fxts_gateway_consumer_lag` is this instance's
    view and `rpk` is the cluster's. With the gateway stopped while `cmd/loadgen` published:
 
    ```
@@ -987,10 +1001,10 @@ its default 8084.
    ```
 
    with the process itself reporting `fxts_gateway_messages_received_total{topic="fx.trades"}
-   19005` — the gap read from its own committed position (`docs/adr/0015`). Before that commit
+   19005` — the gap read from its own committed position (`docs/adr/fxts_gateway/0015`). Before that commit
    existed, `STATE Empty` with no offsets was all a monitor could see, and there was no lag to
    alarm on. Note that this is per instance: a group named after `INSTANCE_ID` is a position
-   this process owns and no other process shares (`docs/adr/0007`).
+   this process owns and no other process shares (`docs/adr/fxts_gateway/0007`).
 
 10. **Check the grant and the topics by eye**, since neither is visible from a request: the read
     role must be refused a base table (the pair of `psql` calls above), and
@@ -999,41 +1013,41 @@ its default 8084.
     `pg_stat_activity` query above: startup needs one connection, load needs
     `TRADING_DB_MAX_CONNS` per instance.
 
-There is no load generator in this repository. `fxts_trading/cmd/loadgen` publishes straight to
+There is no load generator in this service. `fxts_trading`'s `cmd/loadgen` publishes straight to
 the topics — which exercises trading and bypasses this service's per-user limit, nginx, and the
 publish path entirely, so it is not a way to test `POST /orders`. It is, however, the only thing
 that feeds `fx.quotes`, and it is what makes the trade stream answer something other than a
-snapshot: without it running, a quote stream opens and says nothing forever (`docs/adr/0007`).
+snapshot: without it running, a quote stream opens and says nothing forever (`docs/adr/fxts_gateway/0007`).
 
 ## What deployment cannot fix
 
 - **The metrics say what an instance is doing, not what a caller experienced.** `/healthz`,
-  `/readyz`, `/metrics` and `/debug/pprof/` exist on `DEBUG_PORT` (`docs/adr/0011`), and
-  nothing here alarms on them: a deployment that sets no alert on `consumer_lag`,
-  `messages_refused_total` or `frames_dropped_total` has numbers nobody reads. There is also
-  no per-caller series — no user, account or symbol label, on purpose (`docs/adr/0013`) — so
+  `/readyz`, `/metrics` and `/debug/pprof/` exist on `DEBUG_PORT` (`docs/adr/fxts_gateway/0011`), and
+  nothing here alarms on them: a deployment that sets no alert on `fxts_gateway_consumer_lag`,
+  `fxts_gateway_messages_refused_total` or `fxts_gateway_frames_dropped_total` has numbers nobody reads. There is also
+  no per-caller series — no user, account or symbol label, on purpose (`docs/adr/fxts_gateway/0013`) — so
   "this one user keeps being refused" is a log search rather than a query, and a monitor that
   scrapes two instances sees two of every number with no way to add them into a deployment.
 - **No TLS or credentials on either broker client** — Kafka or Pulsar, same answer. The
   network is the only thing protecting the topic.
 - **No migrations.** `schema.sql` is additive, so a column change is a database recreate,
-  not an upgrade (`docs/TODO.md`, Migrations). A deployment plan that assumes an in-place
+  not an upgrade (`docs/fxts_gateway/TODO.md`, Migrations). A deployment plan that assumes an in-place
   schema change is a plan that fails on the first one.
 - **No key rotation.** Tokens carry no `kid`, so changing `JWT_KEY` invalidates every access
   token issued in the last 15 minutes, and changing `JWT_REFRESH_KEY` logs out every user who
   logged in within the last 7 days. Deploying either key is a user-visible event; plan it as
-  one, or build the key set first (`docs/TODO.md`, Key rotation).
+  one, or build the key set first (`docs/fxts_gateway/TODO.md`, Key rotation).
 - **No read or write timeouts.** `http.Server` sets a 10-second `ReadHeaderTimeout`;
   `ReadTimeout` and `WriteTimeout` are unset, so bodies are capped at 1 MiB but connections
-  are not (`docs/TODO.md`, Request and write timeouts). Until that is fixed, those timeouts
+  are not (`docs/fxts_gateway/TODO.md`, Request and write timeouts). Until that is fixed, those timeouts
   have to be nginx's — and when they are set here, they must spare `/ws/`: a `WriteTimeout`
   ends a stream mid-broadcast and a `ReadTimeout` ends it between frames.
 - **A stream answers "what just happened", not "what happened an hour ago".** `GET /ws/trades`
   now carries trading's rejections, so a rejected order and an unconsumed one are no longer the
   same answer while a caller is watching. They are still the same answer after the socket
   closes: nothing stores the outcome, so an order from an hour ago is only what `GET /orders`
-  says (`docs/TODO.md`, "What happened to an order", `docs/adr/0008`). No deployment step can
+  says (`docs/fxts_gateway/TODO.md`, "What happened to an order", `docs/adr/fxts_gateway/0008`). No deployment step can
   tell you which one a client is complaining about once its stream has gone.
 
 For how the process behaves once it is serving real traffic — the edge, what is limited and
-where, shutdown, the read pool's ceiling, secrets — see `docs/PRODUCTION.md`.
+where, shutdown, the read pool's ceiling, secrets — see `docs/fxts_gateway/PRODUCTION.md`.

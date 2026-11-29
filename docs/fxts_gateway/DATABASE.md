@@ -6,7 +6,7 @@ a fresh database is ready the first time the process connects and a restart is a
 Every statement is idempotent: `CREATE TABLE IF NOT EXISTS` and
 `CREATE UNIQUE INDEX IF NOT EXISTS`.
 
-There is no migration tool yet. `docs/TODO.md` covers what happens the first time a
+There is no migration tool yet. `docs/fxts_gateway/TODO.md` covers what happens the first time a
 column has to change.
 
 The gateway also **reads a second database**: `fxts_trading`'s, through three views, as
@@ -117,7 +117,7 @@ CREATE INDEX IF NOT EXISTS account_bindings_user_id ON account_bindings (user_id
 ```
 
 This is the ownership record for every trading account, and the only one
-(`docs/adr/0002`). `fxts_trading`'s `gateway_*` views deliberately have no
+(`docs/adr/fxts_gateway/0002`). `fxts_trading`'s `gateway_*` views deliberately have no
 `user_id` column: the binding is decided here, and a second copy over there would
 be a fact two services can disagree about.
 
@@ -202,10 +202,10 @@ gateway_closes    close_id, order_id, account_id, symbol, amount, close_quote,
 ```
 
 No view has a `user_id` column, and that is the point: identity is this service's
-decision (`docs/adr/0002`), and a view that carried it would invite a join on a
-column the other repository does not own.
+decision (`docs/adr/fxts_gateway/0002`), and a view that carried it would invite a join on a
+column the other service does not own.
 
-The role is created by `fxts_trading/scripts/readonly-role.sql` and has SELECT on
+The role is created by `backend/fxts_trading/scripts/readonly-role.sql` and has SELECT on
 those three views and nothing else — no tables, no other schema, no writes. A write
 from this pool fails in the database with `42501` rather than in review, and
 `internal/repo/views_test.go` asserts that.
@@ -225,7 +225,8 @@ somebody copied the shape rather than publishing it, and a copy drifts from the 
 thing in silence — so `TradingDB.RequireViews` only accepts `relkind` `v` or `m`, and a
 table is reported as missing, with the fix in the same sentence:
 `repo: fxts_trading's database has no view gateway_accounts, gateway_orders,
-gateway_closes; start fxts_trading once and run its scripts/readonly-role.sql`.
+gateway_closes; start fxts_trading once and run
+backend/fxts_trading/scripts/readonly-role.sql`.
 
 What a request reads:
 
@@ -254,7 +255,7 @@ with nothing open has no row here — and unlike a missing `gateway_accounts` ro
 is not a gap in trading's state: it is the true answer, stated as an aggregate that has
 nothing to aggregate. The repository returns what the view grouped, with no entry, and
 the service renders the contract's zero (`"0.0000000000"` and `open_orders: 0`) rather
-than the empty string a missing map entry would produce (`docs/adr/0017`). Seeding one
+than the empty string a missing map entry would produce (`docs/adr/fxts_gateway/0017`). Seeding one
 entry per requested id in the query instead would make this reader claim a row the view
 does not publish, and would make an id this service never binds answer as an account
 with nothing open.
@@ -284,7 +285,7 @@ Orders on a deleted account still appear: history outlives the account.
 Money is read as `col::text`. A `numeric(38,10)` cast to text keeps its declared
 scale, so `1000000` comes back as `1000000.0000000000` and no decimal arithmetic or
 float ever enters this path; the contract's scale is 10 for every service in this
-family (`fxts_common/docs/adr/0005`). Timestamps are `bigint` nanoseconds, turned into
+family (`docs/adr/fxts_common/0005`). Timestamps are `bigint` nanoseconds, turned into
 `time.Time` with `time.Unix(0, nanos)` and rendered as RFC 3339 at the API edge.
 
 A failed read maps to `503 trading_unavailable`, never to an empty list or a missing
@@ -299,7 +300,7 @@ the only thing between them: `pguuid.To` and `pguuid.ToSlice` send an id as
 `pgtype.UUID`, and `pguuid.From`/`MustFrom` read a column back into a `uuid.UUID`. That
 is why the queries above name `account_id` plainly instead of casting it to text, and
 why an id is never re-parsed from a string on the way in or out. A uuid that is not a
-uuid is refused at the edge before any of this runs (`docs/API.md`).
+uuid is refused at the edge before any of this runs (`docs/fxts_gateway/API.md`).
 
 ## Local development
 
@@ -321,19 +322,21 @@ postgres://fxts:fxts@127.0.0.1:5432/fxts?sslmode=disable
 The compose file binds to `127.0.0.1` only, so the database is unreachable from
 outside the machine. TLS termination for the gateway is nginx's job; Postgres
 stays behind it. None of this is a deployment shape: a database someone else
-already runs is `docs/DEPLOY.md`, including the dedicated-schema option and the
+already runs is `docs/fxts_gateway/DEPLOY.md`, including the dedicated-schema option and the
 pooler setting this container does not need.
 
 The second database is not in this compose file, and cannot be: it is
 `fxts_trading`'s own container, on `127.0.0.1:5433`, with its own schema and its
-own owner. The gateway reads it as the role that file's `scripts/readonly-role.sql`
-creates, which exists only after trading has applied its schema once:
+own owner. The gateway reads it as the role
+`backend/fxts_trading/scripts/readonly-role.sql` creates, which exists only after trading
+has applied its schema once:
 
 ```bash
 # in a fxts_trading checkout
 podman compose up -d postgres
 go run ./cmd/tradingd        # applies the schema, including the gateway_* views
-psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
+  -f backend/fxts_trading/scripts/readonly-role.sql
 ```
 
 Without that script the gateway's startup check fails and names it, rather than
@@ -347,4 +350,4 @@ podman compose down -v
 
 `internal/repo/views_test.go` needs all three DSNs — this service's, the read-only
 one, and trading's owner for seeding — and skips when any of them is unset. See
-`docs/TODO.md` for what that leaves untested.
+`docs/fxts_gateway/TODO.md` for what that leaves untested.

@@ -424,7 +424,7 @@ type Producer struct {
 }
 
 // NewProducer connects a producer that publishes only to the topics verified —
-// the ones Gate confirmed already exist (fxts_common/docs/adr/0003). Without that set there is
+// the ones Gate confirmed already exist (docs/adr/fxts_common/0003). Without that set there is
 // nothing safe to publish to, so building one is an error rather than a producer
 // that conjures topics on its first send.
 func NewProducer(url string, verified *broker.Topics) (*Producer, error) {

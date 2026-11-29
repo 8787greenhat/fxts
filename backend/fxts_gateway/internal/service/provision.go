@@ -12,7 +12,7 @@ import (
 // Provisioner creates trading accounts. It is not an HTTP endpoint: an account id
 // has to reach fxts_trading on a topic before it means anything there, so the
 // decision of what an account is called and what it starts with belongs to the
-// operator who runs cmd/accountctl, not to a caller with a token. See docs/adr/0001.
+// operator who runs cmd/accountctl, not to a caller with a token. See docs/adr/fxts_gateway/0001.
 type Provisioner struct {
 	bindings bindingStore
 	trading  tradingReader

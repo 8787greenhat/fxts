@@ -15,7 +15,7 @@ import (
 // zeroMargin is the contract's zero at the contract's scale. An account with
 // nothing open reports it: trading's aggregate has no row for such an account, and
 // the empty string a missing map entry would render is not a money value at all
-// (`docs/adr/0017`).
+// (`docs/adr/fxts_gateway/0017`).
 var zeroMargin = wire.Text(wire.Zero)
 
 // fxts_trading's account statuses, spelled as its table stores them.
@@ -137,7 +137,7 @@ func (s *Accounts) Rename(ctx context.Context, userID uuid.UUID, req model.Renam
 // absent rather than zero when the view has no row — zero would be a balance. The
 // open-position aggregate is the exception, because it has no row to be absent
 // over: nothing open is a margin of zero, and that is what a caller is told
-// (`docs/adr/0017`).
+// (`docs/adr/fxts_gateway/0017`).
 func renderAccount(binding model.AccountBinding, state repo.TradingAccount, provisioned bool, totals repo.OpenTotals) model.AccountResponse {
 	out := model.AccountResponse{
 		AccountID:   binding.AccountID.String(),

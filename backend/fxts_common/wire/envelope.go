@@ -12,7 +12,7 @@ import (
 
 // The topics this family publishes to and consumes from. They are identity, not
 // configuration: the names say who owns what, and a one-shot in the deploy stack
-// creates them (fxts_common/docs/adr/0003).
+// creates them (docs/adr/fxts_common/0003).
 //
 // A service still takes its topic names from its own environment. The constants are
 // the defaults it falls back to, and for a service that only consumes —
@@ -26,7 +26,7 @@ const (
 	TopicTrades   = "fx.trades"
 )
 
-// AllTopics is every topic in the contract, in the order docs/MESSAGES.md lists
+// AllTopics is every topic in the contract, in the order docs/fxts_common/MESSAGES.md lists
 // them: two command topics trading executes, one price feed, one event feed.
 var AllTopics = []string{TopicOrders, TopicAccounts, TopicQuotes, TopicTrades}
 
@@ -100,13 +100,13 @@ var CommandTypes = map[string]bool{
 	string(DeleteAccount): true,
 }
 
-// CommandTypeNames is KnownCommandTypes in the order docs/MESSAGES.md documents it,
+// CommandTypeNames is KnownCommandTypes in the order docs/fxts_common/MESSAGES.md documents it,
 // so a refusal can name the whole vocabulary rather than the two values the caller
 // might have meant.
 var CommandTypeNames = []CommandType{PlaceOrder, CloseOrder, ForceClose, CreateAccount, UpdateBalance, DeleteAccount}
 
 // Source identifies who published a command. It is attribution: it records who sent
-// the message and grants nothing by itself (fxts_trading/docs/adr/0011).
+// the message and grants nothing by itself (docs/adr/fxts_trading/0011).
 // FORCE_CLOSE is honored only from SourceRiskEngine, and that authorization lives in
 // the executor, not here.
 //
@@ -132,7 +132,7 @@ var KnownSources = map[string]bool{
 	SourceRiskEngine:   true,
 }
 
-// SourceNames is KnownSources in the order docs/MESSAGES.md documents it.
+// SourceNames is KnownSources in the order docs/fxts_common/MESSAGES.md documents it.
 var SourceNames = []string{SourceUser, SourceGatewayUser, SourceGatewayAdmin, SourceAccountCtl, SourceRiskEngine}
 
 // UserUnknown is the user_id a publisher sends when it has no owner to name. A
@@ -140,7 +140,7 @@ var SourceNames = []string{SourceUser, SourceGatewayUser, SourceGatewayAdmin, So
 // so naming an owner would claim a lookup it did not do; the all-zeroes UUID reads
 // as *no owner was considered* rather than as a plausible one. The field is still
 // required — trading parses it and records nothing from it
-// (fxts_risk/docs/adr/0002).
+// (docs/adr/fxts_risk/0002).
 var UserUnknown = uuid.Nil()
 
 // SchemaVersion is the shape version of the Command Envelope and of an Event. Bump

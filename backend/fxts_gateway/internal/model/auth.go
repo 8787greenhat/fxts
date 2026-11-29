@@ -34,7 +34,7 @@ type Claims struct {
 	// it was signed. It is not a promise about the present: a demotion or a
 	// suspension is caught by the row the endpoint loads, not by this claim.
 	// Refresh re-derives it, so a session picks up a role change within one
-	// access-token lifetime. See docs/adr/0004.
+	// access-token lifetime. See docs/adr/fxts_gateway/0004.
 	Scope []string `json:"scope,omitempty"`
 
 	jwt.RegisteredClaims

@@ -16,7 +16,7 @@ receives the trade event and has no connection to send it to; instance A has the
 connection and never sees the event. The stream is silently partial — no error, no
 `503`, just a user who is never told their order was rejected. Trading's own quotes
 consumer already faces the identical problem and already solves it this way
-(`fxts_trading/docs/adr/0004`, `GROUP_QUOTES=fxts-trading-quotes-<INSTANCE_ID>`).
+(`docs/adr/fxts_trading/0004`, `GROUP_QUOTES=fxts-trading-quotes-<INSTANCE_ID>`).
 
 Options that were available:
 
@@ -58,14 +58,14 @@ streams a fraction of the market while looking healthy.
   price `fxts_trading` pays for quotes.
 - Ordering is only per account. `fx.trades` is keyed by `account_id`, so two accounts'
   events interleave, and no frame promises a global order.
-- Duplicate events are expected on a restart (`fxts_trading/docs/adr/0001`), so the
+- Duplicate events are expected on a restart (`docs/adr/fxts_trading/0001`), so the
   gateway quiets an exact repeat — the same `command_id` with the same outcome — in a
   bounded per-process ring. It never sends that id, and it never suppresses a `failed`
   followed by an `ok` for the same command.
-- Offsets are never committed (`docs/adr/0008`), so Kafka stores nothing per group and
+- Offsets are never committed (`docs/adr/fxts_gateway/0008`), so Kafka stores nothing per group and
   a retired instance leaves no offset garbage to expire. Pulsar does leave a cursor
-  per subscription, and `docs/DEPLOY.md` says the operator unsubscribes it when an
+  per subscription, and `docs/fxts_gateway/DEPLOY.md` says the operator unsubscribes it when an
   instance is retired.
 - Because there is no commit, a restarted instance starts at the latest offset: it
-  resumes nothing, which is the behaviour `docs/adr/0008` chose rather than a side
+  resumes nothing, which is the behaviour `docs/adr/fxts_gateway/0008` chose rather than a side
   effect.

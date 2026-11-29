@@ -130,7 +130,7 @@ func (h *WSHandler) Quotes(w http.ResponseWriter, r *http.Request) {
 // authenticate resolves the upgrade's token and checks liveness. A stream has no
 // later request to re-check on, so the upgrade is where a suspended or deleted user
 // is noticed; a connection opened before a suspension stays open, because the grant
-// it was opened with is still what that token holds (docs/adr/0004).
+// it was opened with is still what that token holds (docs/adr/fxts_gateway/0004).
 //
 // want is empty for a stream that checks no scope.
 func (h *WSHandler) authenticate(w http.ResponseWriter, r *http.Request, want string) (service.StreamGrant, bool) {

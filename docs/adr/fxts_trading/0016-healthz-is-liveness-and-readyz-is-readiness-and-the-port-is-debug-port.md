@@ -17,7 +17,7 @@ connecting from one that had not. The gateway had neither endpoint. Both service
 the port `PORT`, which reads like an API port on a service that has no API — trading's is
 `8081`, a number an operator would otherwise reserve for an endpoint that does not exist
 here. The shared module gives all three one server with both paths and one name for the
-port (`fxts_common/docs/adr/0006`), which means trading's `/healthz` stops being the
+port (`docs/adr/fxts_common/0006`), which means trading's `/healthz` stops being the
 readiness answer it used to be and gains a sibling that is.
 
 ## Decision
@@ -28,7 +28,7 @@ The operational server is `fxts_common/debug`, and it serves:
 | --------------- | ---------------------------------------------------------- |
 | `/healthz`      | 200 `ok` whenever the process is running. Constant.         |
 | `/readyz`       | 200 `ready` after `debug.SetReady(true)`, 503 `not ready` before and after |
-| `/metrics`      | the registry this service declares (`docs/adr/0015`)        |
+| `/metrics`      | the registry this service declares (`docs/adr/fxts_trading/0015`)        |
 | `/debug/pprof/` | CPU and heap profiles                                      |
 
 `tradingd` calls `debug.SetReady(true)` once, after `build` has connected Postgres,
@@ -53,12 +53,12 @@ is — the port nobody calls in order to trade — and the shared default is `80
 - `PORT` is gone, and it fails quietly: a deployment that sets `PORT=9999` now sets
   nothing, and the server binds trading's own default, `8081`. Only a deployment that had
   configured `8081` keeps the port it meant — which is why this is a rename to check
-  rather than one to ignore. `DEBUG_PORT` is what `docs/DEPLOYING.md`, `.env.example`,
+  rather than one to ignore. `DEBUG_PORT` is what `docs/fxts_trading/DEPLOY.md`, `.env.example`,
   `.env` and `scripts/measure.sh` now carry, and the listen failure that names the address
   it bound is the loud version of getting this wrong.
 - A `DEBUG_PORT` that is not a number is not rejected by config: `net.Listen` reports it
   at startup, and the log line states the address that was bound. `internal/config` does
   not check the same value twice.
 - Readiness no longer means "the broker clients exist and are wired". It means the
-  process finished building them. The lag and group checks in `docs/DEPLOYING.md`, step 5,
+  process finished building them. The lag and group checks in `docs/fxts_trading/DEPLOY.md`, step 5,
   are what prove consumption, as they were before.

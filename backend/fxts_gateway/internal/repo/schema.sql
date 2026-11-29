@@ -1,5 +1,5 @@
 -- Applied at startup by internal/repo. Every statement is idempotent.
--- See docs/DATABASE.md for the reasoning behind each column.
+-- See docs/fxts_gateway/DATABASE.md for the reasoning behind each column.
 
 CREATE TABLE IF NOT EXISTS users (
     id            uuid PRIMARY KEY,
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 -- Which trading accounts belong to whom. This table is the reason fxts_trading's
 -- gateway_* views have no user_id column: the binding is decided here, and a
 -- second copy of it over there would be a fact two services can disagree about.
--- See docs/adr/0001.
+-- See docs/adr/fxts_gateway/0001.
 --
 -- account_id is minted here, by cmd/accountctl, and is the same uuid
 -- fxts_trading keys its account row by. Alias is the only mutable column: it is a

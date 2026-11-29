@@ -9,7 +9,7 @@ of its own.
 Everything is JSON on a UTF-8 payload: no schema registry, no envelope encoding.
 Message keys are the lowercase UUID string of the partition key.
 
-Money is exact (`fxts_common/docs/adr/0005`). A money field is a decimal string
+Money is exact (`docs/adr/fxts_common/0005`). A money field is a decimal string
 with exactly `wire.Scale` (10) decimal places when written; a reader accepts a
 quoted decimal string or a bare JSON number, because producers in this family do
 both. Nothing routes money through a float.
@@ -42,7 +42,7 @@ per instance, never shared between them.
 
 Whoever operates the cluster creates these topics — `fxts_trading`'s one-shot for
 a fresh stack, an operator elsewhere. A process never creates one, and refuses to
-use a name it could not confirm (`fxts_common/docs/adr/0003`). An auto-created
+use a name it could not confirm (`docs/adr/fxts_common/0003`). An auto-created
 topic has one partition, which is a throughput cap nobody notices and a reason a
 same-account race cannot happen.
 
@@ -93,7 +93,7 @@ name is how two services end up with different books.
 ### `source`
 
 Who published it, and nothing more: a value grants no permission except the one
-rule below (`fxts_trading/docs/adr/0011`).
+rule below (`docs/adr/fxts_trading/0011`).
 
 | Value | Who | Notes |
 |---|---|---|
@@ -153,7 +153,7 @@ refused there.
 - `amount`: integer units, greater than zero, at most `wire.MaxAmount`
   (1 000 000 000). Sent as a JSON number; a quoted decimal string is also accepted.
   Not money, so never a decimal.
-- `user_id` is stored, never validated (`fxts_trading/docs/adr/0009`). The gateway
+- `user_id` is stored, never validated (`docs/adr/fxts_trading/0009`). The gateway
   keeps the user↔account binding and stamps `user_id` from it.
 
 Priced against the freshest live quote: a BUY opens at the **ask**, a SELL at the
@@ -188,7 +188,7 @@ one code path and differ only in who may send them.
   executor takes every number from the order row. A publisher with no owner to name
   sends `wire.UserUnknown` — the all-zeroes UUID — rather than an id it did not read,
   which reads as *no owner was considered* instead of a plausible binding
-  (`fxts_risk/docs/adr/0002`).
+  (`docs/adr/fxts_risk/0002`).
 - `FORCE_CLOSE` is honored **only** from `source: "RISK_ENGINE"`; from any other
   source it is `VALIDATION` — including `GATEWAY_ADMIN`, which is attribution and
   not a capability. That authorization lives in the executor, not in `wire`.
@@ -418,7 +418,7 @@ a position that could still be closed is the worse failure.
 | `FUTURE_TIMESTAMP` | `REJECTED` | yes | Timestamp further than `CMD_MAX_SKEW` ahead of our clock. |
 | `NO_QUOTE` | `REJECTED` | yes | No price for that symbol yet. |
 | `QUOTE_STALE` | `REJECTED` | yes | Price for that symbol older than `QUOTE_MAX_AGE`. |
-| `INSUFFICIENT_QUOTA` | `REJECTED` | no | Free margin below the margin this order needs — where "needs" includes every other order this instance is applying for the same account in the same flush (`fxts_trading/docs/adr/0010`). |
+| `INSUFFICIENT_QUOTA` | `REJECTED` | no | Free margin below the margin this order needs — where "needs" includes every other order this instance is applying for the same account in the same flush (`docs/adr/fxts_trading/0010`). |
 | `ACCOUNT_NOT_FOUND` | `REJECTED` | no | No such `account_id`. |
 | `ACCOUNT_DELETED` | `REJECTED` | no | The account exists and is `DELETED`. |
 | `ACCOUNT_HAS_OPEN_ORDERS` | `REJECTED` | no | A delete refused because positions are open. |
@@ -437,7 +437,7 @@ every command it sends refused while nothing in its metrics looks broken.
 - **Missing events.** Publishing a status is attempted once. If it fails, the event
   is dropped and counted — the durable row is the record, so the outcome can always
   be recovered by reading `orders` and `closes` by the ids the commands named
-  (`fxts_trading/docs/adr/0008`).
+  (`docs/adr/fxts_trading/0008`).
 - **`FAILED` then `OK` for one command.** A flush that runs out of its shutdown
   budget answers what it can and does not acknowledge, so the work is redelivered: a
   command can be reported `FAILED`, then reported `OK` when the retry finishes it.
@@ -480,4 +480,4 @@ timestamp; individual bad entries inside a valid batch are dropped instead.
 `schema_version` is 1. Adding a field is backward compatible and does not bump it;
 removing a field or changing what one means does. Producers should ignore fields
 they do not know, and a reader refuses a version it has never heard of rather than
-guessing (`fxts_common/docs/adr/0004`).
+guessing (`docs/adr/fxts_common/0004`).

@@ -1,11 +1,11 @@
 # 9. The shared module owns the transport, the contract, and the operational core
 
 Status: accepted. Changes what this repository contains, what its processes require
-to be configured, and what the two streams answer with; [ADR-0010](0010-mq_kind-names-the-platform-topics-have-defaults-and-pulsars-admin-url-is-required.md),
+to be configured, and what the two streams answer with; [ADR-0010](0010-mq_kind-names-the-platform-topics-have-defaults-and-pulsar-is-asked-not-tried.md),
 [ADR-0011](0011-a-second-port-answers-the-operator-not-the-caller.md),
 [ADR-0012](0012-the-streams-decode-through-the-contract-and-four-refusals-got-stricter.md),
 [ADR-0013](0013-metric-names-carry-the-service-and-the-gauges-are-refreshed-on-a-timer.md)
-and [ADR-0014](0014-a-test-that-needs-infrastructure-says-so-and-is-skipped-without-it.md)
+and [ADR-0014](0014-a-test-that-needs-infrastructure-says-so-and-the-sentence-is-the-same-in-all-three-services.md)
 record each part that changed.
 
 ## Context
@@ -37,7 +37,7 @@ was never duplicated anywhere, and none of it moved.
 
 ## Decision
 
-This repository depends on `github.com/kurotail/fxts_common` at a pinned tag
+This repository depends on `github.com/kurotail/fxts/backend/fxts_common` at a pinned tag
 (`go.mod`), and every dependency is resolved from the module proxy rather than a
 local copy, so a fresh clone builds with nothing else on the machine.
 
@@ -97,7 +97,7 @@ where this service used to spell that uuid itself.
   read the shared module's changelog. Nothing is quietly newer than the last deploy.
 - The retry policy stays in this service. The shared module has no retry loop: the
   reconnect with `hub.Pause` is here, and it is the whole policy
-  (`fxts_common/docs/adr/0008`).
+  (`docs/adr/fxts_common/0008`).
 
 ## Amendment (2026-11-28)
 
@@ -109,7 +109,7 @@ this API publishes to a caller, and whose stricter ones
 [ADR-0012](0012-the-streams-decode-through-the-contract-and-four-refusals-got-stricter.md)
 decides. The shared module has since deleted `httpx`, on the rule that published
 surface no service imports is deleted rather than kept
-(`fxts_common/docs/adr/0010`); adopting it here would also have merged two refusals
+(`docs/adr/fxts_common/0010`); adopting it here would also have merged two refusals
 this API answers differently — an absent body against a body that names no field.
 What the rule now states is that no HTTP plumbing for a caller API lives in the
 family's module, and `debug` is its only server.

@@ -17,7 +17,7 @@ the gateway a read existed:
   MQ — request/response over a transport chosen for at-least-once streams, with a
   correlation store to build first.
 - **The gateway reads trading's database.** Fastest, and it is the option this
-  repository's own documentation rules out: `docs/DATABASE.md` says this database "must
+  repository's own documentation rules out: `docs/fxts_trading/DATABASE.md` says this database "must
   not become the gateway's".
 
 That sentence was written against trading's *tables*. What it protects is the ability
@@ -53,7 +53,7 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
 
 ## Consequences
 
-- `docs/DATABASE.md`'s "must not become the gateway's" is now precise rather than
+- `docs/fxts_trading/DATABASE.md`'s "must not become the gateway's" is now precise rather than
   absolute: the gateway can read three projections and cannot reach a table. It is
   still not the gateway's database — no gateway write can happen here, and no gateway
   migration runs here.

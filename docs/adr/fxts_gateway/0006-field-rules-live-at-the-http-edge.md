@@ -54,7 +54,7 @@ holds no field rule: its first statement is the read.
 - A failed login still costs a bcrypt comparison. `ValidateCredential` refuses only
   a body that names nothing to check; it does not hold the password to its length,
   because a wrong password answers the same `401` whatever its length and a length
-  check would make a short guess faster than a long one (`docs/AUTH.md`).
+  check would make a short guess faster than a long one (`docs/fxts_gateway/AUTH.md`).
 - A service method called directly is no longer protected from a malformed value by
   itself. What it keeps is the ability to refuse to do something unbounded (the
   clamp), and to report a caller that skipped the edge as a bug rather than a
@@ -66,4 +66,4 @@ holds no field rule: its first statement is the read.
 - `fxts_trading`'s CHECK constraints are now restated in the handler rather than the
   service. Drift between them is the same bug it was before — a value trading would
   refuse must still fail here with a message instead of landing on a topic
-  (`docs/API.md`) — and the handler's tests pin it there.
+  (`docs/fxts_gateway/API.md`) — and the handler's tests pin it there.

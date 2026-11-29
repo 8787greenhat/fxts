@@ -8,7 +8,7 @@ import (
 )
 
 // The set a Gate confirmed is the only thing that says a topic may be written to, so
-// what it knows and what it does not know is the whole rule (fxts_common/docs/adr/0003).
+// what it knows and what it does not know is the whole rule (docs/adr/fxts_common/0003).
 func TestTopicsKnowsTheNamesItWasGiven(t *testing.T) {
 	set := NewTopics("fx.orders", "fx.trades")
 	require.True(t, set.Has("fx.orders"))
@@ -47,7 +47,7 @@ func TestErrTopicNotVerifiedSaysWhoCreatesTopics(t *testing.T) {
 	require.Error(t, ErrTopicNotVerified)
 	require.Contains(t, ErrTopicNotVerified.Error(), "does not create topics")
 	require.Contains(t, ErrTopicNotVerified.Error(), "create it before starting")
-	require.Contains(t, ErrTopicNotVerified.Error(), "docs/adr/0003",
+	require.Contains(t, ErrTopicNotVerified.Error(), "docs/adr/fxts_common/0003",
 		"and it points at the contract, because the fix is not in this process")
 
 	// It is one error, so an adapter's wrapping still answers errors.Is: this is how a

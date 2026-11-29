@@ -7,7 +7,7 @@
 // PostgreSQL after the row lock is acquired. That is what makes the close-once
 // and quota guards correct at READ COMMITTED, which is why no transaction here
 // asks for a stronger isolation level. See
-// docs/adr/0002-postgres-is-the-serialization-point.md.
+// docs/adr/fxts_trading/0002-postgres-is-the-serialization-point.md.
 package repo
 
 import (
@@ -139,7 +139,7 @@ func (d *DB) oneTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) 
 // accountIDs returns the distinct accounts a batch touches, sorted. Sorted order is
 // the deadlock rule: every transaction locks the rows it needs in the same order, so
 // a batch and a one-at-a-time drain cannot take the same rows in opposite orders.
-// See docs/adr/0002.
+// See docs/adr/fxts_trading/0002.
 func accountIDs(items []model.Item) []uuid.UUID {
 	return distinctIDs(items, func(it model.Item) uuid.UUID { return it.Account })
 }

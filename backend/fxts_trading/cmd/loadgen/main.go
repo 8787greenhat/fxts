@@ -581,7 +581,7 @@ func (g *generator) send(acc account, cmd wire.Command) error {
 
 // newCommand builds a command through the contract's own builder rather than a
 // hand-rolled envelope: this process's clock, a freshly minted command_id, and the
-// schema version the generator speaks (fxts_common/docs/adr/0004). The payload types
+// schema version the generator speaks (docs/adr/fxts_common/0004). The payload types
 // are the shared ones too, which is what makes a run measure the service rather than
 // the generator's own guess at the wire: a payload this tool spelled differently
 // would be reported as a service that cannot answer.

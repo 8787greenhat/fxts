@@ -16,7 +16,7 @@ what it carries is this service's superset of the interface.
 `fxts_trading` talks to Kafka and Pulsar through its broker seam — `internal/broker`
 then, `fxts_common/broker` now — shaped for
 batches and manual commits. Go's `internal/` rule means `fxts_risk` cannot import it,
-and the Pulsar path in that repository has never been run (`docs/ARCHITECTURE.md`), so
+and the Pulsar path in that repository has never been run (`docs/fxts_risk/ARCHITECTURE.md`), so
 there is nothing battle-tested to share.
 
 ## Decision
@@ -41,7 +41,7 @@ module was considered and left unused.
 - The contract that has to stay identical is the wire, not the code: topic names,
   partition counts, message keys, and the `fnv32` partitioning are shared facts, and
   `fx.orders` is useless to trading if this service hashes keys differently.
-- Topic partition counts are contract, not configuration (`docs/DEPLOYING.md`), so a
+- Topic partition counts are contract, not configuration (`docs/fxts_trading/DEPLOY.md`), so a
   risk-side change cannot quietly create a differently-shaped topic.
 - Adding Pulsar later is one adapter plus its broadcast subscription, which is a
   subscription name unique to this instance rather than a `Broadcast` type — the Go

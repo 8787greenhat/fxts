@@ -10,7 +10,7 @@
 #
 # Trading's Postgres is its own container, on its own port and its own volume. It
 # is not the gateway's database and it must not become one: trading has no users
-# table and never validates a user_id it receives. See docs/DATABASE.md.
+# table and never validates a user_id it receives. See docs/fxts_trading/DATABASE.md.
 services:
   postgres:
     image: docker.io/library/postgres:17
@@ -136,7 +136,7 @@ services:
       retries: 18
 
   # One-shot: the Pulsar twin of `topics` above, for the same reason — the partition
-  # counts are part of the contract (`fxts_common/docs/MESSAGES.md`, "Topics"), and nothing here will
+  # counts are part of the contract (`docs/fxts_common/MESSAGES.md`, "Topics"), and nothing here will
   # get them right by accident. It runs once the healthcheck says the broker is
   # initialized, which is why that check has to be a real command: a check that never
   # passes leaves this service, and every topic it creates, never running.

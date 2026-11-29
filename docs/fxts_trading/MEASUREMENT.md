@@ -10,10 +10,13 @@ commands per second — is a load-platform number, and what a laptop proves inst
 ## Running one
 
 ```bash
-scripts/measure.sh                                 # the sweep below, 20s per rate
-DURATION=3s scripts/measure.sh quick 200 20 4 4    # one run: name rate accounts symbols workers
-scripts/measure.sh quota 2000 1000 8 12 25         # the last argument is the seeded balance
-OUTDIR=/tmp/sweep-a scripts/measure.sh             # keep a sweep's evidence instead of overwriting it
+backend/fxts_trading/scripts/measure.sh                       # the sweep below, 20s per rate
+DURATION=3s backend/fxts_trading/scripts/measure.sh quick 200 20 4 4
+# one run: name rate accounts symbols workers
+backend/fxts_trading/scripts/measure.sh quota 2000 1000 8 12 25
+# the last argument is the seeded balance
+OUTDIR=/tmp/sweep-a backend/fxts_trading/scripts/measure.sh   # keep a sweep's evidence
+# instead of overwriting the previous one
 ```
 
 It is destructive by design: it kills every `tradingd`, deletes every topic, recreates
@@ -24,13 +27,16 @@ and lag is zero — and it snapshots `/metrics` before and after each window, so
 numbers below are deltas over the run rather than totals from a series that predates it.
 
 The counter names in the recorded runs below are written as `fxts_trading_*`
-(`docs/adr/0015`). The runs themselves were recorded before that rename, so the raw
+(`docs/adr/fxts_trading/0015`). The runs themselves were recorded before that rename, so the raw
 snapshots in `$OUTDIR` from those sweeps carry the shorter names: the numbers are the
 same, only the names in them moved.
 
 Every run leaves its raw evidence in `$OUTDIR`: `lg-<name>.log` (the generator's own
-report), `m-<name>-{before,after}.txt` (the metric snapshots), `check-<name>.txt` (the
-ledger queries), `lag-<name>.txt`, `group-<name>.txt` and `warn-<name>.txt`. A sweep
+report), `m-<name>-{before,after}.txt` (the metric snapshots), `delta-<name>.txt` (the
+difference between those two snapshots, one metric per line), `check-<name>.txt` (the
+ledger queries), `lag-<name>.txt`, `group-<name>.txt`, `warn-<name>.txt` (how many
+`WARN` lines the instance logged during the window) and `tradingd-run.log` (the
+instance's own output for the whole run). A sweep
 overwrites the previous one, so give a sweep its own `OUTDIR` if you want to compare two.
 
 The same reset by hand:
@@ -101,7 +107,7 @@ and how much of what it sent was answered.
 
 ## What held, in every run
 
-Recorded 2026-11-23 with the protocol above: one instance, `PORT=8090` (`DEBUG_PORT` today, `docs/adr/0016`),
+Recorded 2026-11-23 with the protocol above: one instance, `PORT=8090` (`DEBUG_PORT` today, `docs/adr/fxts_trading/0016`),
 `DB_MAX_CONNS=16`, `redpanda --smp=1`, Kafka, 20s windows, close ratio 0.5. Six runs,
 two sweeps, all at the default balance. In all six:
 
@@ -109,7 +115,7 @@ two sweeps, all at the default balance. In all six:
 | -------------------------------------------------------- | ------ |
 | Commands answered, of what was published                 | 100%, all `OK`; zero `REJECTED`, zero `FAILED`, zero unanswered |
 | Orders + closes vs commands published inside the window  | exact, with the seeded account creations as the difference |
-| `quota <> balance − Σ(margin WHERE status='OPEN')`       | 0 rows — the invariant in `docs/DATABASE.md` |
+| `quota <> balance − Σ(margin WHERE status='OPEN')`       | 0 rows — the invariant in `docs/fxts_trading/DATABASE.md` |
 | `closes` carrying one `order_id` twice                   | 0 — a position cannot close twice |
 | A `closes` row whose `account_id` is not its order's     | 0 — money is never credited to the wrong account |
 | `orders.margin <= 0`                                     | 0 |
@@ -166,7 +172,7 @@ a reason the backlog created — 7 174 of them counted by the time the counters 
 Now the same workload answers every command it accepts, in the same time the healthy
 2 000/s run takes — p99 2 126ms here against 1 969ms at the default balance, in the sweep
 below — with no rollback and no drain. The `INSUFFICIENT_QUOTA` answers come from the
-guarded `UPDATE` inside a transaction that committed (`docs/adr/0010`), and the numbers
+guarded `UPDATE` inside a transaction that committed (`docs/adr/fxts_trading/0010`), and the numbers
 that stayed at zero are the point: a business refusal costs the service nothing it did
 not already spend on an accepted order.
 
@@ -303,7 +309,7 @@ service.
 
 Everything above runs on Redpanda. The Pulsar path was measured on 2026-11-24 with the
 same database, the same generator and the same build, against a Pulsar 4.0.4 standalone,
-with topics exactly as `docs/DEPLOYING.md` prescribes — `fx.orders`, `fx.accounts` and
+with topics exactly as `docs/fxts_trading/DEPLOY.md` prescribes — `fx.orders`, `fx.accounts` and
 `fx.trades` partitioned at 6, quotes and the dead-letter topics partitioned at 1, and
 namespace auto-creation disabled.
 
@@ -331,7 +337,7 @@ Read from the service's own counters, the batching behaved the same on both brok
 | `fxts_trading_command_latency_seconds`, mean | 42.68 ms | 41.38 ms | 82.50 ms | 21.83 ms and 21.53 ms |
 | Database work per command | 0.53 ms | 0.61 ms | 0.34 ms | 1.58 ms and 1.77 ms |
 
-The two-instance row is `docs/DEPLOYING.md`'s scaling claim measured: one offered load of
+The two-instance row is `docs/fxts_trading/DEPLOY.md`'s scaling claim measured: one offered load of
 400/s split 2 560 / 2 339 commands between the two processes, each holding all eight quote
 symbols, and the round trip fell by more than half. The ledger noticed nothing: no double
 close, no close on another account's order, no quota drift.
@@ -350,9 +356,10 @@ p99 ≤ 50ms at 2 000/s target has to be measured somewhere the publish path is 
 user-space NAT.
 
 If a single containerized database becomes the limit there, the levers are more
-instances — partition workers split across processes, since one engine per partition
-already keeps one account's work in one place — and `DB_MAX_CONNS` raised together with
-the number of workers. Four counters tell you which limit you hit:
+instances — up to one per partition of each command topic, since commands are keyed by
+`account_id` and one account's work therefore stays with one instance — and
+`DB_MAX_CONNS` and Postgres' own `max_connections` raised together as instances are added.
+Five counters tell you which limit you hit:
 
 | Counter | What it says |
 | --- | --- |

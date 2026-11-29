@@ -5,8 +5,8 @@ Status: accepted.
 ## Context
 
 `fxts_trading`'s `orders` and `accounts` rows have a `user_id` column, but trading
-never validates it: `docs/adr/0009` in that repository decides that a `user_id` there
-is an opaque label, and its views deliberately drop it (`docs/adr/0012`). Meanwhile
+never validates it: `docs/adr/fxts_gateway/0009` in that repository decides that a `user_id` there
+is an opaque label, and its views deliberately drop it (`docs/adr/fxts_gateway/0012`). Meanwhile
 `GET /accounts` and `POST /orders` have to answer "is this yours", and a caller can
 name any account id or any order id.
 

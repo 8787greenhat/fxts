@@ -2,7 +2,7 @@
 // why commands were refused, and how full the queues are.
 //
 // Every name is fxts_trading_<metric>, built through the shared module's naming
-// convention (fxts_common/docs/adr/0007): the family namespace means one dashboard
+// convention (docs/adr/fxts_common/0007): the family namespace means one dashboard
 // can select the whole system, and the service in the name means two services never
 // publish the same gauge about different things. What is declared here is trading's
 // alone — no other service has a batch, a drain path, or a pgx pool.

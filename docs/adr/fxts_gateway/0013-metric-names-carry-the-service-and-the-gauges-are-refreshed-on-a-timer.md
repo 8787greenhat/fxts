@@ -1,10 +1,10 @@
 # 13. Metric names carry the service, and the gauges are refreshed on a timer
 
 Status: accepted. Adds the metric set that
-`docs/TODO.md` had listed as open, and fixes its naming before the first series was
+`docs/fxts_gateway/TODO.md` had listed as open, and fixes its naming before the first series was
 written. It continues
 [ADR-0011](0011-a-second-port-answers-the-operator-not-the-caller.md), which is where
-`/metrics` is served; the naming convention is `fxts_common/docs/adr/0007`.
+`/metrics` is served; the naming convention is `docs/adr/fxts_common/0007`.
 
 ## Context
 
@@ -15,7 +15,7 @@ being handed messages, how many frames did a slow client lose, and how many comm
 caller was told "pending" for never reached the broker.
 
 `fxts_trading` and `fxts_risk` already publish `fxts_trading_*` and `fxts_risk_*`
-series (`fxts_trading/docs/adr/0015`, `fxts_risk/docs/adr/0009`), so a gateway naming
+series (`docs/adr/fxts_trading/0015`, `docs/fxts_risk/adr/0009`), so a gateway naming
 its own after its own internal identifiers — `ws_slots`, `dropped_frames` — would have
 put a third naming scheme in the same Prometheus instance, where the useful queries are
 the ones that span services: what is every service's refusal rate right now.
@@ -66,7 +66,7 @@ The set is what this service alone can see:
   `fxts_trading`'s `scripts/readonly-role.sql` — the label is where that ceiling shows
   up as a number.
 - **What nginx already counts is not counted again.** Response codes per endpoint are
-  visible to the proxy that terminates them (`docs/PRODUCTION.md`); these series are the
+  visible to the proxy that terminates them (`docs/fxts_gateway/PRODUCTION.md`); these series are the
   decisions only this process can see.
 
 ## Consequences
@@ -88,7 +88,7 @@ The set is what this service alone can see:
   Nothing alarms on a gauge delta that fast.
 - `/metrics` is on the operational port only, so the set is not readable by a caller
   ([ADR-0011](0011-a-second-port-answers-the-operator-not-the-caller.md)).
-- `docs/TODO.md`'s Metrics item is closed, and `docs/DEPLOY.md` now describes the
+- `docs/fxts_gateway/TODO.md`'s Metrics item is closed, and `docs/fxts_gateway/DEPLOY.md` now describes the
   endpoints rather than telling an operator to read the startup log.
 - The names are the family's convention, so a query that spans services works without a
   per-service translation, and a rename would be a breaking change for whoever's

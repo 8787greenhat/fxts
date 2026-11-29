@@ -77,7 +77,7 @@ func TestGroupQuotesIsPerInstanceAndGroupTradesIsShared(t *testing.T) {
 }
 
 // The instance id is what makes the quote group stable across restarts. A hostname
-// is enough because exactly one instance is meant to run; see docs/adr/0004.
+// is enough because exactly one instance is meant to run; see docs/adr/fxts_risk/0004.
 func TestInstanceIDFallsBackToTheHostname(t *testing.T) {
 	baseEnv(t)
 	require.NoError(t, Load())
@@ -112,7 +112,7 @@ func TestEachKindIsAskedForItsOwnEndpoints(t *testing.T) {
 
 	// The admin endpoint is not derivable from the service URL and not optional:
 	// the startup gate asks whether the topics exist and the lag metric asks how
-	// far behind it is, and pulsar:// answers neither (fxts_common/docs/adr/0009).
+	// far behind it is, and pulsar:// answers neither (docs/adr/fxts_common/0009).
 	baseEnv(t)
 	t.Setenv("MQ_KIND", "pulsar")
 	t.Setenv("KAFKA_BROKERS", "")
@@ -191,7 +191,7 @@ func TestLoadRefusesATypoInAnyKnob(t *testing.T) {
 }
 
 // The level is a ratio, not money, and it is read as a decimal: the comparison that
-// decides a liquidation must not depend on binary rounding (fxts_common/docs/adr/0005).
+// decides a liquidation must not depend on binary rounding (docs/adr/fxts_common/0005).
 func TestStopoutLevelIsReadAsADecimal(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("STOPOUT_LEVEL", "0.55")

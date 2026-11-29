@@ -18,7 +18,7 @@ restarts a process that is slow to start, which makes startup worse rather than
 better — trading's own comment says as much. Risk's version refuses to answer the
 readiness question at all, with the reasoning that everything a readiness endpoint
 would report is a startup requirement the process already refused to start without
-(`fxts_risk/docs/adr/0005`), and that stale quotes are the market's state rather
+(`docs/fxts_risk/adr/0005`), and that stale quotes are the market's state rather
 than the process's health. Both positions are defensible; holding both at once in
 one family is what makes an orchestrator's configuration wrong for one of them.
 
@@ -62,7 +62,7 @@ One operational surface, in `debug`, on its own port:
 
 - Trading's `/healthz` changes meaning — it becomes constant 200 and readiness moves
   to `/readyz`. That is a behavior change on a running deployment, so
-  `fxts_trading` records it in its own `docs/adr/` and its compose or orchestrator
+  `fxts_trading` records it in its own `docs/adr/fxts_common/` and its compose or orchestrator
   probes point at `/readyz` where they meant readiness.
 - Gateway gains `/healthz`, `/readyz`, `/metrics` and pprof on `DEBUG_PORT` (8090).
   Nothing it published before changes, and its API port is now not the operational

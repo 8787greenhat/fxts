@@ -68,7 +68,7 @@ type Message struct { Topic, Key string; Value []byte; Headers map[string]string
 - Trading's Kafka adapter loses `kgo.AllowAutoTopicCreation()`. Its `compose.yaml`
   already creates `fx.orders`, `fx.accounts`, `fx.quotes`, `fx.trades` and the three
   `.dlq` topics, so nothing it runs against needs auto-creation, and a topic created
-  by accident has one partition (`docs/adr/0003`).
+  by accident has one partition (`docs/adr/fxts_common/0003`).
 - Gateway's `internal/broker` is deleted rather than adapted: its `Message`, its
   `Inbound`, its per-producer `TopicExists` and its driver factory have no
   behaviour the canonical seam does not already provide. Its `Key []byte` becomes the

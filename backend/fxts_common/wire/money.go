@@ -12,7 +12,7 @@ import (
 // Money is the exact decimal type every value in this family is measured in:
 // balance, quota, margin, order amounts and prices. Nothing on the wire or in a
 // comparison is a float, because the arithmetic that decides an order or a
-// stop-out must not depend on binary rounding (fxts_common/docs/adr/0005).
+// stop-out must not depend on binary rounding (docs/adr/fxts_common/0005).
 //
 // It is an alias rather than a defined type so a value from any decimal API — a
 // repository read, a computation in a service — is a Money without a conversion.

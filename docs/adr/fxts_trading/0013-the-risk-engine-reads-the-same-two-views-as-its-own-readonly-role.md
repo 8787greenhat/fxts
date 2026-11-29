@@ -64,7 +64,7 @@ adds nothing:
   whose status is `OPEN` — so `orders_account_status` is what keeps that read cheap. If
   the book outgrows a two-statement read, that is a trading-side decision about
   pagination, not something this service works around by reading partial state.
-- `docs/DATABASE.md`'s "must not become the gateway's" now covers two readers: neither
+- `docs/fxts_trading/DATABASE.md`'s "must not become the gateway's" now covers two readers: neither
   can write, neither reaches a base table, and no migration of theirs runs here. The
   sentence is a rule about writes and schema ownership, and both readers respect it.
 - Trading gains no dependency on the risk engine, in either direction. The role exists

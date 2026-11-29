@@ -28,7 +28,7 @@ type Quote struct {
 // spec's `qoutes` is not accepted anywhere in this family: an unknown field decodes
 // to nothing, so a producer carrying the misspelling sends a batch with no prices —
 // which this package refuses rather than accepting as an empty snapshot
-// (fxts_common/docs/adr/0005).
+// (docs/adr/fxts_common/0005).
 type QuoteBatch struct {
 	Timestamp int64
 	Quotes    []Quote

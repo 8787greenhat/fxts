@@ -96,7 +96,7 @@ func TestLoadDefaults(t *testing.T) {
 			Platform.Host, Port, MaxConns)
 	}
 	// 8084 is this service's operational port, and not 8080: /metrics must not sit
-	// on the port callers reach (docs/adr/0011).
+	// on the port callers reach (docs/adr/fxts_gateway/0011).
 	if Platform.DebugPort != "8084" {
 		t.Errorf("DebugPort = %q, want 8084", Platform.DebugPort)
 	}
@@ -119,7 +119,7 @@ func TestLoadDefaults(t *testing.T) {
 		t.Errorf("RequireMQ with no MQ_KIND = %v, want an error naming MQ_KIND", err)
 	}
 	// The topics are the contract's names, which are the ones fxts_trading
-	// consumes from, so a deployment that says nothing reaches it (docs/adr/0010).
+	// consumes from, so a deployment that says nothing reaches it (docs/adr/fxts_gateway/0010).
 	if TopicOrders != wire.TopicOrders || TopicAccounts != wire.TopicAccounts ||
 		TopicTrades != wire.TopicTrades || TopicQuotes != wire.TopicQuotes {
 		t.Errorf("topic defaults = %q/%q/%q/%q, want %q/%q/%q/%q",
@@ -127,7 +127,7 @@ func TestLoadDefaults(t *testing.T) {
 			wire.TopicOrders, wire.TopicAccounts, wire.TopicTrades, wire.TopicQuotes)
 	}
 	// Each stream is read whole by this instance, so each group name carries its
-	// id (docs/adr/0007).
+	// id (docs/adr/fxts_gateway/0007).
 	if GroupTrades != "fxts-gateway-trades-"+InstanceID || GroupQuotes != "fxts-gateway-quotes-"+InstanceID {
 		t.Errorf("groups = %q/%q, want names carrying instance %q", GroupTrades, GroupQuotes, InstanceID)
 	}
@@ -153,7 +153,7 @@ func TestLoadRefusesMissingTradingDatabase(t *testing.T) {
 // publish somewhere nobody reads. Naming MQ_KIND is enough to trigger the check
 // even though this service can load without a broker, and PULSAR_ADMIN_URL is part
 // of it because the gate asks the admin API whether the topics exist
-// (fxts_common/docs/adr/0009).
+// (docs/adr/fxts_common/0009).
 func TestLoadRefusesIncompleteBroker(t *testing.T) {
 	baseEnv(t)
 
@@ -205,7 +205,7 @@ func TestTopicsAreTheContractUnlessOverridden(t *testing.T) {
 
 // TestLoadRefusesAnEmptyBrokerEntry pins the shared list rule: an empty entry is a
 // typo in a list of endpoints, so a value this service used to trim into a shorter
-// list now stops the process instead (docs/adr/0010).
+// list now stops the process instead (docs/adr/fxts_gateway/0010).
 func TestLoadRefusesAnEmptyBrokerEntry(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("MQ_KIND", "kafka")

@@ -142,7 +142,7 @@ func TestLogin(t *testing.T) {
 	}
 
 	// Login is matched case-insensitively: the row is keyed on the lowercase name,
-	// while the caller may type it in any casing (see docs/AUTH.md).
+	// while the caller may type it in any casing (see docs/fxts_gateway/AUTH.md).
 	pair, err := auth.Login(ctx, model.Credential{Username: "ALICE", Password: "correct horse battery"})
 	if err != nil {
 		t.Fatalf("Login: %v", err)

@@ -228,7 +228,7 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	}
 
 	// Balance takes the PnL; quota takes the PnL plus the released margin. See the
-	// same split in the batch path, and fxts_common/docs/MESSAGES.md for why they differ.
+	// same split in the batch path, and docs/fxts_common/MESSAGES.md for why they differ.
 	var afterBalance, afterQuota pgtype.Numeric
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET balance = balance + $1, quota = quota + $2, updated_at = $3

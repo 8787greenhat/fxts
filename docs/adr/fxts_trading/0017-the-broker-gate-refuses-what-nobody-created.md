@@ -8,7 +8,7 @@ Trading's producer asked Kafka to create topics it could not find
 (`kgo.AllowAutoTopicCreation()`), and the Pulsar client has no equivalent option to
 decline: `pulsar.ProducerOptions` offers no field for it, so the decision belongs to the
 namespace's policy — a policy that also carries a topic type, which means a topic conjured
-by a client fetch arrives as a *non-partitioned* one (`fxts_common/docs/adr/0002`).
+by a client fetch arrives as a *non-partitioned* one (`docs/adr/fxts_common/0002`).
 
 Both paths lead to the same accident. A topic created by a metadata fetch has one
 partition: `fx.orders` at one partition puts every account on one worker and makes a
@@ -30,7 +30,7 @@ required one variable in one service and not the other.
 ## Decision
 
 Before anything connects, `tradingd` and `loadgen` run the shared gate
-(`fxts_common/docs/adr/0003`):
+(`docs/adr/fxts_common/0003`):
 
 - `topicList()` is the four contract topics plus `wire.DLQTopic` of each of the three
   topics this service publishes to — seven names, no more.
@@ -40,7 +40,7 @@ Before anything connects, `tradingd` and `loadgen` run the shared gate
 - `kgo.AllowAutoTopicCreation()` is gone. Nothing in this repository asks either broker
   to create anything.
 - `PULSAR_ADMIN_URL` is required under `MQ_KIND=pulsar`, as it already was in risk
-  (`fxts_common/docs/adr/0009`). `config.LoadPlatform` validates a named kind against the
+  (`docs/adr/fxts_common/0009`). `config.LoadPlatform` validates a named kind against the
   endpoints that kind needs, so a `MQ_KIND=pulsar` with no admin URL fails in config
   rather than at the first gate call.
 
@@ -64,7 +64,7 @@ that has nothing to do with the service.
   gate can tell a name exists, not that it has six partitions, so that warning is still
   the only guard on the count.
   Operators running Pulsar must add `PULSAR_ADMIN_URL` to the environment.
-  `docs/DEPLOYING.md`'s Pulsar section and `.env.example` say so; a Pulsar deploy that
+  `docs/fxts_trading/DEPLOY.md`'s Pulsar section and `.env.example` say so; a Pulsar deploy that
   omits it exits at startup instead of running unprotected.
 - `MQ_KIND=pulsar` means the same thing in all three services now: two endpoints, both
   required, and the topics pre-created.

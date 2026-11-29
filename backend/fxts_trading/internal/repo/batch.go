@@ -23,7 +23,7 @@ import (
 // Accounts are locked in sorted order before any order row is read or written, and
 // the order rows are locked in sorted order after them — the same order the
 // one-at-a-time path takes them in, which is what keeps two concurrent transactions
-// from deadlocking on the same rows (docs/adr/0002).
+// from deadlocking on the same rows (docs/adr/fxts_trading/0002).
 func (d *DB) ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 	var outcomes []model.Outcome
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
@@ -667,7 +667,7 @@ func refuseClose(it model.Item, r wire.Reject) closeVerdict {
 }
 
 // lockAccounts locks every account the batch touches, in sorted order, and returns
-// what each one can support. Sorted order is the deadlock rule (docs/adr/0002): a
+// what each one can support. Sorted order is the deadlock rule (docs/adr/fxts_trading/0002): a
 // batch that locked rows in arrival order would deadlock against a drain that locks
 // one account at a time.
 func lockAccounts(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (map[uuid.UUID]accountState, error) {

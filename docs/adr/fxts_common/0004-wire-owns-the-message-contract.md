@@ -5,7 +5,7 @@ Status: accepted.
 ## Context
 
 Three repositories each had a `model` package that spelled the same wire: trading's
-`internal/model` was the one `docs/MESSAGES.md` described, risk's was a copy with
+`internal/model` was the one `docs/fxts_common/MESSAGES.md` described, risk's was a copy with
 `uuid.UUID` fields where trading used strings, and gateway's was a third version
 with no `schema_version` at all on its envelope and its own HTTP vocabulary
 alongside.
@@ -23,7 +23,7 @@ The drifts were not hypothetical — each one changes what a service concludes:
 - **`schema_version`** existed on events and on risk's commands, and on nobody's
   published bytes: nothing stamped it and nobody refused a version it could not
   name.
-- **Money** had three representations (`docs/adr/0005`).
+- **Money** had three representations (`docs/adr/fxts_common/0005`).
 - **Topic names** were constants in two repositories and environment-only in one.
 
 Two services that disagree about one field name are two services where one answers a
@@ -72,13 +72,13 @@ topic name is spelled.
 - Commands now carry `schema_version`. Trading ignores a field it does not know, so
   the change is additive on the wire and needs no coordination between releases;
   gateway's and risk's publishers gain it by calling `wire.NewCommand`.
-- `docs/MESSAGES.md` moves here and becomes the source of truth, with `wire` as what
-  enforces it. `fxts_trading/docs/MESSAGES.md` becomes a pointer rather than a second
+- `docs/fxts_common/MESSAGES.md` moves here and becomes the source of truth, with `wire` as what
+  enforces it. `fxts_trading`'s own copy of it becomes a pointer rather than a second
   copy of the same rules.
 - A reader that was previously permissive becomes strict — an unknown
   `command_type` on `fx.trades` is now refused rather than applied with a half-read
   data block. Where that changes what a deployed service does, the repository whose
-  behavior changed records it in its own `docs/adr/`.
+  behavior changed records it in its own `docs/adr/fxts_common/`.
 - Adding a field is backward compatible and does not bump `schema_version`; removing
   one or changing what it means does, and every service has to be able to say it
   does not speak that version before it reads one.

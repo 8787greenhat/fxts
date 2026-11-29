@@ -3,7 +3,7 @@
 // The platform settings — broker kind and endpoints, topic names, the operational
 // address — are fxts_common's config.Platform, so all three services read the same
 // variables by the same rules and a value one service accepts cannot mean something
-// else in another (fxts_common/docs/adr/0006). What stays here is what belongs to
+// else in another (docs/adr/fxts_common/0006). What stays here is what belongs to
 // this service alone: the batch shape, the transaction timeout, and the age and skew
 // guards a command is judged by. Those stay here precisely because no other service
 // has a batch.
@@ -38,7 +38,7 @@ var (
 	GroupOrders  string
 	GroupAccount string
 	// GroupQuotes is per-instance so every instance receives every quote
-	// message. See fxts_trading/docs/adr/0004.
+	// message. See docs/adr/fxts_trading/0004.
 	GroupQuotes string
 
 	// BatchMaxMsgs and BatchMaxAge are the two flush triggers for a partition
@@ -46,11 +46,15 @@ var (
 	BatchMaxMsgs int
 	BatchMaxAge  time.Duration
 
-	// QueueMaxMsgs bounds a command partition's queue. Full means the broker
-	// stops polling, which shows up as consumer lag rather than as memory.
+	// QueueMaxMsgs bounds the command work waiting between the broker and a
+	// partition worker, in messages: it sizes the consumer's queue of Jobs at
+	// QueueMaxMsgs/BatchMaxMsgs. Full means the broker stops polling, which shows
+	// up as consumer lag rather than as memory.
 	QueueMaxMsgs int
-	// QuoteQueueMax is a drop-oldest ring: a superseded quote message is worth
-	// nothing, so the quote path must never block on it.
+	// QuoteQueueMax is the quote consumer's per-poll cap and the same bound in
+	// Jobs on its waiting queue. Nothing is dropped from it: a batch is applied
+	// into the price cache and acknowledged, and a price that is not newer than
+	// the one held is discarded there, last-wins.
 	QuoteQueueMax int
 
 	// QuoteMaxAge rejects trading against a price we have not seen update.
@@ -66,7 +70,7 @@ var (
 	TxTimeout time.Duration
 	// RetryAttempts is how many times an infrastructure failure is retried
 	// before the item is reported as INTERNAL. The budget is this service's, which
-	// is why it is not in the shared module (fxts_common/docs/adr/0008).
+	// is why it is not in the shared module (docs/adr/fxts_common/0008).
 	RetryAttempts int
 
 	// InstanceID identifies this process, which is what makes the quote

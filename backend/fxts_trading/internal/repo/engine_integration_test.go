@@ -113,7 +113,7 @@ func describe(events []wire.Event) []string {
 
 // eventData decodes an event's data block the way a consumer of fx.trades does. The
 // wire carries it as bytes, so asserting on a value here goes through the same JSON
-// a reader would (fxts_common/docs/adr/0004): an event whose data block cannot be
+// a reader would (docs/adr/fxts_common/0004): an event whose data block cannot be
 // decoded is a bug this test should surface rather than a nil map.
 func eventData(t *testing.T, ev wire.Event) map[string]any {
 	t.Helper()

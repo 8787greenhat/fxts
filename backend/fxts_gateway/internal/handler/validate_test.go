@@ -14,7 +14,7 @@ import (
 
 // Every rule here is a request's shape, decided without reading anything, which is
 // why it lives at the edge. Each case pins both halves of the answer a client gets:
-// which field, and why (see docs/API.md).
+// which field, and why (see docs/fxts_gateway/API.md).
 
 // repeat builds a value of an exact length, so a boundary is a boundary rather than
 // a count someone has to work out from a literal.
@@ -111,7 +111,7 @@ func TestValidateEmail(t *testing.T) {
 
 // TestValidatePassword: bcrypt truncates at 72 bytes, so length is the only strength
 // a rule here can enforce, and the ceiling refuses rather than shortening what the
-// caller typed (see docs/AUTH.md).
+// caller typed (see docs/fxts_gateway/AUTH.md).
 func TestValidatePassword(t *testing.T) {
 	if err := ValidatePassword("eightchar"); err != nil {
 		t.Errorf("ValidatePassword(8 chars) = %v, want accepted", err)
@@ -213,7 +213,7 @@ func TestValidateAliasLengthCountsCharactersNotBytes(t *testing.T) {
 // fxts_trading's rules, copied rather than negotiated: a value refused here never
 // reaches a topic, so the client learns it from a 422 that names the field instead
 // of from a dead-letter queue nobody reads. The one place they may not drift is the
-// wire contract — see docs/API.md.
+// wire contract — see docs/fxts_gateway/API.md.
 
 func TestValidateSymbol(t *testing.T) {
 	for _, in := range []string{"EURUSD", "GBPJPY", "USDCAD", "AUDNZD", "XYZABCD", "ABCDEFGHI"} {
@@ -334,7 +334,7 @@ func TestValidateLimit(t *testing.T) {
 // The answers are the contract's rendering, not the text that was typed: a seed of
 // "1000" and one of "1000.0000000000" are the same money, and what reaches the topic
 // is the fixed-scale spelling fxts_trading's own producers use
-// (fxts_common/docs/adr/0005).
+// (docs/adr/fxts_common/0005).
 func TestValidateBalance(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"1000", "1000.0000000000"},

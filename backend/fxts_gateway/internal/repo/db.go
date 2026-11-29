@@ -68,7 +68,7 @@ func (d *DB) PoolStats() (inUse, maxConns int32) {
 // the only objects the read-only role can see. Naming them here is what lets a
 // misconfigured deployment fail at startup instead of on a user's first request:
 // applying fxts_trading's schema is a step outside this repository, so it is the
-// kind of thing that gets forgotten. See docs/adr/0002.
+// kind of thing that gets forgotten. See docs/adr/fxts_gateway/0002.
 var gatewayViews = []string{"gateway_accounts", "gateway_orders", "gateway_closes"}
 
 // TradingDB is the second pool: fxts_trading's database, read through those views
@@ -99,8 +99,8 @@ func OpenTrading(ctx context.Context, dsn string, maxConns int) (*TradingDB, err
 
 // PoolStats is DB.PoolStats for the read-only pool. It is the one worth watching:
 // the role fxts_trading grants has its own ceiling of 20 connections
-// (fxts_trading's scripts/readonly-role.sql), so this pool can be refused by the
-// database at a number below TRADING_DB_MAX_CONNS, and the only sign of that is
+// (backend/fxts_trading/scripts/readonly-role.sql), so this pool can be refused by
+// the database at a number below TRADING_DB_MAX_CONNS, and the only sign of that is
 // a request waiting.
 func (t *TradingDB) PoolStats() (inUse, maxConns int32) {
 	s := t.Pool.Stat()
@@ -140,8 +140,8 @@ func (t *TradingDB) RequireViews(ctx context.Context) error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("repo: fxts_trading's database has no view %s; start fxts_trading once and run its scripts/readonly-role.sql",
-			strings.Join(missing, ", "))
+		return fmt.Errorf("repo: fxts_trading's database has no view %s; start fxts_trading once and "+
+			"run backend/fxts_trading/scripts/readonly-role.sql", strings.Join(missing, ", "))
 	}
 	return nil
 }

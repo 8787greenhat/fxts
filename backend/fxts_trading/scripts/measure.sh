@@ -5,9 +5,9 @@
 # kills any running tradingd. Each measurement has to start from an empty broker and
 # an empty database, or the numbers describe whatever an earlier run left behind.
 #
-#   scripts/measure.sh            # the laptop sweep below
-#   scripts/measure.sh quota 2000 1000 8 12 25   # one run, accounts funded in the tens
-#   OUTDIR=/tmp/m BIN=/tmp/tradingd scripts/measure.sh
+#   backend/fxts_trading/scripts/measure.sh            # the laptop sweep below
+#   backend/fxts_trading/scripts/measure.sh quota 2000 1000 8 12 25   # one run, accounts funded in the tens
+#   OUTDIR=/tmp/m BIN=/tmp/tradingd backend/fxts_trading/scripts/measure.sh
 #
 # The last argument is the balance every seeded account starts with. It matters more
 # than the rate: an order's margin is amount x price / 10, so a balance of a million
@@ -61,7 +61,7 @@ reset() {
 # Ready means /readyz answers, the group has exactly one member, and lag is zero
 # before the generator starts. /readyz and not /healthz: /healthz says the process is
 # alive, which is true a second after it starts and says nothing about whether it is
-# consuming (fxts_common/docs/adr/0006). -m alone: rpk refuses to combine
+# consuming (docs/adr/fxts_common/0006). -m alone: rpk refuses to combine
 # --print-members with
 # --print-lag-per-topic, and the summary carries both fields.
 wait_ready() {
@@ -100,7 +100,7 @@ check() {
 	select count(*) orders from orders;
 	select count(*) open_orders from orders where status = 'OPEN';
 	select count(*) closes from closes;
-	-- quota = balance - the sum of open margins, docs/DATABASE.md.
+	-- quota = balance - the sum of open margins, docs/fxts_trading/DATABASE.md.
 	select count(*) invariant_violations from (
 	  select a.account_id
 	    from accounts a
@@ -168,12 +168,13 @@ measure() {
 }
 
 # With arguments — name rate accounts symbols workers [balance] — it runs one
-# measurement, which is what DURATION=3s scripts/measure.sh quick 200 20 4 4 is for.
+# measurement, which is what DURATION=3s backend/fxts_trading/scripts/measure.sh quick
+# 200 20 4 4 is for.
 if [ $# -gt 0 ]; then
 	measure "$1" "$2" "$3" "$4" "$5" "${6:-1000000}"
 else
 	# Where the p99 ≤ 50ms target holds on this machine, then the target itself. A
-	# laptop cannot offer 2 000 cmd/s to a containerized broker; see docs/MEASUREMENT.md.
+	# laptop cannot offer 2 000 cmd/s to a containerized broker; see docs/fxts_trading/MEASUREMENT.md.
 	measure r200 200 100 8 4
 	measure r500 500 100 8 4
 	measure r2000 2000 1000 20 12

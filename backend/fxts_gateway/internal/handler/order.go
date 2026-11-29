@@ -22,7 +22,7 @@ type OrderService interface {
 //
 // limiter is required, and it bounds POST /orders only. A read costs this service a
 // query; a write costs fxts_trading a command with money behind it, which is why
-// only the write has a ceiling here and why nginx covers the reads (docs/TODO.md).
+// only the write has a ceiling here and why nginx covers the reads (docs/fxts_gateway/TODO.md).
 type OrderHandler struct {
 	orders  OrderService
 	auth    AuthService
@@ -95,7 +95,7 @@ func (h *OrderHandler) List(w http.ResponseWriter, r *http.Request) {
 // Submit publishes one order command and answers 202 once the broker acked it.
 // The status is pending and there is no command_id in the body: the gateway has
 // read nothing back, and the wire's idempotency key is not something a client
-// retries with. See docs/adr/0003.
+// retries with. See docs/adr/fxts_gateway/0003.
 //
 // The rate limit is spent first, right after the token is verified: the caller has
 // to be known to spend their own ceiling rather than an anonymous one, and from

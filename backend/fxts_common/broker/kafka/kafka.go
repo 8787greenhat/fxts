@@ -422,14 +422,14 @@ type Producer struct {
 }
 
 // NewProducer connects a producer that publishes only to the topics verified — the
-// ones Gate confirmed already exist (fxts_common/docs/adr/0003).
+// ones Gate confirmed already exist (docs/adr/fxts_common/0003).
 //
 // Refusing locally rather than relying on the cluster's auto-creation setting is
 // the difference between the service not creating topics and not being the one
 // that happens to create them: auto-creation is a broker-wide setting that nobody
 // here owns, and a topic the service publishes to that does not exist is a
 // misconfiguration whose honest answer is an error, not a new empty topic nobody
-// consumes (fxts_common/docs/adr/0003).
+// consumes (docs/adr/fxts_common/0003).
 func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 	if verified == nil {
 		return nil, errors.New("kafka: producer needs the topics Gate verified")

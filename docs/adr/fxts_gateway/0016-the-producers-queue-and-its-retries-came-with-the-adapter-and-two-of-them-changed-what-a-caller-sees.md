@@ -21,7 +21,7 @@ Neither was negotiated with anything: `fxts_trading`'s producer never disabled i
 writes, and the risk engine's producer needed the opposite of blocking — its caller is a
 decision loop, and a pass that waits on a broker that is not accepting is a pass that stops
 pricing accounts. One adapter has to pick one setting for all three services, and it picked
-the one two of the three needed (`fxts_common/docs/adr/0002`).
+the one two of the three needed (`docs/adr/fxts_common/0002`).
 
 What matters here is that both choices are visible to a caller, so they are recorded rather
 than mentioned in a code comment:
@@ -50,7 +50,7 @@ choices:
 - **No local wrapper around `Produce`.** `internal/service` builds the envelope and the key
   and hands over one `broker.Message`; the queue depth, the batching, the timeouts and
   whether the broker dedups a retry are the adapter's, and the same for `fxts_trading` and
-  `fxts_risk` (`fxts_common/docs/adr/0002`).
+  `fxts_risk` (`docs/adr/fxts_common/0002`).
 - **A failed publish stays a failed publish**, which is the part this service owns:
   `ErrPublishFailed`, `503 order_publish_failed`, one `error` log line with the command id,
   nothing retried and nothing stored ([ADR-0003](0003-a-posted-order-is-answered-from-the-publish.md)).
@@ -70,7 +70,7 @@ choices:
   producing nothing, and the client has no command id to retry with
   ([ADR-0003](0003-a-posted-order-is-answered-from-the-publish.md)). A caller that retries
   after a `503` may create a second order either way, which is why the ceiling worth watching
-  is the one on `POST /orders` (`docs/PRODUCTION.md`).
+  is the one on `POST /orders` (`docs/fxts_gateway/PRODUCTION.md`).
 - **`SendTimeout` is no longer the bound on a publish.** What bounds one is the request's own
   context, since the queue refuses at once rather than absorbing the wait.
 - **A Kafka deployment needs a broker that supports idempotent producer sessions** — Kafka
@@ -86,5 +86,5 @@ choices:
   a gateway-specific transport knob would be a third producer behaviour on the same topic,
   and the next service to publish to `fx.orders` would inherit whichever of the three it
   happened to link. A knob worth having is a knob the shared module offers to all three.
-- **`docs/DEPLOY.md` and `docs/PRODUCTION.md` say what a full queue does now** rather than
+- **`docs/fxts_gateway/DEPLOY.md` and `docs/fxts_gateway/PRODUCTION.md` say what a full queue does now** rather than
   promising a queue that waits.

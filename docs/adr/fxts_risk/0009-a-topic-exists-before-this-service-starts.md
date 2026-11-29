@@ -19,10 +19,10 @@ than loudly.
 
 The migration moved the seam into `fxts_common`, which made two things newly visible.
 The verified set and its refusal are now the seam's, so trading gets the same rule it
-used to enforce only in its own copy (`fxts_common/docs/adr/0003`, `fxts_trading/docs/adr/0017`).
+used to enforce only in its own copy (`docs/adr/fxts_common/0003`, `docs/adr/fxts_trading/0017`).
 And the second half of the rule — `PULSAR_ADMIN_URL` is required wherever `MQ_KIND` is
 `pulsar` — was this service's requirement alone, enforced here while trading accepted
-`MQ_KIND=pulsar` without it (`fxts_common/docs/adr/0009`).
+`MQ_KIND=pulsar` without it (`docs/adr/fxts_common/0009`).
 
 Deleting this repo's `compose.yaml` is part of the same decision. A compose file here
 would have implied this service creates the topics, and it does not: the three topics
@@ -50,7 +50,7 @@ concluding that the topics are missing.
   required here. A deploy of *trading* that set `MQ_KIND=pulsar` without it now fails at
   startup instead of discovering at the first publish that nothing had been verified.
   That is the convergence, and it is a behaviour change for trading rather than for this
-  service (`fxts_trading/docs/adr/0017`).
+  service (`docs/adr/fxts_trading/0017`).
 - Learning a new topic name still means creating it in trading's stack and restarting
   both services. Nothing in this repo creates one, and nothing in the shared module does
   either.

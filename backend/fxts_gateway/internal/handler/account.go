@@ -16,7 +16,7 @@ type AccountService interface {
 
 // AccountHandler answers GET and PUT /accounts. There is no POST: an account is
 // created by cmd/accountctl, because its id has to reach fxts_trading on a topic
-// and that is not something a user endpoint should decide. See docs/adr/0001.
+// and that is not something a user endpoint should decide. See docs/adr/fxts_gateway/0001.
 type AccountHandler struct {
 	accounts AccountService
 	auth     AuthService

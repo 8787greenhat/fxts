@@ -10,7 +10,7 @@ import (
 
 // Pulsar standalone's own tenant and namespace, which is what trading's dev stack
 // creates its topics in. A real cluster names topics in full — trading's
-// docs/DEPLOYING.md creates `persistent://fx/trading/fx.orders` — so these are a
+// docs/fxts_trading/DEPLOY.md creates `persistent://fx/trading/fx.orders` — so these are a
 // dev default rather than a guess about the deployment.
 const (
 	defaultTenant    = "public"

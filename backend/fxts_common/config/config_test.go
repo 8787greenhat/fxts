@@ -78,7 +78,7 @@ func TestKafkaWithoutEndpointsIsFatal(t *testing.T) {
 }
 
 // Pulsar needs both endpoints: the one it talks to and the admin API the startup gate
-// asks whether the topics exist through (fxts_common/docs/adr/0009).
+// asks whether the topics exist through (docs/adr/fxts_common/0009).
 func TestPulsarNeedsItsAdminEndpointAsWellAsItsURL(t *testing.T) {
 	isolate(t)
 	t.Setenv("MQ_KIND", "pulsar")

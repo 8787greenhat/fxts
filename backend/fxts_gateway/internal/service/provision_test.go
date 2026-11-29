@@ -34,7 +34,7 @@ func newProvisioner() (*Provisioner, *fakeBindings, *fakeTrading, *fakePublisher
 
 // TestProvisionRecordsThenPublishes: the binding is written first and the command
 // carries the same freshly minted account id, so the two databases agree on an id
-// nobody else is allowed to choose. See docs/adr/0001.
+// nobody else is allowed to choose. See docs/adr/fxts_gateway/0001.
 func TestProvisionRecordsThenPublishes(t *testing.T) {
 	userID := uuid.New()
 	provisioner, bindings, _, pub := newProvisioner()

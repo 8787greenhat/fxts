@@ -18,7 +18,7 @@ import (
 // TestTradingRoutesAskForTheirScope pins the rule that a valid token is not
 // enough: each trading endpoint names the scope it needs, and a token without it
 // is refused before the service is called. 403 rather than 401 because the token
-// is fine — the caller is simply not allowed to do this. See docs/adr/0004.
+// is fine — the caller is simply not allowed to do this. See docs/adr/fxts_gateway/0004.
 func TestTradingRoutesAskForTheirScope(t *testing.T) {
 	id := uuid.New()
 
@@ -109,7 +109,7 @@ func TestTradingEndpointStatuses(t *testing.T) {
 // TestOrderSubmitBodyIsPendingOnly pins POST /orders' whole response: a pending
 // status and the order id, and nothing else. command_id is the wire's idempotency
 // key rather than something a client retries with, so it never appears here —
-// see docs/adr/0003.
+// see docs/adr/fxts_gateway/0003.
 func TestOrderSubmitBodyIsPendingOnly(t *testing.T) {
 	accountID := uuid.New()
 	orderID := uuid.New()
@@ -309,7 +309,7 @@ func TestOrdersQueryBecomesAFilter(t *testing.T) {
 // TestOrderSubmitRefusesWithoutPublishing: which action the body names, and only the
 // fields that action needs, is settled at the edge — an order nobody can place is not
 // worth a publish, and the caller hears which field was wrong rather than learning it
-// from a command trading half-understands (see docs/adr/0003).
+// from a command trading half-understands (see docs/adr/fxts_gateway/0003).
 func TestOrderSubmitRefusesWithoutPublishing(t *testing.T) {
 	accountID, orderID := uuid.New(), uuid.New()
 	idText, orderText := accountID.String(), orderID.String()

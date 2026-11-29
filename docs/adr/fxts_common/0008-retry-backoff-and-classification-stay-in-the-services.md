@@ -9,13 +9,13 @@ questions:
 
 - **`fxts_trading`** retries a *flush*: an infrastructure error inside a batch's
   transaction is retried up to `RETRY_ATTEMPTS` (default 3) with jittered backoff
-  before the commands in it are answered `FAILED` (`fxts_trading/docs/adr/0003`). The
+  before the commands in it are answered `FAILED` (`docs/adr/fxts_trading/0003`). The
   budget is per batch, because the batch is the unit of work and a rollback that
   succeeds on the third attempt answers every command in it `OK`.
 - **`fxts_risk`** retries a *close*, keyed by `close_id`: `CLOSE_MAX_ATTEMPTS` (3)
   publishes for one position, and exhausting it makes the claim go cold for one more
   TTL window and then releases it, so a fresh `close_id` decides again
-  (`fxts_risk/docs/ARCHITECTURE.md`). The budget is per decision, because a stop-out
+  (`docs/fxts_risk/ARCHITECTURE.md`). The budget is per decision, because a stop-out
   that keeps being refused is a disagreement about the book rather than a broker
   outage.
 - **`fxts_gateway`** has none: it publishes once and answers `202`, and the executor
@@ -32,7 +32,7 @@ transaction was doing.
 The thing the module *does* need to say is what a failure means to the seam, and that
 is already in the seam: `Producer` sends once and reports what the broker said
 (`broker/broker.go`), and `Commit` is called only after the work finished
-(`docs/adr/0002`). Those two rules are what make "retry by not acknowledging" work on
+(`docs/adr/fxts_common/0002`). Those two rules are what make "retry by not acknowledging" work on
 either transport.
 
 ## Decision
@@ -56,12 +56,12 @@ Nothing in this module retries business work, and nothing in it classifies error
   whether replaying the same command *could* succeed (`QUOTE_STALE`, `NO_QUOTE`,
   `INTERNAL`, `STALE_COMMAND`, `FUTURE_TIMESTAMP`; the other eight cannot), which a
   reader needs to decide whether to hold a position or drop it
-  (`docs/adr/0004`). What a service then does with a retriable code is its own:
+  (`docs/adr/fxts_common/0004`). What a service then does with a retriable code is its own:
   risk keeps the position and tries again on the next pass, trading answers the
   command and lets the sender replay.
 - **Idempotency, not retry, is what makes redelivery safe**: the natural keys a
   command carries collide with what it already wrote rather than writing twice
-  (`fxts_trading/docs/adr/0001`).
+  (`docs/adr/fxts_trading/0001`).
 
 ## Consequences
 
@@ -70,7 +70,7 @@ Nothing in this module retries business work, and nothing in it classifies error
   the budget is a statement about the work, not about the transport.
 - The failure modes stay legible. A publish failure means a redelivery is coming, so
   the observable symptom is consumer lag growing
-  (`docs/adr/0002`) rather than a silent retry that eventually succeeds and hides the
+  (`docs/adr/fxts_common/0002`) rather than a silent retry that eventually succeeds and hides the
   outage.
 - Trading's and risk's retry code stays where it is and is not touched by the
   migration, so neither service's behavior changes because of this.
@@ -80,5 +80,5 @@ Nothing in this module retries business work, and nothing in it classifies error
   have.
 - A code added to `wire` in a later version is permanent-by-default, which is the
   conservative direction for a reader that holds positions
-  (`docs/adr/0004`); a service that wants the opposite reads `Retriable()` and says
+  (`docs/adr/fxts_common/0004`); a service that wants the opposite reads `Retriable()` and says
   so locally.

@@ -3,13 +3,13 @@
 Plain HTTP, JSON both ways. One prefix, `/ws/`, holds the two websockets that deliver
 instead of answering. nginx sits in front and terminates TLS; the gateway itself never
 reads `X-Forwarded-For` or `X-Forwarded-Proto` — and an upgrade needs a proxy block that
-passes it through (`docs/PRODUCTION.md`).
+passes it through (`docs/fxts_gateway/PRODUCTION.md`).
 
 Nothing below is reachable on the operational port. `PORT` (default 8080) is the caller's
 port and answers every route documented here; `DEBUG_PORT` (default 8084) is the
 operator's, and serves only `/healthz` — liveness, `ok` — `/readyz` — `ready`, or
 `not ready` while the process drains — `/metrics`, and `/debug/pprof/`
-(`docs/adr/0011`, `fxts_common/docs/adr/0006`, `fxts_common/docs/adr/0007`). The two share
+(`docs/adr/fxts_gateway/0011`, `docs/adr/fxts_common/0006`, `docs/adr/fxts_common/0007`). The two share
 no router, so asking the caller's port for `/healthz` is an unknown route like any other:
 
 ```
@@ -32,7 +32,7 @@ answered `"2026-11-28T03:38:41.604349+08:00"` from a process that inherited this
 zone and `"2026-11-27T19:38:41.604349Z"` from one run with `TZ=UTC`. The instant is the same
 either way, so parse the string rather than assuming a trailing `Z` or nine decimals — and
 set `TZ` deliberately in a deployment, because it also decides how the log lines that
-explain a request are stamped (`docs/DEPLOY.md`).
+explain a request are stamped (`docs/fxts_gateway/DEPLOY.md`).
 
 ## Content type
 
@@ -47,7 +47,7 @@ client cannot ask to be an admin and cannot rewrite a field the server owns.
 Every other refusal that can be decided from the request alone — a value's shape,
 its length, its spelling, which fields an action may name — is answered before
 anything is read, as `422 validation_failed` naming the field: no query, no bcrypt
-comparison, no publish (`docs/adr/0006`). What needs a lookup comes after, and is
+comparison, no publish (`docs/adr/fxts_gateway/0006`). What needs a lookup comes after, and is
 `401`, `403`, `404`, `409` or `429`.
 
 ## Authentication
@@ -66,12 +66,12 @@ comparison, no publish (`docs/adr/0006`). What needs a lookup comes after, and i
 The access token goes in `Authorization: Bearer <access_token>` on every
 `/users/me`, `/accounts`, `/orders` and `/ws/` route, and lives for 15 minutes. On the
 two `/ws/` routes it is only ever read from the upgrade request — a stream has no later
-request to re-check it on, so the connection ends when the token does (`docs/PRODUCTION.md`).
+request to re-check it on, so the connection ends when the token does (`docs/fxts_gateway/PRODUCTION.md`).
 The refresh token belongs only to `POST /auth/refresh` and `POST /auth/logout`, in the
 JSON body; it is not a bearer token and presenting it as one gets `401 token_invalid`.
 
 Signing keys are separate per token type, so a refresh token can never verify as
-an access token even if its claims are rewritten. `docs/AUTH.md` has the details.
+an access token even if its claims are rewritten. `docs/fxts_gateway/AUTH.md` has the details.
 
 ### Scopes
 
@@ -81,7 +81,7 @@ require one named scope and refuse a token without it (`403 scope_missing`); the
 `/users/me` and `/auth` routes need none, because they act on the caller's own account.
 `GET /ws/trades` is guarded by `orders:read` rather than by a fifth scope — it is the
 same information the scope already covers, delivered — and `GET /ws/quotes` checks no
-scope at all while still requiring a token (`docs/adr/0004`).
+scope at all while still requiring a token (`docs/adr/fxts_gateway/0004`).
 
 | Scope            | Endpoint                            |
 | ---------------- | ----------------------------------- |
@@ -90,7 +90,7 @@ scope at all while still requiring a token (`docs/adr/0004`).
 | `orders:read`    | `GET /orders` and `GET /ws/trades`  |
 | `orders:write`   | `POST /orders`                      |
 
-Both roles carry all four — `docs/adr/0004` explains why an admin gets no extra
+Both roles carry all four — `docs/adr/fxts_gateway/0004` explains why an admin gets no extra
 reach here.
 
 ## Endpoints
@@ -197,7 +197,7 @@ stolen access token cannot take over an account. A wrong current password is
 
 A successful change revokes the refresh token. The access token in hand stays
 valid for up to 15 minutes, and the next thing a client must do is log in again.
-That trade-off is spelled out in `docs/AUTH.md`.
+That trade-off is spelled out in `docs/fxts_gateway/AUTH.md`.
 
 ### DELETE /users/me
 
@@ -208,7 +208,7 @@ gets out.
 A user with trading accounts cannot be deleted: `409 accounts_exist`. The binding
 table's foreign key is `ON DELETE RESTRICT`, so deleting the user would orphan the
 positions those accounts hold, and nothing tells `fxts_trading` about it. Closing the
-accounts first is `docs/TODO.md`, not this release.
+accounts first is `docs/fxts_gateway/TODO.md`, not this release.
 
 ### GET /accounts
 
@@ -237,7 +237,7 @@ open — the margin is what that order locks, and `quota` is what is left to com
 
 With nothing open — the same account after the close, where the aggregate has no row to
 report and this API answers the contract's zero rather than an empty string
-(`docs/adr/0017`):
+(`docs/adr/fxts_gateway/0017`):
 
 ```json
 {
@@ -262,12 +262,12 @@ report and this API answers the contract's zero rather than an empty string
 and the list is not a history.
 
 Money is a decimal string at the contract's fixed 10 decimals
-(`fxts_common/docs/adr/0005`), never a number. `balance` and `quota` are what trading
+(`docs/adr/fxts_common/0005`), never a number. `balance` and `quota` are what trading
 holds — quota is what the account may still commit, its balance minus the margin still
 locked — while `open_orders` and `used_margin` are aggregated over that account's open
 positions, and an account with nothing open reports `0` and `"0.0000000000"`: trading
 publishes orders rather than aggregates, so there is no aggregate row to be missing, and
-zero margin is the true statement (`docs/adr/0017`). When all four are `null` and
+zero margin is the true statement (`docs/adr/fxts_gateway/0017`). When all four are `null` and
 `provisioned` is `false`, the gateway owns the binding but `fxts_trading` has not created
 the account yet — the binding was written and the `CREATE_ACCOUNT` command has not been
 applied, or trading refused it. The account still appears, because the binding and the
@@ -292,8 +292,8 @@ collide — `409 alias_taken`.
 
 Renaming a deleted account is allowed: an alias is a label, and a label on a closed
 account is still useful. Renaming cannot move an account between users, change its
-status, or touch its money (`docs/adr/0002`), and there is no `POST /accounts` at all
-(`docs/adr/0001`).
+status, or touch its money (`docs/adr/fxts_gateway/0002`), and there is no `POST /accounts` at all
+(`docs/adr/fxts_gateway/0001`).
 
 ### GET /orders
 
@@ -375,9 +375,9 @@ account, and that is the main reason a deleted account keeps its binding.
 For a place, `order_id` is minted here and is what to search `GET /orders` with; for a
 close it is the order the caller named. `pending` is not a promise: the gateway published
 a command and read nothing back in this response, so it cannot know whether
-`fxts_trading` will accept it (`docs/adr/0003`). The answer arrives somewhere else — a
+`fxts_trading` will accept it (`docs/adr/fxts_gateway/0003`). The answer arrives somewhere else — a
 `GET /ws/trades` socket that is already open receives a `trade_event` naming the same
-order with `"status":"rejected"` and an `error_code` (`docs/TODO.md` for what a caller
+order with `"status":"rejected"` and an `error_code` (`docs/fxts_gateway/TODO.md` for what a caller
 that was never connected can still not ask).
 
 Each action accepts exactly its own fields. A `place` that carries `order_id`, or a
@@ -385,7 +385,7 @@ Each action accepts exactly its own fields. A `place` that carries `order_id`, o
 the field: quietly ignoring a field would leave the caller believing a request the
 gateway did not make. `symbol` is 6 to 9 uppercase letters, `side` is `buy` or `sell`,
 and `amount` is a positive integer no larger than 1000000000 — the contract's rules
-(`fxts_common/wire`, `fxts_common/docs/adr/0005`), checked before the command is published so a
+(`fxts_common/wire`, `docs/adr/fxts_common/0005`), checked before the command is published so a
 bad order fails with a message instead of landing in a dead-letter queue.
 
 `account_id` must be the caller's own, and for a close `order_id` must be an order on
@@ -421,7 +421,7 @@ What leaves the gateway is one command envelope, published to `TOPIC_ORDERS` key
 to the caller. The message key is `account_id`, which is what keeps one account's
 commands in order on one partition — the same rule `fxts_trading`'s consumers rely on.
 The envelope itself is the shared module's type rather than a shape this service
-declares (`fxts_common/wire`, `fxts_common/docs/adr/0004`). A close sends the same
+declares (`fxts_common/wire`, `docs/adr/fxts_common/0004`). A close sends the same
 envelope with `command_type: "CLOSE_ORDER"` and a payload of `user_id`, `account_id`,
 `close_id` and `order_id`, where `close_id` is minted here.
 
@@ -447,7 +447,7 @@ and nowhere else. There is no token in a query parameter, because a URL lands in
 access logs, and no first-frame handshake, because a stream that has not been
 authenticated has already been opened. A browser's `WebSocket` cannot set that header, so
 these two endpoints are for services and clients that control their own request headers —
-not for pages (`docs/AUTH.md`, `docs/adr/0008`).
+not for pages (`docs/fxts_gateway/AUTH.md`, `docs/adr/fxts_gateway/0008`).
 
 A refusal before the upgrade is the same JSON envelope as every other endpoint: an
 upgrade that is refused answers a status, not a `101` that then streams nothing. Once the
@@ -483,12 +483,12 @@ Every frame names itself, so a caller never has to remember which endpoint it op
 Timestamps are RFC 3339 with nanoseconds, in UTC. Money — `order_quote`, `margin`,
 `close_quote`, `balance_change`, `margin_returned`, `balance_after`, `quota_after`,
 `ask`, `bid` — is a JSON **string**, never a number: a JSON float would re-round it, and
-this API never does that to money (`fxts_common/docs/adr/0005`). The two stream
+this API never does that to money (`docs/adr/fxts_common/0005`). The two stream
 spellings differ on purpose. A trade event's money is this edge's rendering of the exact
 decimal the contract's parser produced, at the contract's fixed 10 decimals, so a
 producer that wrote `1.23` crosses as `"1.2300000000"`. A quote's `ask` and `bid` keep
 the producer's own text instead, so `1.0840` crosses as `"1.0840"` rather than as this
-gateway's rounding of a price it did not set (`docs/adr/0012`).
+gateway's rounding of a price it did not set (`docs/adr/fxts_gateway/0012`).
 
 ### GET /ws/trades
 
@@ -536,7 +536,7 @@ trading read them. `close_id` is the close's own id, not the order's:
 
 That last one is what a producer that stopped publishing looks like from a socket: trading
 answers with the quote it no longer trusts, and the refusal is a frame rather than a
-`503` on the request that published the command (`docs/adr/0003`).
+`503` on the request that published the command (`docs/adr/fxts_gateway/0003`).
 
 `status` is `ok`, `rejected` or `failed`:
 
@@ -571,7 +571,7 @@ token went out are sent first.
 this instance; above that the upgrade is `429 too_many_streams`.
 
 **This stream is live only.** A message you were not connected for is gone: there is no
-replay, no catch-up, and nothing is stored (`docs/adr/0008`). Read the past from
+replay, no catch-up, and nothing is stored (`docs/adr/fxts_gateway/0008`). Read the past from
 `GET /orders`, which is trading's view and was always the record. A caller that never
 connects still cannot tell a refusal from a dropped command — which is what `pending`
 meant before this endpoint existed.
@@ -583,7 +583,7 @@ scope. A token is still required, because an anonymous broadcast is a free fireh
 can point at a market.
 
 Every connection receives every batch — the same rule as `fxts_trading`'s own quote
-consumer, where one instance's batch is not another's to skip (`docs/adr/0007`).
+consumer, where one instance's batch is not another's to skip (`docs/adr/fxts_gateway/0007`).
 
 Two frames from a local run on 2026-11-28 where `fxts_trading`'s `cmd/loadgen` was publishing
 eight symbols; long entries are cut short and nothing else is edited:
@@ -601,7 +601,7 @@ eight symbols; long entries are cut short and nothing else is edited:
 ```
 
 The prices are ten decimals because that is what the producer sent and this edge forwards its
-text rather than its own rendering (`docs/adr/0012`).
+text rather than its own rendering (`docs/adr/fxts_gateway/0012`).
 
 The snapshot is the first frame, and it is what saves a caller from waiting a whole batch
 interval to learn the current price. Each entry carries its own timestamp, because the
@@ -618,16 +618,16 @@ that is not a positive decimal — spelled as JSON text or as a number, both acc
 `null` refused rather than read as zero (`fxts_common/wire`). A batch with no usable quote left
 in it is refused outright rather than broadcast as an empty snapshot: a producer that renamed a
 field looks like a broken producer, not like a market that went quiet
-(`fxts_common/docs/adr/0005`). A symbol named twice in one batch keeps its first entry, which
+(`docs/adr/fxts_common/0005`). A symbol named twice in one batch keeps its first entry, which
 is this edge's own rule rather than the contract's, because a contract that deduped silently
-would hide a producer quoting one symbol twice (`docs/adr/0012`). A batch stamped more than
+would hide a producer quoting one symbol twice (`docs/adr/fxts_gateway/0012`). A batch stamped more than
 `WS_QUOTE_MAX_SKEW` (default 5s) ahead of this process is neither broadcast nor kept — that is
 a producer's clock being wrong, not a price. Each of those refusals is one `WARN` and one
-`fxts_gateway_messages_refused_total{topic="fx.quotes"}` (`docs/adr/0013`).
+`fxts_gateway_messages_refused_total{topic="fx.quotes"}` (`docs/adr/fxts_gateway/0013`).
 
 Nothing here is a source of truth. The snapshot is a broadcast buffer that is allowed to be
 wrong for as long as the next batch takes to arrive; the record of what a price was stays
-in trading (`docs/adr/0002`).
+in trading (`docs/adr/fxts_gateway/0002`).
 
 ### What a `status` frame says
 
@@ -651,9 +651,9 @@ unknown `type` values keeps working when a fourth one is added.
 ### From trading's wire to this API
 
 The topics are the contract's dialect — uppercase enums, nanoseconds, money as strings,
-`schema_version`, `command_id`, `source` (`fxts_common/docs/MESSAGES.md`). This API is not that
+`schema_version`, `command_id`, `source` (`docs/fxts_common/MESSAGES.md`). This API is not that
 dialect, and the translation happens here rather than asking every caller to do it
-(`docs/adr/0006`, `docs/adr/0012`):
+(`docs/adr/fxts_gateway/0006`, `docs/adr/fxts_gateway/0012`):
 
 | On `fx.trades`          | In a `trade_event` frame                                     |
 | ----------------------- | ------------------------------------------------------------- |
@@ -673,10 +673,10 @@ so `1.0840` arrives as `"1.0840"` and not `1.084`.
 What refuses a message is decided in two places. The contract does the structural part — JSON,
 a `schema_version` this family has not reached, a `command_type` or `status` it has never heard
 of, an id that is not a uuid — and it refuses outright rather than guessing at a newer shape
-(`fxts_common/docs/adr/0004`). This edge adds the two things only a stream has to know: that an
+(`docs/adr/fxts_common/0004`). This edge adds the two things only a stream has to know: that an
 account command is not a trade, and that an event naming no account has no connection to be
-sent to (`docs/adr/0012`). Every refusal is one `WARN` and one counted message, never a closed
-socket — `docs/DEPLOY.md`, "Consuming the two live streams", has both lines and what their
+sent to (`docs/adr/fxts_gateway/0012`). Every refusal is one `WARN` and one counted message, never a closed
+socket — `docs/fxts_gateway/DEPLOY.md`, "Consuming the two live streams", has both lines and what their
 counts mean.
 
 ## Errors
@@ -723,10 +723,16 @@ one envelope:
 
 `404` is deliberately the same answer for "not yours" and "does not exist" on the
 account and order endpoints, which is what keeps `account_id` and `order_id`
-unenumerable (`docs/adr/0002`).
+unenumerable (`docs/adr/fxts_gateway/0002`).
 
 One code in that table cannot be reached over HTTP: `account_bound`, an account id
 already bound to someone else, is only ever reported by `cmd/accountctl`.
+
+No handler registers `HEAD`, and none needs to: `net/http.ServeMux` matches a `HEAD`
+request against a `GET` pattern, so every `GET` route answers it with the same status
+and headers, including the `Content-Length` the body would have had, and lists `HEAD`
+in the `Allow` of a `405`. Nothing sets `ETag` or `Last-Modified`, so no request here
+is ever conditional.
 
 A `500` never repeats the underlying failure in the response. Database errors,
 constraint names, and driver messages are logged, not sent.
@@ -756,7 +762,7 @@ curl -s -X DELETE -H "Authorization: Bearer $ACC" $API/users/me
 ```
 
 Trading needs an account before any order can be placed, and there is no endpoint for
-it (`docs/adr/0001`): `cmd/accountctl` runs as the operator, with the same environment
+it (`docs/adr/fxts_gateway/0001`): `cmd/accountctl` runs as the operator, with the same environment
 as the server.
 
 ```bash
@@ -818,4 +824,4 @@ the close is `1000`. Refresh, then reconnect.
 Every value above is the local shape, and one of them is a one-time setup rather
 than a variable: the read-only role behind `TRADING_DATABASE_URL`, the topics these
 commands are published to, and what changes when both databases live elsewhere, are
-`docs/DEPLOY.md`.
+`docs/fxts_gateway/DEPLOY.md`.

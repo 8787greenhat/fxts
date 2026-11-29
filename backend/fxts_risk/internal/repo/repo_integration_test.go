@@ -22,12 +22,13 @@ import (
 //
 // They run against the dev stack, as the role this service actually connects as:
 //
-//	podman compose up -d postgres              # in fxts_trading
-//	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+//	podman compose up -d postgres                       # in backend/fxts_trading
+//	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
+//	  -f backend/fxts_trading/scripts/readonly-role.sql
 //	INTEGRATION=1 go test -tags integration ./internal/repo -race
 //
 // The dev stack's DSN for this service's own read-only role. itest carries the broker
-// endpoints but not this one: no other repository's tests read trading's database as
+// endpoints but not this one: no other service's tests read trading's database as
 // fxts_risk, so the name belongs here.
 const defaultTestDatabaseURL = "postgres://fxts_risk:fxts_risk@127.0.0.1:5433/fxts_trading?sslmode=disable"
 

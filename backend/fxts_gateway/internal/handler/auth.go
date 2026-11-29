@@ -19,7 +19,7 @@ type AuthService interface {
 	// VerifyAccessToken reports the caller's user id and the scopes its token was
 	// signed with. The auth endpoints themselves do not need the scopes: they
 	// verify a token they issued, which is a claim about the token, not about a
-	// permission. See docs/adr/0004.
+	// permission. See docs/adr/fxts_gateway/0004.
 	VerifyAccessToken(header string) (uuid.UUID, []string, error)
 
 	// VerifyStreamToken is VerifyAccessToken plus the token's expiry: a stream

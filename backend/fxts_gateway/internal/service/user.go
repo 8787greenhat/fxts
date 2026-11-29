@@ -78,7 +78,7 @@ func (s *Users) Patch(ctx context.Context, id uuid.UUID, req model.PatchUserRequ
 
 // ChangePassword verifies the current password, stores the new hash, and
 // revokes the user's refresh token. The issued access token stays valid until
-// it expires — see docs/AUTH.md.
+// it expires — see docs/fxts_gateway/AUTH.md.
 //
 // The new password has already been held to its length by the edge. What only this
 // service can answer is whether the caller knows the password they already have.

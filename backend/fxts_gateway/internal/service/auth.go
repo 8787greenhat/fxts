@@ -132,7 +132,7 @@ func NewAuth(users userStore, tokens tokenStore) *Auth {
 // its token was signed with. Verification is stateless: no database read. The
 // endpoints that need a user's role or live status load the row themselves, which
 // is what actually catches a deleted or suspended account — a scope claim is only
-// what the token promised at issue time. See docs/adr/0004.
+// what the token promised at issue time. See docs/adr/fxts_gateway/0004.
 func (a *Auth) VerifyAccessToken(header string) (uuid.UUID, []string, error) {
 	raw, err := bearerToken(header)
 	if err != nil {
@@ -165,7 +165,7 @@ type StreamGrant struct {
 // frame for a rule the token already carries.
 //
 // A suspended user's token still verifies until it expires, exactly as it does for
-// every other endpoint (docs/adr/0004). The upgrade is where this service checks
+// every other endpoint (docs/adr/fxts_gateway/0004). The upgrade is where this service checks
 // liveness for a stream, because there is no later request to check on.
 func (a *Auth) VerifyStreamToken(header string) (StreamGrant, error) {
 	raw, err := bearerToken(header)
@@ -210,7 +210,7 @@ func (a *Auth) Login(ctx context.Context, cred model.Credential) (model.TokenPai
 
 // Refresh rotates the pair. A presented jti that is not the user's current
 // token fails without revoking anything: replay detection is deliberately out
-// of scope (see docs/TODO.md), but the attempt is logged.
+// of scope (see docs/fxts_gateway/TODO.md), but the attempt is logged.
 //
 // The user's row is read before anything rotates, for two reasons: a suspended
 // user must not keep obtaining access tokens, and the scope claim has to come

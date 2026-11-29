@@ -15,7 +15,7 @@ import (
 //
 // Money crosses to the wire through wire.NewAmount, which rounds to the contract's
 // scale: a value read from numeric(38,10) is already at that scale, and a value this
-// service computed is rounded once, here, at the edge (fxts_common/docs/adr/0005).
+// service computed is rounded once, here, at the edge (docs/adr/fxts_common/0005).
 
 // placeData is what an accepted PLACE_ORDER reports: the order as it was written,
 // priced at the quote it was matched against and margined at that price.

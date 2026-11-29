@@ -27,7 +27,7 @@ database pools and two broadcast streams, none of them measurable.
 
 A hand-typed prefix is also just a name three services can spell differently — the
 same class of drift as every other disagreement in this module
-(`docs/adr/0004`).
+(`docs/adr/fxts_common/0004`).
 
 ## Decision
 
@@ -59,12 +59,12 @@ same class of drift as every other disagreement in this module
 
 - Trading's seventeen names gain the `trading_` segment, so every dashboard, alert
   and runbook that names one has to be repointed. That is a behavior change on a
-  published surface, so `fxts_trading` records it in its own `docs/adr/` and its
+  published surface, so `fxts_trading` records it in its own `docs/adr/fxts_common/` and its
   documentation is rewritten in the same migration.
 - Risk's names are already correct, so risk's declarations change only in how the
   name is built: `Name("risk", "quote_symbols")` produces the string it publishes
   today. Nothing a dashboard reads changes for risk.
-- Gateway declares a registry and gains `/metrics` (`docs/adr/0006`): consumer lag,
+- Gateway declares a registry and gains `/metrics` (`docs/adr/fxts_common/0006`): consumer lag,
   stream counts, pool state. What it counts is gateway's choice; the module only
   supplies the naming and the registry.
 - The module declares no collectors of its own. A collector needs a number to

@@ -672,7 +672,7 @@ func counterValue(tb testing.TB, name, code string) float64 {
 	return 0
 }
 
-// fxts_trading_rejections_total is the primary signal (fxts_common/docs/adr/0007), so
+// fxts_trading_rejections_total is the primary signal (docs/adr/fxts_common/0007), so
 // it has to count answers, not attempts. A close is priced at validation, again
 // inside the transaction, and
 // possibly a third time on the drain; counting each of those would report one refused

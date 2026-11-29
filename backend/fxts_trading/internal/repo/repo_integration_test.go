@@ -793,7 +793,7 @@ func TestNumericKeepsEveryDecimalItCanStore(t *testing.T) {
 	assertQuotaInvariant(t, db, account)
 }
 
-// gatewayColumns is the read contract fxts_gateway codes against (docs/adr/0012).
+// gatewayColumns is the read contract fxts_gateway codes against (docs/adr/fxts_trading/0012).
 // It is written out here rather than derived from schema.sql so that renaming or
 // dropping a column is a test failure and not a silent break of a service that
 // reads this database through a role with SELECT on nothing else.

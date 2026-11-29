@@ -53,7 +53,7 @@ type Platform struct {
 	// PulsarAdminURL is the broker's HTTP admin endpoint, required whenever
 	// BrokerKind is pulsar: the startup gate cannot ask whether the topics exist
 	// without it, and neither can the lag metric say how far behind a consumer is
-	// (fxts_common/docs/adr/0009).
+	// (docs/adr/fxts_common/0009).
 	PulsarAdminURL string
 
 	// InstanceID identifies this process, which is what makes a per-instance

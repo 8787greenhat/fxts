@@ -6,7 +6,7 @@ import (
 )
 
 // Role and status values. Public signup can only ever create RoleUser;
-// RoleAdmin is seeded at startup (see docs/AUTH.md).
+// RoleAdmin is seeded at startup (see docs/fxts_gateway/AUTH.md).
 const (
 	RoleUser  = "user"
 	RoleAdmin = "admin"

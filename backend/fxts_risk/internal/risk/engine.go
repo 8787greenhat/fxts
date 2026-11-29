@@ -1,7 +1,7 @@
 // Package risk runs the decision loop: apply what arrived, price what it
 // touched, and ask trading to close whatever fell to the stop-out level.
 //
-// One goroutine owns the account view and this loop is it (docs/adr/0001). Every
+// One goroutine owns the account view and this loop is it (docs/adr/fxts_risk/0001). Every
 // input arrives through a channel — quote batches, event batches, reconcile
 // results, a tick — so there is no lock around the view and no possibility of a
 // decision made against a half-applied batch. A wrong FORCE_CLOSE cannot be

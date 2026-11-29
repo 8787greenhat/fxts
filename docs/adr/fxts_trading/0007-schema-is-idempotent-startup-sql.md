@@ -25,7 +25,7 @@ is `IF NOT EXISTS`.
 - Timestamps are `bigint` Unix nanoseconds, taken from the command envelope, so a
   stored timestamp compares exactly with the timestamp on the wire. The gateway uses
   `timestamptz` for its own tables; that divergence is deliberate and recorded in
-  `docs/DATABASE.md`.
+  `docs/fxts_trading/DATABASE.md`.
 - Every guard that protects money is a `CHECK` or a unique index, not only application
   logic: `orders.status IN ('OPEN','CLOSED')`, `closes.order_id UNIQUE`,
   `amount > 0 AND amount <= 1000000000`, `margin > 0`.
@@ -33,7 +33,7 @@ is `IF NOT EXISTS`.
 ## Consequences
 
 - There is no schema version to consult. Reading `schema.sql` is reading the schema —
-  which is the point, and why `docs/DATABASE.md` describes the meaning of the columns
+  which is the point, and why `docs/fxts_trading/DATABASE.md` describes the meaning of the columns
   rather than duplicating their definitions.
 - Changes are additive only. A new column gets its own `ADD COLUMN IF NOT EXISTS`; a
   rename, a type change or a dropped column needs a written plan and a deliberate

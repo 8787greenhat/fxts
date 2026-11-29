@@ -35,8 +35,8 @@ live run answered on 2026-11-28 for an account whose only order had been closed:
 
 Three things make that a bug rather than a style choice:
 
-- `docs/API.md` promises that money is a decimal string at the contract's fixed 10
-  decimals (`fxts_common/docs/adr/0005`). `""` is not a decimal string, and it is the one
+- `docs/fxts_gateway/API.md` promises that money is a decimal string at the contract's fixed 10
+  decimals (`docs/adr/fxts_common/0005`). `""` is not a decimal string, and it is the one
   money field on the API that was not.
 - A caller that parses money the way the contract does cannot read it: `wire.ParseJSON`
   refuses an empty value as invalid, deliberately, because a money field with no value is
@@ -71,11 +71,11 @@ money field is the place that turns that absence into the contract's zero.
   field to `""` stops working — and that comparison was already wrong for an account that
   had margin, so the safer reading was always "is this a money string".
 - The fix is one `if` in `internal/service/accounts.go`, which is where the promise in
-  `docs/API.md` is actually kept; the SQL and the view are untouched, so trading's
+  `docs/fxts_gateway/API.md` is actually kept; the SQL and the view are untouched, so trading's
   published contract is unaffected.
 - `internal/service/accounts_test.go` has `TestAccountsListReportsZeroMargin`, which pins
   the field through the fake reader rather than through a database.
   `internal/repo/views_test.go` still asserts that an id the gateway never binds is absent
   from the aggregate map — the repository's answer is deliberately unchanged.
 - `GET /orders` is unaffected: it reads order rows, which exist or do not, and has no
-  aggregate to be absent over. `docs/API.md` and `docs/DATABASE.md` describe both shapes.
+  aggregate to be absent over. `docs/fxts_gateway/API.md` and `docs/fxts_gateway/DATABASE.md` describe both shapes.

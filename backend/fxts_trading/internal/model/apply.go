@@ -16,7 +16,7 @@ import (
 // It lives here rather than in internal/exec because both sides of the seam need
 // it: the engine prepares items and reads outcomes, the repository decides them.
 // Owning it here keeps that seam acyclic — exec never imports repo, and repo never
-// imports exec (fxts_trading/docs/ARCHITECTURE.md).
+// imports exec (docs/fxts_trading/ARCHITECTURE.md).
 
 // Kind selects which database operation an item needs.
 type Kind int
@@ -77,7 +77,7 @@ type Item struct {
 	//
 	// BalanceChange is the realized PnL only. Opening a position locks margin out
 	// of quota and never touches balance, so closing must not credit the margin
-	// back to balance either: it releases quota. See fxts_common/docs/MESSAGES.md.
+	// back to balance either: it releases quota. See docs/fxts_common/MESSAGES.md.
 	CloseQuote    wire.Money
 	BalanceChange wire.Money
 

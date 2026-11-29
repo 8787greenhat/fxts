@@ -6,7 +6,7 @@ import "errors"
 // subscribe was never confirmed to exist. It names the remedy because the person
 // reading it needs to know who creates topics: a one-shot job in the deploy
 // stack, or an operator — never the process.
-var ErrTopicNotVerified = errors.New("topic does not exist and the service does not create topics: create it before starting (fxts_common/docs/adr/0003)")
+var ErrTopicNotVerified = errors.New("topic does not exist and the service does not create topics: create it before starting (docs/adr/fxts_common/0003)")
 
 // Topics is the set of names a Gate confirmed already exist on the broker.
 //
@@ -18,10 +18,10 @@ var ErrTopicNotVerified = errors.New("topic does not exist and the service does 
 // pulsar-client-go v0.21.0 has no field for it, so the decision belongs to the
 // namespace's policy — and that policy also carries a topic type, so a topic
 // conjured here would be non-partitioned while fx.orders and fx.trades are
-// partitioned (fxts_common/docs/adr/0002). Refusing locally is the only way the service can
+// partitioned (docs/adr/fxts_common/0002). Refusing locally is the only way the service can
 // guarantee the rule rather than depend on the broker's config.
 //
-// The rule it enforces is the startup contract in fxts_common/docs/adr/0003: the topics exist
+// The rule it enforces is the startup contract in docs/adr/fxts_common/0003: the topics exist
 // before the process starts, and a missing one is a fatal error rather than a
 // topic the service makes.
 type Topics struct {

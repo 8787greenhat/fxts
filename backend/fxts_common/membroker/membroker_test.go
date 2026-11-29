@@ -180,7 +180,7 @@ func earliestConsumer(t *testing.T, h *Hub, topic, group string) *Consumer {
 
 // A Producer is gated on the set Gate confirmed. Asking the broker instead is how
 // topics get created by accident, which this family forbids: fxts_trading's compose
-// owns topic creation (fxts_common/docs/adr/0003).
+// owns topic creation (docs/adr/fxts_common/0003).
 func TestProduceRefusesWhatGateDidNotConfirm(t *testing.T) {
 	h := NewHub(orders)
 	p := NewProducer(h, h.Topics())

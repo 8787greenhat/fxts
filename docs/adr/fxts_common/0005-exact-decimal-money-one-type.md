@@ -30,7 +30,7 @@ Two more things had drifted at the same edge:
 
 ## Decision
 
-`wire` owns money, in one type and one shape (`fxts_common/docs/adr/0004`).
+`wire` owns money, in one type and one shape (`docs/adr/fxts_common/0004`).
 
 - **`wire.Money` is `decimal.Decimal`** — an alias, not a defined type, so a value
   from any decimal API is a `Money` without a conversion. No float appears anywhere
@@ -75,7 +75,7 @@ Two more things had drifted at the same edge:
   only place that can be corrected without a rejected batch.
 - Refusing an empty batch is a behavior change for a consumer that used to accept one:
   `{"quotes": []}` now reads as a broken producer. Where that changes a deployed
-  service, that service records it in its own `docs/adr/`.
+  service, that service records it in its own `docs/adr/fxts_common/`.
 - Money keeps its scale on the wire, so a consumer that compares two money values is
   comparing the same strings a producer wrote; assertions in tests read
   `StringFixed`/`Text`/`Exponent` rather than `String()`, which drops trailing zeros.

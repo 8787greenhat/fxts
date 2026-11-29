@@ -61,3 +61,15 @@ seen locally.
   different prices for a moment. Since quotes move constantly and every price used is
   stamped and bounded by `QUOTE_MAX_AGE`, that is the same tolerance the market itself
   has.
+
+## Amendment (2026-11-29)
+
+The drop-oldest ring above is the rule, not the mechanism the code uses today.
+`QUOTE_QUEUE_MAX` is now the quote consumer's per-poll cap, and the same bound written
+in Jobs on its waiting queue — five of them at the defaults. Nothing is discarded from
+that queue: the handler applies each batch into the cache and acknowledges the job, and
+the discard happens there, where last-wins refuses a price that is not newer than the one
+held. So "a superseded quote is worthless" is enforced by the cache rather than by a
+ring, and the reason the path does not backlog is that a batch costs one map copy and one
+commit. The consequence above stands: watch `fxts_trading_quote_discarded_total` and
+`QUOTE_STALE`, not lag, on `fx.quotes`.

@@ -24,7 +24,7 @@ import (
 // It runs once at startup and nothing else. A service that starts without a
 // price feed or without somewhere to send a close is a process that looks healthy
 // while watching nothing, so the alternative — keep running and report it — is
-// worse. See fxts_common/docs/adr/0003.
+// worse. See docs/adr/fxts_common/0003.
 //
 // Partition counts are deliberately not checked. The topics are a one-shot's or an
 // operator's to create and the contract says what they carry, not how they are
@@ -80,7 +80,7 @@ func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topic
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, and nothing here creates them (fxts_common/docs/adr/0003)", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, and nothing here creates them (docs/adr/fxts_common/0003)", strings.Join(missing, ", "))
 	}
 	return broker.NewTopics(topics...), nil
 }

@@ -6,9 +6,9 @@
 // topic name is spelled. Two services that disagree about one of those are two
 // services where one answers a command the other never believes it sent, and the
 // disagreement shows up as a position that exists in one process's view of the book
-// and not in the other's (fxts_common/docs/adr/0004).
+// and not in the other's (docs/adr/fxts_common/0004).
 //
-// docs/MESSAGES.md in this module is the human-readable version of this package and
+// docs/fxts_common/MESSAGES.md in this module is the human-readable version of this package and
 // the source of truth for the wire; this package is what enforces it. A service
 // reads and writes through here rather than redefining a field, inventing a code, or
 // naming a topic of its own.

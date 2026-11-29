@@ -3,7 +3,7 @@
 // The platform settings — broker kind and endpoints, the operational address, this
 // instance's identity — are fxts_common's config.Platform, so all three services
 // read the same variables by the same rules and a value one service accepts cannot
-// mean something else in another (fxts_common/docs/adr/0006). What stays here is
+// mean something else in another (docs/adr/fxts_common/0006). What stays here is
 // what belongs to this service alone: the two signing keys, the two database URLs,
 // the ceilings on the live streams, and the rule that this instance's consumer
 // group must never be one of fxts_trading's. No other service mints tokens, reads
@@ -11,7 +11,7 @@
 //
 // The topic names come from the contract's defaults (fxts_common/wire), so a
 // deployment that says nothing publishes and streams the names fxts_trading
-// consumes from — see docs/adr/0010.
+// consumes from — see docs/adr/fxts_gateway/0010.
 package config
 
 import (
@@ -37,8 +37,8 @@ const (
 
 	// TradingDBMaxConnsDefault is the ceiling on the read-only pool against
 	// fxts_trading. Every request against it is one query, and the role
-	// fxts_trading grants (fxts_trading's scripts/readonly-role.sql) has its own
-	// connection limit of 20, so a bigger pool here would only lose connections
+	// fxts_trading grants (backend/fxts_trading/scripts/readonly-role.sql) has its
+	// own connection limit of 20, so a bigger pool here would only lose connections
 	// faster.
 	TradingDBMaxConnsDefault = 5
 
@@ -68,8 +68,9 @@ const (
 	// WSPingIntervalDefault is how often a stream asks whether its peer is still
 	// there. A connection whose pong never arrives is closed, which is what keeps
 	// a client that vanished without a close frame from holding a stream slot
-	// forever. 30s is also below the proxy_read_timeout docs/PRODUCTION.md sets
-	// for /ws/, so a quiet quote stream is not cut off by the proxy.
+	// forever. 30s is also below the `proxy_read_timeout` the nginx block in
+	// docs/fxts_gateway/PRODUCTION.md sets for /ws/, so a quiet quote stream is not
+	// cut off by the proxy.
 	WSPingIntervalDefault = 30 * time.Second
 
 	// WSQuoteMaxAgeDefault is how old a quote may be and still be offered as a
@@ -105,7 +106,7 @@ var (
 	RefreshKey  []byte
 	DatabaseURL string
 	// Port is the API's port — the one callers reach. The operational server is
-	// Platform.DebugPort, a different port on the same host (docs/adr/0011).
+	// Platform.DebugPort, a different port on the same host (docs/adr/fxts_gateway/0011).
 	Port     string
 	MaxConns int
 
@@ -127,7 +128,7 @@ var (
 	// GroupTrades and GroupQuotes name this instance's consumer group on Kafka and
 	// its subscription on Pulsar. They default to a name that includes
 	// InstanceID, because a shared group would hand each instance a share of a
-	// topic and a stream that is silently partial is not a stream (docs/adr/0007).
+	// topic and a stream that is silently partial is not a stream (docs/adr/fxts_gateway/0007).
 	GroupTrades string
 	GroupQuotes string
 
@@ -165,7 +166,7 @@ func Load() error {
 	// fxts_risk's is 8083, and 8082 is where trading's compose maps Pulsar's admin
 	// API — the endpoint PULSAR_ADMIN_URL points at in that stack, so a
 	// Pulsar-configured gateway would collide with the admin it has to reach
-	// (docs/adr/0011).
+	// (docs/adr/fxts_gateway/0011).
 	p, err := config.LoadPlatform("gateway", config.WithoutMQ(), config.WithDebugPort("8084"))
 	if err != nil {
 		return err
@@ -259,7 +260,7 @@ func Load() error {
 // RequireMQ checks the settings for a process that publishes or streams. It is the
 // shared rule, so it also gates PULSAR_ADMIN_URL: on Pulsar the gate can only ask
 // whether the topics exist over the admin API, and a gateway that cannot ask would
-// subscribe to names nobody created (fxts_common/docs/adr/0009).
+// subscribe to names nobody created (docs/adr/fxts_common/0009).
 func RequireMQ() error { return Platform.RequireMQ() }
 
 // TradesGroup names this instance's consumer group on Kafka and its subscription

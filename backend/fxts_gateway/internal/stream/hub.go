@@ -11,12 +11,12 @@
 // internal/model, which turns a contract message into this API's dialect. The
 // transport is fxts_common/broker, chosen in cmd/server, and the quote buffer is
 // fxts_common/quote.Cache — the same last-wins merge fxts_trading uses, with this
-// service's freshness window applied on top of it (fxts_common/docs/MESSAGES.md).
+// service's freshness window applied on top of it (docs/fxts_common/MESSAGES.md).
 //
 // Nothing here is a source of truth. The snapshot and the duplicate ring are
 // broadcast buffers — they hold nobody's state, answer nothing about an account,
 // and are allowed to be wrong about the market for as long as the next batch takes
-// to arrive (docs/adr/0008).
+// to arrive (docs/adr/fxts_gateway/0008).
 package stream
 
 import (
@@ -49,7 +49,7 @@ var (
 // dedupeSlots is how many events the duplicate ring remembers, each keyed on its
 // command id and its outcome. It is not a ledger: it is long enough to cover the burst
 // a broker redelivers after a restart and short enough that forgetting is the normal
-// state (docs/adr/0008).
+// state (docs/adr/fxts_gateway/0008).
 const dedupeSlots = 256
 
 // Limits are the hub's bounds, from config.
@@ -216,7 +216,7 @@ func (h *Hub) ObserveMetrics(now time.Time) {
 // Shutdown ends every open stream and waits for their loops to finish, bounded by
 // ctx. The connection's loop is what sends the close frame, so this is how SIGTERM
 // becomes "every socket is told we are leaving" inside the drain window rather
-// than a process that vanishes mid-stream (docs/adr/0008).
+// than a process that vanishes mid-stream (docs/adr/fxts_gateway/0008).
 //
 // A connection that will not finish writing is left to the drain's deadline: the
 // write deadline is what ends it, and waiting forever on a dead socket would extend
@@ -416,7 +416,7 @@ func (h *Hub) Snapshot(now time.Time) model.SnapshotFrame {
 //
 // The key is the id and its outcome together, which is what "exact duplicate" means
 // here: a broker redelivering a message replays the same id with the same status,
-// while a command that failed and then succeeded (fxts_common/docs/MESSAGES.md)
+// while a command that failed and then succeeded (docs/fxts_common/MESSAGES.md)
 // carries one id and two truths. Quieting the second would hide the outcome a caller
 // is waiting for, which is the one failure this buffer must never have.
 //
@@ -461,7 +461,7 @@ func (h *Hub) streamConnsLocked(name string) []*Conn {
 // commit acknowledges a Job, once, after the handler has fanned it out, and reports a
 // failed acknowledgment rather than retrying it: on Pulsar the broker redelivers, and a
 // message that was already fanned out is worth seeing twice rather than never. That the
-// hub commits at all is docs/adr/0015.
+// hub commits at all is docs/adr/fxts_gateway/0015.
 func commit(job broker.Job) {
 	if job.Commit == nil {
 		return
@@ -480,7 +480,7 @@ func formatStamp(ns int64) string {
 // idRing is the bounded record of events recently forwarded, keyed on the command id
 // and its outcome. Forgetting an event means a later duplicate of it is forwarded
 // again, which is the honest failure of a buffer rather than a ledger: duplicates on
-// one command_id carry identical numbers (docs/adr/0008).
+// one command_id carry identical numbers (docs/adr/fxts_gateway/0008).
 type idRing struct {
 	slots []string
 	next  int

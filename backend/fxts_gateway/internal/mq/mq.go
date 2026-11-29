@@ -4,10 +4,10 @@
 // seam and are held to the same startup rule, so the choice of adapter lives here
 // rather than being written twice and drifting. What stays out is the policy that
 // belongs to a caller: which topics to ask the gate about, and how a stream's
-// consumer is configured (cmd/server's stream.go and docs/adr/0007).
+// consumer is configured (cmd/server's stream.go and docs/adr/fxts_gateway/0007).
 //
 // The shared module deliberately publishes no retry or error classification
-// (fxts_common/docs/adr/0008), and it does not choose an adapter for you: main.go
+// (docs/adr/fxts_common/0008), and it does not choose an adapter for you: main.go
 // says which kind it is talking to, which is the only place that knows.
 package mq
 
@@ -23,7 +23,7 @@ import (
 
 // Gate asks the configured broker whether every topic exists, and hands back what
 // it confirmed. Adapters refuse a topic that is not in that set, so nothing can
-// publish or subscribe to a name nobody created (fxts_common/docs/adr/0003).
+// publish or subscribe to a name nobody created (docs/adr/fxts_common/0003).
 //
 // One pass over all the topics is the point: a process that started against some of
 // them answers requests about the missing one with something other than a refusal
@@ -75,7 +75,7 @@ type ConsumerOptions struct {
 // Consumer builds one consumer over the gated set. Both stream consumers are named
 // per instance — a Kafka group and a Pulsar subscription that both carry InstanceID
 // — because a stream that received a share of a topic looks healthy and is wrong
-// (docs/adr/0007).
+// (docs/adr/fxts_gateway/0007).
 func Consumer(opts ConsumerOptions) (broker.Consumer, error) {
 	switch {
 	case config.Platform.IsKafka():

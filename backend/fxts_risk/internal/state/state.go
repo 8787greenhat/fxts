@@ -4,7 +4,7 @@
 // One goroutine owns a View. Nothing in this package is safe for concurrent use,
 // and nothing needs to be: the engine's owner goroutine is the only reader and the
 // only writer, which is what keeps a decision from being made against a half
-// applied batch. See docs/adr/0001.
+// applied batch. See docs/adr/fxts_risk/0001.
 //
 // State arrives from three places and they are not equal. The snapshot from
 // trading's database is truth. Events from fx.trades move it between reconciles.

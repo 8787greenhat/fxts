@@ -4,18 +4,18 @@ Status: accepted.
 
 ## Context
 
-`docs/TODO.md` parked one question for years: what happened to an order. `POST /orders`
+`docs/fxts_gateway/TODO.md` parked one question for years: what happened to an order. `POST /orders`
 answers `pending` from the publish ack and nothing comes back, so a refusal —
 `insufficient_quota`, `no_quote`, `quote_stale`, `account_deleted` — is
 indistinguishable from a command nobody consumed. Trading answers every command on
-`fx.trades` (`fxts_trading/GLOSSARY.md`), so a consumer here can close that gap.
+`fx.trades` (`GLOSSARY.md`), so a consumer here can close that gap.
 
 The consumer then has to decide what it owns. Options that were available:
 
 - **A gateway-side store of submitted commands**, updated from `fx.trades`, so
-  `GET /orders` can report a status for an order trading never opened. `docs/TODO.md`
+  `GET /orders` can report a status for an order trading never opened. `docs/fxts_gateway/TODO.md`
   already names the cost: a second copy of trading's state, a staleness window, and a
-  retention rule — with `docs/TODO.md` also recording that there are no migrations, so
+  retention rule — with `docs/fxts_gateway/TODO.md` also recording that there are no migrations, so
   the table's shape cannot be altered later without recreating the database.
 - **Replay from the broker.** Retention on `fx.trades` is the only replay lever that
   exists, and it belongs to trading's namespace, not to this service. Reading from the
@@ -42,14 +42,14 @@ service's database, and no per-connection history is kept.
 - A connection ends when its access token expires, so a stream never outlives the
   session that opened it.
 - The `command_id` of a delivered event is used, with its outcome, to quiet an exact
-  duplicate, and is never stored or sent (`docs/adr/0003` is unchanged).
+  duplicate, and is never stored or sent (`docs/adr/fxts_gateway/0003` is unchanged).
 
 ## Consequences
 
 - `pending` ends when the trade event arrives, and only for a caller that opened the
   stream. A caller that never connects still cannot tell a refusal from a dropped
-  command, which `docs/API.md` states rather than implies.
-- Trading publishes at most once per event (`fxts_trading/docs/adr/0008`), so a
+  command, which `docs/fxts_gateway/API.md` states rather than implies.
+- Trading publishes at most once per event (`docs/adr/fxts_trading/0008`), so a
   dropped event is also invisible here. `FAILED` followed by `OK` for one command is
   legal, and the last event is the truth — the stream forwards both.
 - No replay means no dedupe ledger that survives a restart: the duplicate ring is
@@ -57,9 +57,9 @@ service's database, and no per-connection history is kept.
   again. Duplicates on the same `command_id` carry identical numbers, which is why the
   ring keys on the id and its outcome together: a different outcome for one id is a
   second truth rather than a duplicate.
-- The correlation table in `docs/TODO.md` stays unbuilt, and so does its justification
+- The correlation table in `docs/fxts_gateway/TODO.md` stays unbuilt, and so does its justification
   of "nothing can fill in a result": a status now arrives, it just arrives at a live
   connection instead of a row.
 - Nothing in these streams is a source of truth. A quote snapshot and a duplicate ring
   are broadcast buffers; every answer about money still comes from trading's views
-  (`docs/adr/0002`), and a trading outage is still visible immediately.
+  (`docs/adr/fxts_gateway/0002`), and a trading outage is still visible immediately.

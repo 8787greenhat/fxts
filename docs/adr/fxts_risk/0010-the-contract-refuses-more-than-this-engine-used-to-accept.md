@@ -44,7 +44,7 @@ the zero UUID and be applied to an account that exists.
 A `FORCE_CLOSE` is built with `wire.NewCommand`, so its envelope is stamped by the
 contract rather than assembled field by field. The bytes are the same as the deleted
 `Marshal()` produced — including `user_id` carrying the no-owner id, which the contract
-calls `wire.UserUnknown` and this service called `model.NoUser` (`docs/adr/0002`). What
+calls `wire.UserUnknown` and this service called `model.NoUser` (`docs/adr/fxts_risk/0002`). What
 changed is the failure path: the old `Marshal()` panicked on an error it judged
 impossible, and the new one returns one. A command that cannot be built now releases the
 claim, logs, and lets the next pass try again — a malformed liquidation is no longer a
@@ -61,7 +61,7 @@ reason for the process to die holding every other account's decision.
   count and warning rather than an empty batch that decided nothing quietly:
   `fxts_risk_decode_failures_total` is new with this change. Nothing here dead-letters:
   trading owns `<topic>.dlq` for the topics it consumes, and a second writer would make
-  an entry's author ambiguous (`docs/adr/0007`).
+  an entry's author ambiguous (`docs/adr/fxts_risk/0007`).
 - Money arrives as `wire.Amount`, which reads a quoted decimal string or a bare JSON
   number and always writes `Scale` decimals. It is looser on input than this service's
   `decimal.Decimal` field was, and identical on output, so what this engine publishes
@@ -69,7 +69,7 @@ reason for the process to die holding every other account's decision.
 - The producer that gets caught by this is the one with a broken field name: a `qoutes`
   publisher now produces a refused batch on both services, which is a misspelling an
   operator can see in a counter rather than a risk engine pricing symbols that never
-  move (`fxts_common/docs/adr/0005`).
+  move (`docs/adr/fxts_common/0005`).
 - Version skew is now loud in both directions. A trading that publishes `schema_version:
   2` is refused rather than decoded as version 1, and the refusal says which version this
   service speaks.

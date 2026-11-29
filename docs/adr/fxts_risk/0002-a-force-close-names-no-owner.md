@@ -2,7 +2,7 @@
 
 Status: accepted. The id this decision invented is now the contract's own:
 `wire.UserUnknown` in `fxts_common/wire`, which stamps the field on every `FORCE_CLOSE`
-this service publishes (`docs/adr/0007`, `docs/adr/0010`). The decision that nothing
+this service publishes (`docs/adr/fxts_risk/0007`, `docs/adr/fxts_risk/0010`). The decision that nothing
 records it is unchanged.
 
 ## Context
@@ -12,7 +12,7 @@ records it is unchanged.
 `user_id` column, `CloseData` does not carry it, and trading takes every number in
 the close from the order row it locks. Meanwhile the `user_id` ↔ `account_id`
 binding is owned by the gateway's `account_bindings` table and is deliberately absent
-from trading's Read Views (`fxts_trading/docs/adr/0012`, `fxts_gateway/docs/adr/0002`).
+from trading's Read Views (`docs/adr/fxts_trading/0012`, `docs/fxts_gateway/adr/0002`).
 
 ## Decision
 
@@ -30,6 +30,6 @@ on `account_id` alone.
   id would imply a binding this service never read.
 - Nothing can be reported as "who ordered this close". Attribution comes from
   `source: RISK_ENGINE` on the row in `closes`, which is what trading records and what
-  `fxts_trading/docs/adr/0011` grants.
+  `docs/adr/fxts_trading/0011` grants.
 - If a future release starts recording or validating `user_id` on a close, this ADR is
   the thing to revisit: the cost then is an owner lookup at publish time, per close.

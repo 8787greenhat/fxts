@@ -95,7 +95,7 @@ func run() error {
 
 	// The gate is the shared startup rule: it asks the broker whether every topic
 	// this process will touch exists, and refuses to start when one does not
-	// (fxts_common/docs/adr/0003). The three are asked in one pass, because a
+	// (docs/adr/fxts_common/0003). The three are asked in one pass, because a
 	// gateway that started against two of them would answer 101 Switching Protocols
 	// and stream nothing on the third — the worst failure a caller can be given.
 	topics := []string{config.TopicOrders, config.TopicTrades, config.TopicQuotes}
@@ -173,7 +173,7 @@ func run() error {
 
 	// The operational server is a port of its own: /healthz, /readyz, /metrics and
 	// pprof never sit on the port callers reach, because that port is the one a
-	// proxy routes and the one a caller can hit (docs/adr/0011).
+	// proxy routes and the one a caller can hit (docs/adr/fxts_gateway/0011).
 	operational := debug.New(config.Platform.Host, config.Platform.DebugPort, metrics.Registry)
 	go debug.Observe(ctx, metricsInterval, func() {
 		now := time.Now()
@@ -203,7 +203,7 @@ func run() error {
 		// bounded instead by the pong deadline in internal/handler, which is what
 		// ends a socket whose peer vanished without a close frame. ReadTimeout and
 		// WriteTimeout stay unwritten: either one would kill a stream that has
-		// nothing to say (docs/TODO.md).
+		// nothing to say (docs/fxts_gateway/TODO.md).
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler:           httplog.Wrap(handler.JSONErrors(mux)),
 	}
@@ -224,7 +224,7 @@ func run() error {
 	// Ready is said once everything a stream needs exists: both databases answered,
 	// the gate confirmed the topics, the consumers have been started, and the API is
 	// listening. /healthz answers for a process that is running; this is the process
-	// saying it can hold a socket open and answer it (docs/adr/0011).
+	// saying it can hold a socket open and answer it (docs/adr/fxts_gateway/0011).
 	debug.SetReady(true)
 
 	var serveResult error
@@ -270,7 +270,7 @@ func run() error {
 // streamConsumer builds one stream's consumer. Both streams are read per instance —
 // a Kafka group named for this instance, and a Pulsar subscription named for it —
 // because a stream that received a share of the topic would look healthy and be
-// wrong (docs/adr/0007), and neither is Key_Shared for the same reason: routing one
+// wrong (docs/adr/fxts_gateway/0007), and neither is Key_Shared for the same reason: routing one
 // account's events to one instance would leave the other instances' sockets silent.
 //
 // Neither starts from the beginning of its topic. A gateway that replayed a whole

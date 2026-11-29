@@ -27,12 +27,13 @@ import (
 // fx.trades, and the book afterwards saying the position is gone and the balance
 // moved by exactly what the event said.
 //
-// It is the only test in this repository that changes anything outside itself:
+// It is the only test in this service that changes anything outside itself:
 // trading really closes the position it is asked to close, on whatever database
 // INTEGRATION points at. Point it at the dev stack and nothing else:
 //
-//	podman compose up -d                       # in fxts_trading: postgres, redpanda, trading
-//	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+//	podman compose up -d                             # in backend/fxts_trading: postgres, redpanda, trading
+//	psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
+//	  -f backend/fxts_trading/scripts/readonly-role.sql
 //	INTEGRATION=1 go test -tags integration ./internal/risk -race -run TestForceCloseEndToEnd
 //
 // MQ_KIND picks the broker, as cmd/riskd does, so this proves the same loop on either

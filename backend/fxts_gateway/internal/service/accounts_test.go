@@ -68,7 +68,7 @@ func TestAccountsList(t *testing.T) {
 // TestAccountsListReportsZeroMargin: trading publishes orders, not aggregates, so
 // an account with nothing open has no aggregate row at all. The empty string a
 // missing row would render is not a money value, and a caller that parses money
-// cannot tell it from a bad producer (`docs/adr/0017`).
+// cannot tell it from a bad producer (`docs/adr/fxts_gateway/0017`).
 func TestAccountsListReportsZeroMargin(t *testing.T) {
 	user := uuid.New()
 	bindings, trading := newFakeBindings(), newFakeTrading()

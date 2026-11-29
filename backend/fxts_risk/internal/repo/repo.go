@@ -8,7 +8,7 @@
 // mean deciding a liquidation against balances that moved somewhere else.
 //
 // Nothing is ever written. Every effect this service has is a FORCE_CLOSE on
-// fx.orders, which trading executes and records. See docs/adr/0001.
+// fx.orders, which trading executes and records. See docs/adr/fxts_risk/0001.
 package repo
 
 import (

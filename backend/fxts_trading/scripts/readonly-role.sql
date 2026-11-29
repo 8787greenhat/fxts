@@ -3,10 +3,10 @@
 -- Two readers, and neither writes anything here:
 --
 --   fxts_gateway  SELECT on gateway_accounts, gateway_orders, gateway_closes
---                 (docs/adr/0012) — the three projections GET /accounts and
+--                 (docs/adr/fxts_trading/0012) — the three projections GET /accounts and
 --                 GET /orders answer from.
 --   fxts_risk     SELECT on gateway_accounts and gateway_orders only
---                 (docs/adr/0013) — the risk engine's whole book. Not
+--                 (docs/adr/fxts_trading/0013) — the risk engine's whole book. Not
 --                 gateway_closes: a close's post-state reaches that service on
 --                 fx.trades, and reading closes would be a second path to the same
 --                 fact, with the same chance of disagreeing about it.
@@ -14,9 +14,10 @@
 -- Both read the three gateway_* views that internal/repo/schema.sql creates at
 -- startup, so run this AFTER trading has started at least once against the database:
 --
---   podman compose --profile kafka up -d        # postgres + redpanda + topics
---   cd fxts_trading && go run ./cmd/tradingd    # applies schema.sql at startup; stop it once the views exist
---   psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' -f scripts/readonly-role.sql
+--   podman compose --profile kafka up -d                     # postgres + redpanda + topics
+--   cd backend/fxts_trading && go run ./cmd/tradingd              # applies schema.sql; stop it once the views exist
+--   cd ../.. && psql 'postgres://fxts:fxts@127.0.0.1:5433/fxts_trading' \
+--     -f backend/fxts_trading/scripts/readonly-role.sql
 --
 -- tradingd is the only binary that applies the schema, and it needs its broker to
 -- start: config refuses to run without MQ_KIND and the endpoints it names, so a

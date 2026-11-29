@@ -26,7 +26,7 @@ The port had the same problem in a smaller shape. Both this service and trading 
 it `PORT`, on services with no API — and `8082`, which a Pulsar deploy of this service
 has to reach, is trading's Pulsar admin mapping, so `8081`/`8082` were already spoken
 for. The shared module gives all three services one server with both paths and one name
-for the port (`fxts_common/docs/adr/0006`).
+for the port (`docs/adr/fxts_common/0006`).
 
 ## Decision
 
@@ -62,9 +62,9 @@ process that has not started yet.
   which is worth saying rather than leaving as a surprise.
 - `HOST` keeps the default this service already had, `0.0.0.0`, and is now read by the
   shared platform config, which makes it the family's rule rather than this service's
-  choice (`fxts_common/docs/adr/0006`). A deploy that wants the narrower bind sets it
+  choice (`docs/adr/fxts_common/0006`). A deploy that wants the narrower bind sets it
   explicitly.
 - The metrics now sit on `fxts_common/metrics`' registry, so `/metrics` also carries the
   process collector — CPU, memory, goroutines. The names this service declares are
   unchanged: they were already `fxts_risk_*`, and the namespace is the family's rule
-  (`fxts_common/docs/adr/0007`), so no dashboard has to be rewritten.
+  (`docs/adr/fxts_common/0007`), so no dashboard has to be rewritten.

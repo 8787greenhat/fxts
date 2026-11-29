@@ -256,7 +256,7 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *wire.Event, *wire.Rejec
 		// Nothing here decides whether the order is affordable. Quota lives in one
 		// row, and only the transaction that reads it can answer for it — a second
 		// copy of that number in memory would be a second source of truth that can
-		// disagree with the first. See docs/adr/0010.
+		// disagree with the first. See docs/adr/fxts_trading/0010.
 		return item, nil, nil
 
 	case model.KindClose:

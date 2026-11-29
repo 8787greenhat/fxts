@@ -22,7 +22,7 @@ account from a price trading would have refused, and then liquidates against it.
 
 ## Decision
 
-`github.com/kurotail/fxts_common` is a dependency of this module, pinned at a tag, and
+`github.com/kurotail/fxts/backend/fxts_common` is a dependency of this module, pinned at a tag, and
 the packages it owns are deleted here rather than wrapped:
 
 | Gone from this repo        | Now                                       |
@@ -33,7 +33,7 @@ the packages it owns are deleted here rather than wrapped:
 | `internal/logger`          | `fxts_common/logger`                      |
 | `internal/debug`           | `fxts_common/debug`                       |
 | the platform half of `internal/config` | `fxts_common/config.LoadPlatform("risk", config.WithDebugPort("8083"))`, with this service's settings beside it |
-| `model.NoUser`             | `wire.UserUnknown` (`docs/adr/0002`)      |
+| `model.NoUser`             | `wire.UserUnknown` (`docs/adr/fxts_risk/0002`)      |
 | a hand-built `prometheus.Registry` | `fxts_common/metrics` (`metrics.Name("risk", …)`) |
 | hand-rolled UUID conversion in `internal/repo` | `fxts_common/pguuid`            |
 | per-test "may I run?" checks and DSN defaults | `fxts_common/itest`              |
@@ -54,7 +54,7 @@ What stays, because the shared module deliberately does not answer it:
   fallback — the shared platform config carries transports and ports, not someone else's
   DSN.
 - **The retry policy and error classification** that decide a close is retried or
-  dropped (`fxts_common/docs/adr/0008`).
+  dropped (`docs/adr/fxts_common/0008`).
 
 There are no compatibility shims: no local aliases to `wire`, no re-exported `broker`,
 no `internal/model` left behind. `internal/metrics` survives as this service's metric
@@ -63,7 +63,7 @@ declarations over the shared registry.
 `Dockerfile` and `compose.yaml` are deleted rather than moved. This service's stack is
 trading's — it needs no topics of its own and no database of its own — and the shared
 module ships neither, on purpose: a compose file in a library would say which topology
-a service is required to run, and the three services do not share one. `README.md` is
+a service is required to run, and the three services do not share one. `fxts_risk/README.md` is
 the run instructions, and they are "run trading's stack, create its read-only role,
 point `TRADING_DATABASE_URL` at it".
 
@@ -73,14 +73,14 @@ point `TRADING_DATABASE_URL` at it".
   file and no `.env`. franz-go and pulsar-client-go became indirect.
 - Both modules are `go 1.27.3` on the patched toolchain, where a bare `import "uuid"` is
   the standard library; a stock `golang:1.27` image cannot build either
-  (`fxts_common/docs/adr/0001`).
+  (`docs/adr/fxts_common/0001`).
 - The deleted code's tests are now `fxts_common`'s, including the Pulsar adapter's fake
   admin API and its real-broker integration tests. A shared-package change lands here as
   a dependency bump rather than as a local patch — that is the price of not forking, and
   it is cheaper than three caches with three staleness rules.
 - The behaviour the move changed on purpose is recorded separately rather than folded in
-  here: `docs/adr/0008` (`/readyz`, `DEBUG_PORT`), `docs/adr/0009` (the gate's verified
-  topic set, and `PULSAR_ADMIN_URL`), `docs/adr/0010` (what the contract refuses).
+  here: `docs/adr/fxts_risk/0008` (`/readyz`, `DEBUG_PORT`), `docs/adr/fxts_risk/0009` (the gate's verified
+  topic set, and `PULSAR_ADMIN_URL`), `docs/adr/fxts_risk/0010` (what the contract refuses).
 - What was already deliberate divergence stays local and visible: risk's integration
   tests keep `//go:build integration` while trading's are env-gated only, because this
   suite is run against trading's stack rather than against a stack this repo owns.

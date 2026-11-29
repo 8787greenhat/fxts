@@ -3,8 +3,8 @@
 Status: accepted. Changes what a deployment must set to start, and changes what
 happens when a topic name is missing on Pulsar. It continues
 [ADR-0009](0009-the-shared-module-owns-the-transport-the-contract-and-the-operational-core.md)'s
-adoption; the gate it moved into is `fxts_common/docs/adr/0003`, and the admin
-requirement is `fxts_common/docs/adr/0009`.
+adoption; the gate it moved into is `docs/adr/fxts_common/0003`, and the admin
+requirement is `docs/adr/fxts_common/0009`.
 
 ## Context
 
@@ -23,7 +23,7 @@ start time:
   failure. The Pulsar Go client has no `TopicExists`, and a namespace that permits
   creation answers that question by making the topic — so the check that existed to
   catch a typo in `TOPIC_QUOTES` could conjure a non-partitioned topic instead
-  (`fxts_common/docs/adr/0002`). There was no variable to point at the admin API,
+  (`docs/adr/fxts_common/0002`). There was no variable to point at the admin API,
   because nothing used it.
 - **A malformed value was repaired rather than refused.** `KAFKA_BROKERS=redpanda:9092,,`
   read as one broker; the empty entry was dropped with the reasoning that a bad host
@@ -43,7 +43,7 @@ the consumer-group rule.
   `config.RequireMQ()` before it binds anything: this process publishes, so a gateway
   that started without a broker would answer `GET /orders` correctly and `POST /orders`
   with `503` forever — the shape it used to allow, which is now a startup line naming
-  the missing variable (`docs/DEPLOY.md`). `cmd/accountctl` requires the same, and its
+  the missing variable (`docs/fxts_gateway/DEPLOY.md`). `cmd/accountctl` requires the same, and its
   entire job is one publish. Naming `MQ_KIND=kafka` without `KAFKA_BROKERS` fails
   either way, because naming a transport is a deploy that meant to use it. Neither kind
   is a default: an unset `MQ_KIND` is not Kafka, it is a deploy that left a variable
@@ -85,7 +85,7 @@ the consumer-group rule.
   topics trading does not use — but with a startup log naming all four, which is where
   the disagreement becomes visible.
 - On Pulsar, a missing topic stops the process instead of appearing. `fx.quotes.dlq`
-  and the stream topics are the deploy's to create, as `docs/DEPLOY.md` says; the
+  and the stream topics are the deploy's to create, as `docs/fxts_gateway/DEPLOY.md` says; the
   gateway only checks.
 - `KAFKA_BROKERS` with an empty entry now stops startup. A compose file or an entrypoint
   that built the list by concatenating variables has to stop producing a trailing

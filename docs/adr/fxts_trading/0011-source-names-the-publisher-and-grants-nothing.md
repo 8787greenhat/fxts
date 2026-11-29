@@ -10,7 +10,7 @@ users, and it has two roles with different meanings — `user` and `admin` — p
 provisioning script that creates accounts and funds them. Recording all three as
 `USER` would leave `closes.source` unable to say who closed a position, and the
 gateway's only durable record of who asked is this field: the gateway keeps no order
-state of its own (see `fxts_gateway/docs/adr/0004`).
+state of its own (see `docs/fxts_gateway/adr/0004`).
 
 Renaming the enum is not cosmetic. `source` is trading's only authorization axis —
 `FORCE_CLOSE` is honored from `RISK_ENGINE` and nothing else — so changing the
@@ -40,7 +40,7 @@ vocabulary changes the field a security rule reads.
 
 ## Consequences
 
-- `fxts_common/docs/MESSAGES.md` documents the vocabulary, and `internal/repo/schema.sql` mirrors
+- `docs/fxts_common/MESSAGES.md` documents the vocabulary, and `internal/repo/schema.sql` mirrors
   it in the `closes.source` CHECK; the two lists must be kept in step.
 - The one authorization rule is unchanged and still about the publisher: `FORCE_CLOSE`
   requires `RISK_ENGINE`. A gateway role, however privileged, cannot reach it.

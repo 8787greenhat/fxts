@@ -41,7 +41,7 @@ An access token carries a `scope` claim listing what it may do. It is derived fr
 row: `POST /auth/login` and `POST /auth/refresh`. Both roles get the same four
 scopes, because an admin's extra reach is not a permission here — it is the
 `source` written on a published command, decided from the row at publish time
-(`docs/adr/0004`).
+(`docs/adr/fxts_gateway/0004`).
 
 | Scope            | Grants                                        |
 | ---------------- | --------------------------------------------- |
@@ -59,7 +59,7 @@ role cannot inherit access by being spelled newly.
 delivers the same information `GET /orders` reads, so a scope that already covers
 reading an order covers hearing about it. A fifth scope would mean every client had
 to ask for a new one to get a socket that says nothing `GET /orders` does not
-already answer (`docs/adr/0007`). `GET /ws/quotes` checks no scope at all, and still
+already answer (`docs/adr/fxts_gateway/0007`). `GET /ws/quotes` checks no scope at all, and still
 requires a token — a quote belongs to nobody, so there is nothing to scope, while an
 anonymous broadcast is a free firehose anyone can point at a market.
 
@@ -72,7 +72,7 @@ live permission: an unrecognized scope, a revoked one, or a scope a demotion
 should have removed cannot be checked without reading the database on every
 request. What actually catches a demotion is refresh re-deriving the claim, and
 what catches a suspension is the row the write path loads. Revoking a live
-access token is in `docs/TODO.md`.
+access token is in `docs/fxts_gateway/TODO.md`.
 
 ## Verifying an access token
 
@@ -107,7 +107,7 @@ all.
 
 The two `/ws/` routes verify the same access token as every other route, from the
 `Authorization` header of the **upgrade request**, through
-`service.Auth.VerifyStreamToken` — which is `VerifyToken` with the expiry returned
+`service.Auth.VerifyStreamToken` — which is `VerifyAccessToken` with the expiry returned
 alongside the user id and scopes, because a stream needs to know when to end.
 
 That header is the only place a stream token is read. There is no token in a query
@@ -118,7 +118,7 @@ A browser's `WebSocket` constructor cannot set a request header, which is a deli
 limit rather than a gap: these two endpoints are for services and clients that own
 their own headers. A page that wants them needs something in front of it that holds the
 token and opens the socket on the page's behalf — which this release does not build, and
-`docs/TODO.md` does not promise.
+`docs/fxts_gateway/TODO.md` does not promise.
 
 What follows from the token being read once:
 
@@ -132,8 +132,8 @@ What follows from the token being read once:
   loaded once, the same way every write path loads it, so a user suspended after
   connecting keeps streaming until their token expires. Nothing can unbind an account
   in this release, so the accounts a connection was opened for cannot go stale either.
-  Both are stated in `docs/adr/0008` rather than papered over: revoking a live token is
-  in `docs/TODO.md`, and it is the change that would make these two rules stricter.
+  Both are stated in `docs/adr/fxts_gateway/0008` rather than papered over: revoking a live token is
+  in `docs/fxts_gateway/TODO.md`, and it is the change that would make these two rules stricter.
 - **Which accounts a connection sees is decided at the upgrade.** The binding join is
   read once and the answer is held for the life of the socket; every event is then
   filtered against it, so an event for an account another user owns is not delivered to
@@ -174,7 +174,7 @@ suspension impossible to lift without a login.
 Rows whose token has expired are deleted by a background purge every
 `TOKEN_SWEEP_INTERVAL`. That is housekeeping only: verification never consults
 the row's `expires_at`, and the purge waits five seconds past expiry so it cannot
-delete the row under a token that is still refreshable. `docs/DATABASE.md` has
+delete the row under a token that is still refreshable. `docs/fxts_gateway/DATABASE.md` has
 the statement.
 
 Only the `jti` is stored, never the refresh token itself. A database leak
@@ -191,7 +191,7 @@ logged at `warn` with the user id, and the `jti` is deliberately left out of the
 log line so the logs cannot become a source of live tokens.
 
 Replay detection with token families, and any form of blanket revocation, are
-listed in `docs/TODO.md` rather than half-built here.
+listed in `docs/fxts_gateway/TODO.md` rather than half-built here.
 
 ## Logout
 
@@ -237,7 +237,7 @@ the service passes the role itself. The one admin path is a startup seed:
 `role` is constrained by the database to `user` or `admin`, and `status` to
 `active` or `suspended`. Nothing in this release can change either: there are no
 admin endpoints yet, so suspending an account is a database write. That is
-tracked in `docs/TODO.md`.
+tracked in `docs/fxts_gateway/TODO.md`.
 
 What a role changes is not what its bearer may do. Both roles carry the same four
 scopes, and the only difference is attribution: a command published for an admin
@@ -271,11 +271,11 @@ a topic after accepting the order.
 `INSTANCE_ID`, `GROUP_TRADES`, `GROUP_QUOTES`,
 `WS_MAX_CONNECTIONS`, `WS_TRADES_MAX_PER_USER`, `WS_SEND_QUEUE_MAX`,
 `WS_PING_INTERVAL`, `WS_QUOTE_MAX_AGE` and `WS_QUOTE_MAX_SKEW`. `.env.example`
-documents each one, `docs/DATABASE.md` explains the read pool, and `docs/DEPLOY.md`
+documents each one, `docs/fxts_gateway/DATABASE.md` explains the read pool, and `docs/fxts_gateway/DEPLOY.md`
 explains what the broker owes the two consumer groups. `Load` reads the broker block
 without requiring it, then both binaries call `config.RequireMQ` before they can
 answer anything — a gateway that cannot publish would answer `POST /orders` with
-`503` forever, which is worse than not running (`docs/adr/0010`). The four topic names
+`503` forever, which is worse than not running (`docs/adr/fxts_gateway/0010`). The four topic names
 default to the contract's, so a deployment that names nothing publishes and streams
 what `fxts_trading` already uses; the gate then asks the broker whether each name this
 process touches exists — `TOPIC_ORDERS`, `TOPIC_TRADES` and `TOPIC_QUOTES` for
@@ -283,7 +283,7 @@ process touches exists — `TOPIC_ORDERS`, `TOPIC_TRADES` and `TOPIC_QUOTES` for
 process at startup, as does naming `MQ_KIND` without the endpoints that kind needs.
 
 The two keys have no fallback on purpose. A default secret committed to a
-repository is a secret in the repository, and anyone who can read the source
+version control is a secret anyone can read, and anyone who can read the source
 could mint an access token. Missing keys, a malformed key, or a database that
 cannot be reached stop the process at startup rather than degrading into an
 insecure state.
@@ -303,4 +303,4 @@ A published command logs one `info` line with `topic`, `command_id`, `command_ty
 `source`, `user_id` and `account_id`, plus `order_id` for the two order commands.
 None of those are secrets and none are credentials, and they are the whole record of
 a publish: `command_id` is never stored, so this line is what a maintainer has when an
-order never appeared in trading (`docs/adr/0003`, `docs/TODO.md`).
+order never appeared in trading (`docs/adr/fxts_gateway/0003`, `docs/fxts_gateway/TODO.md`).

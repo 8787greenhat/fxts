@@ -7,7 +7,7 @@ import (
 
 // Account status values as the HTTP API renders them: lowercase. fxts_trading
 // stores 'ACTIVE' and 'DELETED', and the gateway's own vocabulary is lowercase
-// like every other field it answers with. See docs/API.md.
+// like every other field it answers with. See docs/fxts_gateway/API.md.
 const (
 	AccountActive  = "active"
 	AccountDeleted = "deleted"
@@ -36,7 +36,7 @@ type AccountBinding struct {
 //
 // A provisioned account with nothing open reports UsedMargin as the contract's zero
 // and OpenOrders as 0 rather than an empty string: zero margin is a true statement,
-// and an empty string is not money (`docs/adr/0017`).
+// and an empty string is not money (`docs/adr/fxts_gateway/0017`).
 type AccountResponse struct {
 	AccountID   string    `json:"account_id"`
 	Alias       string    `json:"alias"`

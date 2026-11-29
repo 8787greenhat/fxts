@@ -17,11 +17,11 @@ import (
 //
 // It runs once at startup and nothing else, for the same reason Kafka's does: a
 // service that starts without a price feed, or without somewhere to send a close,
-// is a process that looks healthy while watching nothing (fxts_common/docs/adr/0003).
+// is a process that looks healthy while watching nothing (docs/adr/fxts_common/0003).
 //
 // The admin URL is asked rather than derived from the `pulsar://` endpoint: the
 // two are different ports on a different protocol, and guessing one from the
-// other is the kind of default config.go refuses (fxts_common/docs/adr/0009).
+// other is the kind of default config.go refuses (docs/adr/fxts_common/0009).
 //
 // Partition counts are read, but only to ask the broker the right question — a
 // partitioned topic answers about its partitions and nothing at its own name. They
@@ -62,7 +62,7 @@ func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics
 		// instead — a topic nobody publishes to, watched by a process that reports
 		// itself healthy.
 		return nil, fmt.Errorf("pulsar: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, "+
-			"and the service will not let a client conjure empty ones nobody publishes to (fxts_common/docs/adr/0003)",
+			"and the service will not let a client conjure empty ones nobody publishes to (docs/adr/fxts_common/0003)",
 			strings.Join(missing, ", "))
 	}
 	return broker.NewTopics(verified...), nil

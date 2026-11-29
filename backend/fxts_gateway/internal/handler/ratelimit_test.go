@@ -185,7 +185,7 @@ func placeBody(accountID uuid.UUID) string {
 // command in the same instant answers 429 too_many_requests, and — the reason the
 // limiter lives here rather than in internal/service — the service is never asked.
 // A read is not what the ceiling bounds: the same user can still list their orders
-// while their writes are refused, because nginx limits the reads (docs/TODO.md).
+// while their writes are refused, because nginx limits the reads (docs/fxts_gateway/TODO.md).
 func TestOrderSubmitIsRateLimitedPerUser(t *testing.T) {
 	accountID := uuid.New()
 	orders := &stubOrders{result: model.OrderResult{Status: model.OrderPending}}

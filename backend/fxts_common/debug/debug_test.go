@@ -99,7 +99,7 @@ func tryGet(url string) (int, string, error) {
 
 // Liveness answers whenever the process is running, with no readiness fields: the
 // things a readiness endpoint would report are startup requirements here
-// (fxts_common/docs/adr/0006), and stale quotes or unpriced accounts are the market's
+// (docs/adr/fxts_common/0006), and stale quotes or unpriced accounts are the market's
 // state, not the process's health.
 func TestHealthzIsAlwaysOK(t *testing.T) {
 	addr := serving(t, declaredRegistry(t))

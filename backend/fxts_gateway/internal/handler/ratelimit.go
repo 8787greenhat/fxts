@@ -20,7 +20,7 @@ const (
 // to enforce across instances. A second gateway instance doubles what one user can
 // publish, and that is the honest trade — the alternative is a database write on
 // every request, which turns a rate limiter into the thing that limits throughput.
-// See docs/TODO.md for the shared-limiter option.
+// See docs/fxts_gateway/TODO.md for the shared-limiter option.
 //
 // It is the HTTP layer's, not internal/service's, because the refusal is only worth
 // having where a request can be stopped before anything happens to it: an over-limit
@@ -66,7 +66,7 @@ func NewRateLimiter(perSecond int, now func() time.Time) *RateLimiter {
 //
 // A refusal is not logged. A runaway client is the one moment this endpoint gets
 // many requests per second, and logging each refusal would make the guard the thing
-// that costs the CPU. docs/TODO.md parks the counter that would make it countable.
+// that costs the CPU. docs/fxts_gateway/TODO.md parks the counter that would make it countable.
 func (l *RateLimiter) allow(id uuid.UUID) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
