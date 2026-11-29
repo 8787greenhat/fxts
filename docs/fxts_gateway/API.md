@@ -80,8 +80,9 @@ token is issued and again on every refresh. The account and order endpoints each
 require one named scope and refuse a token without it (`403 scope_missing`); the
 `/users/me` and `/auth` routes need none, because they act on the caller's own account.
 `GET /ws/trades` is guarded by `orders:read` rather than by a fifth scope — it is the
-same information the scope already covers, delivered — and `GET /ws/quotes` checks no
-scope at all while still requiring a token (`docs/adr/fxts_gateway/0004`).
+same information the scope already covers, delivered — and `GET /ws/quotes` and
+`GET /quotes` check no scope at all while still requiring a token
+(`docs/adr/fxts_gateway/0004`, `docs/adr/fxts_gateway/0018`).
 
 | Scope            | Endpoint                            |
 | ---------------- | ----------------------------------- |
@@ -434,6 +435,46 @@ Because the gateway publishes at most once and trading executes at least once, a
 client that never received the `202` cannot retry safely: it never learned the
 `order_id`, so publishing again places a second order.
 
+### GET /quotes
+
+A valid access token, and **no scope** — `GET /ws/quotes`' rule, for the same reason: a
+quote belongs to nobody, so there is nothing to scope.
+
+One answer, in symbol order, from the same buffer the quote stream reads:
+
+```json
+{"items": [
+  {"symbol": "AUDUSD", "ask": "2.0648700000", "bid": "2.0640500000", "timestamp": "2026-11-29T14:14:08.775611157Z"},
+  {"symbol": "EURGBP", "ask": "1.7908100000", "bid": "1.7900900000", "timestamp": "2026-11-29T14:14:08.775611157Z"},
+  {"symbol": "EURUSD", "ask": "1.4895100000", "bid": "1.4889200000", "timestamp": "2026-11-29T14:14:08.775611157Z"}, …]}
+```
+
+Recorded from the local stack (`deploy/local`) on 2026-11-29 with `cmd/loadgen -quotes-only`
+publishing eight symbols; long entries are cut short and nothing else is edited.
+
+This endpoint exists because **a page cannot reach the socket**. `GET /ws/quotes` takes
+its token in the `Authorization` header of the upgrade request and nowhere else, and a
+browser's `WebSocket` cannot set that header; the alternatives are a token in a query
+parameter, which lands in access logs, or one in a subprotocol, which the server would
+have to echo back (`docs/fxts_gateway/AUTH.md`). A page polls this instead, and `docs/adr/fxts_gateway/0018`
+records why nothing about the stream had to change to accommodate it.
+
+The entries are the same objects the stream's opening `quote_snapshot` frame carries —
+same freshness window, same order, same text prices — so the page that polls and a
+service that connects cannot disagree about a price. `timestamp` is the batch's own
+instant, which is how a caller tells a moving market from one that stopped: a symbol
+older than `WS_QUOTE_MAX_AGE` (default 1s) is absent rather than answered at its last
+known value, exactly as the stream leaves it out. An empty `items` array is a normal
+answer and means no batch has arrived inside the window; `cmd/loadgen` is the only
+thing in this repository that publishes `fx.quotes`.
+
+`Cache-Control: no-store` is set on every answer: a snapshot is a second old and changes
+a second later, so a proxy or a browser that held one would show a market that has moved.
+
+A poll is not free at the broker — it is free there and costs a mutex and a slice copy
+here, which is why nothing was added to the limiter: an endpoint that reads no database
+and publishes nothing cannot cost a caller more than one request per second costs them.
+
 ## Live streams
 
 Two endpoints deliver instead of answering: `GET /ws/trades` and `GET /ws/quotes`. Both
@@ -447,7 +488,10 @@ and nowhere else. There is no token in a query parameter, because a URL lands in
 access logs, and no first-frame handshake, because a stream that has not been
 authenticated has already been opened. A browser's `WebSocket` cannot set that header, so
 these two endpoints are for services and clients that control their own request headers —
-not for pages (`docs/fxts_gateway/AUTH.md`, `docs/adr/fxts_gateway/0008`).
+not for pages, which read prices from `GET /quotes` instead
+(`docs/fxts_gateway/AUTH.md`, `docs/adr/fxts_gateway/0008`, `docs/adr/fxts_gateway/0018`).
+What a page cannot get from either socket — its order confirmations — it polls from
+`GET /orders` (`docs/fxts_gateway/DEPLOY.md`).
 
 A refusal before the upgrade is the same JSON envelope as every other endpoint: an
 upgrade that is refused answers a status, not a `101` that then streams nothing. Once the
@@ -580,7 +624,8 @@ meant before this endpoint existed.
 
 A valid access token, and **no scope**: a quote belongs to nobody, so there is nothing to
 scope. A token is still required, because an anonymous broadcast is a free firehose anyone
-can point at a market.
+can point at a market. `GET /quotes` answers this same buffer as one body, which is how a
+page reaches it (`docs/adr/fxts_gateway/0018`).
 
 Every connection receives every batch — the same rule as `fxts_trading`'s own quote
 consumer, where one instance's batch is not another's to skip (`docs/adr/fxts_gateway/0007`).
@@ -800,6 +845,13 @@ becomes. What curl *can* show is every refusal, which arrives as an ordinary env
 curl -s -i $API/ws/trades | head -1                              # HTTP/1.1 401
 curl -s -i -H "Authorization: Bearer $ACC" $API/ws/trades | head -1
 # HTTP/1.1 400 — a plain GET is not an upgrade, so it is `websocket_upgrade_required`
+```
+
+Prices for a caller that cannot open a socket — a page, a shell script, a health check —
+are one `curl` away, and a second poll a second later answers different numbers:
+
+```bash
+curl -s -H "Authorization: Bearer $ACC" $API/quotes | jq -r '.items[] | "\(.symbol) \(.bid) \(.ask)"'
 ```
 
 `websocat`, or any client that sets request headers, is how you see the frames

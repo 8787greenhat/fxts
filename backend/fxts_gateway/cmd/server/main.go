@@ -159,6 +159,10 @@ func run() error {
 		// refused here, before the request reaches the service that would publish it.
 		handler.NewOrderHandler(orderService, authService, handler.NewRateLimiter(config.OrderRatePerUserPerSec, nil)),
 		handler.NewWSHandler(authService, userService, accountService, hub, config.WSPingInterval),
+		// The same buffer the quote stream reads, answered as one body: a page cannot
+		// put a token on a socket upgrade, so this is how it sees prices
+		// (docs/adr/fxts_gateway/0018).
+		handler.NewQuoteHandler(authService, hub),
 	)
 	logger.L.Info("server: publishing order commands",
 		"kind", config.Platform.BrokerKind, "topic", config.TopicOrders)

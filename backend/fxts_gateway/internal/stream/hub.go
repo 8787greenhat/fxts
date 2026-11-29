@@ -392,7 +392,9 @@ func (h *Hub) Quotes(ctx context.Context, job broker.Job) error {
 // Snapshot answers what this process has seen for each symbol, and only the ones
 // younger than the freshness window: a connection that opens during an outage gets
 // the symbols the next batch will price rather than a week of stale prices it might
-// mistake for the current market.
+// mistake for the current market. GET /quotes answers the same frame's entries, so
+// the page that polls and the stream that opens cannot disagree about a price
+// (docs/adr/fxts_gateway/0018).
 func (h *Hub) Snapshot(now time.Time) model.SnapshotFrame {
 	entries := h.snapshot.Entries()
 	fresh := make([]model.SnapshotEntry, 0, len(entries))

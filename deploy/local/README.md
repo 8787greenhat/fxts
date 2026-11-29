@@ -80,6 +80,7 @@ token=$(curl -s -X POST http://localhost:8085/api/v1/auth/login \
   -d '{"username":"demo","password":"'"$(grep '^ADMIN_PASSWORD=' .env | cut -d= -f2-)"'"}' \
   | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
 curl -s http://localhost:8085/api/v1/accounts -H "Authorization: Bearer $token"
+curl -s http://localhost:8085/api/v1/quotes -H "Authorization: Bearer $token"   # the prices the page polls
 curl -s "http://localhost:8085/api/v1/orders?account_id=$(curl -s http://localhost:8085/api/v1/accounts -H "Authorization: Bearer $token" | sed -n 's/.*"account_id":"\([^"]*\)".*/\1/p')" \
   -H "Authorization: Bearer $token"
 ```

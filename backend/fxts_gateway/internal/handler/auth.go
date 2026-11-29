@@ -27,6 +27,20 @@ type AuthService interface {
 	VerifyStreamToken(header string) (service.StreamGrant, error)
 }
 
+// requireToken resolves the Authorization header and reports the caller's user id
+// and the scopes its token was signed with. It decides nothing about permission: a
+// valid token is a claim about the token, not about what the caller may do
+// (`docs/adr/fxts_gateway/0004`). Endpoints that need a scope go through
+// requireScope, which adds that check here rather than each writing its own.
+func requireToken(w http.ResponseWriter, r *http.Request, auth AuthService) (uuid.UUID, []string, bool) {
+	userID, scopes, err := auth.VerifyAccessToken(r.Header.Get("Authorization"))
+	if err != nil {
+		respondServiceErr(w, r, err)
+		return uuid.UUID{}, nil, false
+	}
+	return userID, scopes, true
+}
+
 // requireScope resolves the Authorization header and checks one scope. Every
 // scoped endpoint begins with it, so the check that decides access is one line and
 // cannot be left out by accident. A valid token without the scope is 403, not 401:
@@ -35,9 +49,8 @@ type AuthService interface {
 // What the scope promised is as of issue time; the user's live status and role are
 // read from the row by the service that answers the request.
 func requireScope(w http.ResponseWriter, r *http.Request, auth AuthService, want string) (uuid.UUID, bool) {
-	userID, scopes, err := auth.VerifyAccessToken(r.Header.Get("Authorization"))
-	if err != nil {
-		respondServiceErr(w, r, err)
+	userID, scopes, ok := requireToken(w, r, auth)
+	if !ok {
 		return uuid.UUID{}, false
 	}
 	if !model.HasScope(scopes, want) {

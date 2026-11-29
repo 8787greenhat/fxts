@@ -90,6 +90,13 @@ upgrade, which is how a misconfigured proxy looks like a broken stream endpoint.
 handshake succeeds nginx tunnels bytes both ways and buffers nothing, so there is no
 `proxy_buffering` to set.
 
+`GET /quotes` needs no block of its own: it is an ordinary GET that answers a JSON body,
+so the `location /` above forwards it, and nginx caches nothing by default — which matters
+here more than anywhere else, because the endpoint answers `Cache-Control: no-store` to
+say that a held snapshot is a market that has moved (`docs/adr/fxts_gateway/0018`). A page
+polls it about once a second, so this becomes the busiest route the caller's port answers
+and the cheapest one it answers: no database, no publish, one mutex and a slice copy.
+
 `proxy_read_timeout` has to outlast the slowest legitimate request: a login costs a bcrypt
 comparison, and a Pulsar publish can wait up to its 5-second `SendTimeout` when the broker
 accepts the message and stops answering — a producer queue that is full fails at once rather
@@ -104,6 +111,7 @@ leaving proxies hanging.
 | `POST /auth/login`, `POST /users` | nginx | whatever nginx is configured with | Nothing yet — this is the gap `docs/fxts_gateway/TODO.md`, Rate limiting, describes. And the answer is nginx's own `429` HTML page, not the gateway's envelope, so a client switching on `error.code` sees a different shape from that one limit than from every other. |
 | `POST /orders` | `internal/handler`, in memory | `ORDER_RATE_PER_USER_PER_SEC` (default 5), burst of the same size, **per instance** | Nothing was published: the bucket is spent as soon as the token verifies, so an over-limit request is refused before its body is decoded and before trading's database is read. |
 | `GET /ws/trades`, `GET /ws/quotes` | `internal/stream`, in memory | `WS_MAX_CONNECTIONS` (1000) across both streams, and `WS_TRADES_MAX_PER_USER` (4) for the trade one, **per instance** | Nothing was opened, and nothing was read from the broker for this caller. `stream_limit` answers `503` and `too_many_streams` answers `429`, and both carry `Retry-After: 1`, which the order limit does not: these two say this process is full, and a client has no other way to know when a slot frees. The third refusal on these endpoints, `gateway_shutting_down`, deliberately has no `Retry-After` — the answer to it is a different instance, not a later attempt at this one. |
+| `GET /quotes` | nginx | whatever nginx is configured with | Nothing was published and no database was read: the answer is one mutex and a slice copy from the buffer the quote stream already fans out, which is why there is no gateway-side limiter on it — a guard here would be guarding a read of a map while a page spends its token's fifteen minutes polling once a second (`docs/adr/fxts_gateway/0018`). |
 
 The two stream ceilings are memory ceilings. A socket is a goroutine pair and a queue of
 up to `WS_SEND_QUEUE_MAX` frames (256 by default), so `WS_MAX_CONNECTIONS` is really a bound

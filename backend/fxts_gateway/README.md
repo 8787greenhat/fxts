@@ -12,7 +12,9 @@ never writes trading's database and never decides what money is (`docs/adr/fxts_
 Two of those endpoints are websockets: `GET /ws/trades` streams a user's own order
 events as trading answers them, and `GET /ws/quotes` streams every quote batch. That
 is where this service first consumes from the broker rather than only publishing to it
-(`docs/adr/fxts_gateway/0007`, `docs/adr/fxts_gateway/0008`).
+(`docs/adr/fxts_gateway/0007`, `docs/adr/fxts_gateway/0008`). A page cannot open either
+one, so `GET /quotes` answers what the quote socket opens with as a single body
+(`docs/adr/fxts_gateway/0018`).
 
 Nothing here is a framework. `net/http` and the standard library `http.ServeMux`
 do the routing; the packages under `internal/` do the rest. The plumbing that all three
@@ -23,7 +25,7 @@ every decision about what it does.
 
 ## What it does
 
-Fourteen endpoints. Five of them need a scope as well as a token, and two of them are
+Fifteen endpoints. Five of them need a scope as well as a token, and two of them are
 websockets: they upgrade and then stream, rather than answering once (`docs/fxts_gateway/API.md`).
 
 | Endpoint                   | Needs                                   | Answers              |
@@ -40,6 +42,7 @@ websockets: they upgrade and then stream, rather than answering once (`docs/fxts
 | `PUT /accounts`            | access token + `accounts:write`         | `200`, `409`         |
 | `GET /orders`              | access token + `orders:read`            | `200`                |
 | `POST /orders`             | access token + `orders:write`           | `202`                |
+| `GET /quotes`              | access token, no scope                  | `200`                |
 | `GET /ws/trades`           | access token + `orders:read`            | `101`, then frames   |
 | `GET /ws/quotes`           | access token, no scope                  | `101`, then frames   |
 
@@ -51,6 +54,8 @@ The two `/ws/` endpoints are one-way: they take no inbound frame, and the token 
 `Authorization` header of the upgrade request and nowhere else. That header is not
 something a browser's `WebSocket` can set, so these endpoints are for services and
 clients that control their own headers, not for pages (`docs/fxts_gateway/AUTH.md`).
+`GET /quotes` is what a page asks instead: the same buffer, the same window, one body
+(`docs/adr/fxts_gateway/0018`).
 
 Every failure is the same JSON envelope, so a client can switch on a stable
 code:
@@ -195,7 +200,8 @@ promise, which is why this is a command (`docs/adr/fxts_gateway/0001`).
 After that, a client sees the account's balance and quota on `GET /accounts`, places
 on `POST /orders`, and reads the result from `GET /orders` once trading has consumed
 the command — or sees it arrive on `GET /ws/trades`, which is the same information
-delivered instead of polled. `docs/fxts_gateway/API.md` has the curl sequence.
+delivered instead of polled. Prices come from `GET /quotes`, or from `GET /ws/quotes`
+for a client that can set a header. `docs/fxts_gateway/API.md` has the curl sequence.
 
 ## Test it
 

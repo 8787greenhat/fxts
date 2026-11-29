@@ -12,7 +12,12 @@ import "net/http"
 // refuse one that does not actually carry Upgrade: websocket. nginx needs its own
 // location for them — see docs/fxts_gateway/PRODUCTION.md — because a proxy timeout shorter than
 // the ping interval cuts a stream that has nothing to say.
-func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler, ws *WSHandler) *http.ServeMux {
+//
+// GET /quotes is not a stream and needs no such location: it answers the stream's
+// opening snapshot as one JSON body, which is the only shape a browser can ask for
+// (`docs/adr/fxts_gateway/0018`).
+func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, orders *OrderHandler,
+	ws *WSHandler, quotes *QuoteHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /users", users.Create)
@@ -30,6 +35,8 @@ func Routes(auth *AuthHandler, users *UserHandler, accounts *AccountHandler, ord
 
 	mux.HandleFunc("GET /orders", orders.List)
 	mux.HandleFunc("POST /orders", orders.Submit)
+
+	mux.HandleFunc("GET /quotes", quotes.List)
 
 	mux.HandleFunc("GET /ws/trades", ws.Trades)
 	mux.HandleFunc("GET /ws/quotes", ws.Quotes)

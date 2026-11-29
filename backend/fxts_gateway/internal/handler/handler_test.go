@@ -243,6 +243,7 @@ func (a *api) router() http.Handler {
 		NewAccountHandler(a.accounts, a.auth),
 		NewOrderHandler(a.orders, a.auth, a.limiter),
 		NewWSHandler(a.auth, a.users, a.accounts, a.hub, a.wsPing),
+		NewQuoteHandler(a.auth, a.hub),
 	))
 }
 

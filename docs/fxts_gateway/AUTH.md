@@ -61,7 +61,9 @@ reading an order covers hearing about it. A fifth scope would mean every client 
 to ask for a new one to get a socket that says nothing `GET /orders` does not
 already answer (`docs/adr/fxts_gateway/0007`). `GET /ws/quotes` checks no scope at all, and still
 requires a token — a quote belongs to nobody, so there is nothing to scope, while an
-anonymous broadcast is a free firehose anyone can point at a market.
+anonymous broadcast is a free firehose anyone can point at a market. `GET /quotes` is
+the same rule on the same buffer, in the one shape a page can ask for
+(`docs/adr/fxts_gateway/0018`).
 
 The `/users/me` and `/auth` routes need no scope. They act on the caller's own
 account, which is what a valid token already proves, and gating a password change
@@ -116,9 +118,14 @@ is no first-frame handshake, because a socket that has not been authenticated ha
 already been opened; and there is no re-read later, because there is no later request.
 A browser's `WebSocket` constructor cannot set a request header, which is a deliberate
 limit rather than a gap: these two endpoints are for services and clients that own
-their own headers. A page that wants them needs something in front of it that holds the
-token and opens the socket on the page's behalf — which this release does not build, and
-`docs/fxts_gateway/TODO.md` does not promise.
+their own headers. A page that wants a stream's content needs something in front of it
+that holds the token and opens the socket on its behalf — which this release still does
+not build, and `docs/fxts_gateway/TODO.md` does not promise. What it does build is the
+answer those two sockets would have opened with: `GET /quotes` for prices, answered as
+one body from the same buffer with the same freshness window, and `GET /orders` for the
+events a trade stream delivers (`docs/adr/fxts_gateway/0018`). Neither is a stream, and
+neither needs a token anywhere but a header — a query parameter would land in nginx
+access logs, which is the reason this section refuses one.
 
 What follows from the token being read once:
 
@@ -141,9 +148,10 @@ What follows from the token being read once:
 
 The 15-minute window described above now also lets a stolen token *listen*: for its
 lifetime it can hear its own user's order events and every quote batch. Nothing about
-that is a new kind of access — `GET /orders` already reads the same events and quotes
-are public to any token — but it is a leak that keeps working while the socket stays
-open, which is why the socket ends with the token instead of with a timeout.
+that is a new kind of access — `GET /orders` already reads the same events and quotes are
+public to any token, and `GET /quotes` lets a holder poll them without keeping a socket
+open at all — but it is a leak that keeps working while the socket stays open, which is
+why the socket ends with the token instead of with a timeout.
 
 ## Refresh tokens
 
