@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createAuthenticatedGateway, createGateway, GatewayError, isValidOrderAmount, MAX_ORDER_AMOUNT } from './gateway.ts'
-import type { Account, Order, OrderCommand, Session } from './gateway.ts'
-import { createDemoFetch, demoQuotes } from './demo.ts'
+import type { Account, Order, OrderCommand, Quote, Session } from './gateway.ts'
+import { createDemoFetch } from './demo.ts'
 import './style.css'
 
 const demo = import.meta.env.VITE_DEMO_MODE !== 'false'
@@ -34,6 +34,16 @@ function message(error: unknown) {
 
 function currency(value: string | null | undefined) {
   return value == null ? '—' : usd.format(Number(value))
+}
+
+// The Gateway stamps a price with the batch that carried it and drops anything older than
+// its own freshness window, so this age says how recent that batch was — never that the
+// price is still the market's.
+function quoteAge(timestamp: string) {
+  const at = Date.parse(timestamp)
+  if (Number.isNaN(at)) return '—'
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000))
+  return seconds <= 1 ? '剛剛' : seconds + ' 秒前'
 }
 
 function Login({ onLogin, notice }: { onLogin: (session: Session) => void; notice: string }) {
@@ -158,6 +168,10 @@ type TradeNotice =
   | { kind: 'error'; text: string }
 
 const maxOrderChecks = 4
+// One second is the Gateway's own quote freshness window (`WS_QUOTE_MAX_AGE`): asking more
+// often cannot find a newer price, and asking less often shows one the Gateway has already
+// stopped holding (docs/adr/fxts_gateway/0018).
+const quotePollMs = 1000
 
 function Workbench({ client, onEnd }: { client: AuthenticatedGateway; onEnd: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([])
@@ -173,10 +187,16 @@ function Workbench({ client, onEnd }: { client: AuthenticatedGateway; onEnd: () 
   const [trades, setTrades] = useState<Partial<Record<string, TradeNotice>>>({})
   const [orderView, setOrderView] = useState<OrderView>('open')
   const [closeOrder, setCloseOrder] = useState<Order | null>(null)
+  // `answered` is what separates "nothing has been asked yet" from a market with no
+  // prices: the second is a real answer the Gateway gives when no batch has arrived
+  // inside its freshness window, and the page should say so rather than look stuck.
+  const [quotes, setQuotes] = useState<{ items: Quote[]; error: string; answered: boolean }>(
+    { items: [], error: '', answered: false })
   const account = accounts.find(item => item.account_id === accountId)
   const currentOrders = orderState?.id === accountId ? orderState : null
   const ordersLoading = !currentOrders || currentOrders.attempt !== ordersAttempt
   const trade = trades[accountId]
+  const symbols = quotes.items.map(item => item.symbol)
   const canTrade = Boolean(account?.provisioned && account.status === 'active' &&
     !busy && !loggingOut && trade?.kind !== 'pending' && trade?.kind !== 'uncertain')
 
@@ -205,6 +225,33 @@ function Workbench({ client, onEnd }: { client: AuthenticatedGateway; onEnd: () 
     })
     return () => { active = false }
   }, [accountId, account?.provisioned, client, ordersAttempt])
+
+  useEffect(() => {
+    let active = true
+    let pending = false
+
+    async function poll() {
+      if (pending) return                 // a slow answer is not worth a second one
+      pending = true
+      try {
+        const result = await client.quotes()
+        if (active) setQuotes({ items: result.items, error: '', answered: true })
+      } catch (cause) {
+        // A poll that ended because the session did is not a market failure, and the page
+        // is already going back to the login form.
+        if (!active || (cause instanceof GatewayError && cause.code === 'session_ended')) return
+        // Prices already on screen stay there beside the failure: each carries the batch
+        // it came from, so its age says what is being shown rather than implying it is live.
+        if (active) setQuotes(previous => ({ ...previous, error: message(cause), answered: true }))
+      } finally {
+        pending = false
+      }
+    }
+
+    void poll()
+    const timer = window.setInterval(() => void poll(), quotePollMs)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [client])
 
   useEffect(() => {
     if (trade?.kind !== 'pending' || !currentOrders || ordersLoading) return
@@ -320,19 +367,26 @@ function Workbench({ client, onEnd }: { client: AuthenticatedGateway; onEnd: () 
       <div className="workspace-grid">
         <section className="panel section">
           <h2>{demo ? '示範報價' : '行情'}</h2>
-          {demo ? <table aria-label="示範報價">
-            <thead><tr><th>幣對</th><th>Bid</th><th>Ask</th></tr></thead>
-            <tbody>{demoQuotes.map(quote => <tr key={quote.symbol}>
+          {quotes.error && <p className="error" role="alert">{quotes.error}</p>}
+          {quotes.items.length > 0 ? <table aria-label={demo ? '示範報價' : '報價'}>
+            <thead><tr><th>幣對</th><th>Bid</th><th>Ask</th><th>更新</th></tr></thead>
+            <tbody>{quotes.items.map(quote => <tr key={quote.symbol}>
               <th scope="row">{quote.symbol}</th><td>{quote.bid}</td><td>{quote.ask}</td>
+              <td>{quoteAge(quote.timestamp)}</td>
             </tr>)}</tbody>
-          </table> : <p className="note">即時報價尚未串接。</p>}
+          </table> : <p className="note" role="status">{!quotes.answered ? '查詢報價中…'
+            : quotes.error ? '目前畫面沒有可顯示的報價。'
+            : '目前沒有可用的報價：最近一個報價新鮮度窗口內沒有收到任何價格。'}</p>}
         </section>
         <section className="panel section">
           <h2>市價下單</h2>
           <form onSubmit={place}>
             <fieldset disabled={!canTrade}>
-              <label>幣對{demo ? <select name="symbol" defaultValue="EURUSD">
-                {demoQuotes.map(quote => <option key={quote.symbol}>{quote.symbol}</option>)}
+              {/* The symbols to choose from are the ones the market is currently pricing;
+                  with nothing quoted there is nothing to pick, so the field stays a text
+                  input rather than an empty select. */}
+              <label>幣對{symbols.length ? <select name="symbol" defaultValue={symbols[0]} required>
+                {symbols.map(symbol => <option key={symbol}>{symbol}</option>)}
               </select> : <input name="symbol" placeholder="EURUSD" maxLength={9} autoCapitalize="characters" required />}</label>
               <fieldset className="direction">
                 <legend>方向</legend>

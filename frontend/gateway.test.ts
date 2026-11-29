@@ -148,3 +148,57 @@ test('an acknowledged order can remain unconfirmed by the REST list', async () =
     assert.equal(items.some(order => order.order_id === receipt.order_id), false)
   }
 })
+
+test('the quotes a page shows are the prices an order is opened at', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const session = await api.login('demo', 'demo')
+  const market = await api.quotes(session.access_token)
+  assert.deepEqual(market.items.map(quote => quote.symbol), ['EURUSD', 'GBPUSD', 'KRMUSD'])
+  assert.ok(market.items.every(quote => Number.isFinite(Date.parse(quote.timestamp))),
+    'every quote carries the instant it was priced, which is how a caller tells a stale one')
+
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  const placed = await client.submitOrder({ action: 'place', account_id: 'demo-main',
+    symbol: 'EURUSD', side: 'buy', amount: 1000 })
+  const read = async () => (await client.orders('demo-main')).items.find(order => order.order_id === placed.order_id)
+  await read()
+  assert.equal((await read())?.open_price, market.items[0]?.ask)
+})
+
+test('quotes are read from the configured base with a bearer token', async () => {
+  const api = createGateway('https://gateway.example/', async (input, init) => {
+    assert.equal(String(input), 'https://gateway.example/quotes')
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-token')
+    assert.equal(init?.method, 'GET')
+    return Response.json({ items: [{ symbol: 'EURUSD', bid: '1.0840000000', ask: '1.0850000000',
+      timestamp: '2026-11-29T14:14:08.775611157Z' }] })
+  })
+  const market = await api.quotes('test-token')
+  assert.deepEqual(market.items, [{ symbol: 'EURUSD', bid: '1.0840000000', ask: '1.0850000000',
+    timestamp: '2026-11-29T14:14:08.775611157Z' }])
+})
+
+test('an empty quote list is an answer, not a failure', async () => {
+  const api = createGateway('/api', async () => Response.json({ items: [] }))
+  assert.deepEqual(await api.quotes('test-token'), { items: [] })
+})
+
+test('a quote read without a token is refused the way the Gateway refuses it', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  await assert.rejects(api.quotes(''), { status: 401, code: 'missing_authorization' })
+})
+
+test('a quote poll shares the refresh an expired token needs', async () => {
+  const transport = createDemoFetch({ sessionState: 'expired' })
+  let refreshes = 0
+  const api = createGateway('/api', (input, init) => {
+    if (String(input).endsWith('/auth/refresh')) refreshes++
+    return transport(input, init)
+  })
+  const session = await api.login('demo', 'demo')
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  const [accounts, market] = await Promise.all([client.accounts(), client.quotes()])
+  assert.equal(accounts.items.length, 2)
+  assert.equal(market.items.length, 3)
+  assert.equal(refreshes, 1)
+})

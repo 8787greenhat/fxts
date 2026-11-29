@@ -43,6 +43,17 @@ export interface OrderReceipt {
   status: 'pending'
 }
 
+// Quote is one symbol of GET /quotes: the gateway's newest price for it, stamped by the
+// batch that carried it. A symbol with no price inside the gateway's freshness window is
+// absent rather than answered at its last known value, so an absent symbol means "no price
+// right now" and not "this pair does not exist" (docs/fxts_gateway/API.md).
+export interface Quote {
+  symbol: string
+  ask: string
+  bid: string
+  timestamp: string
+}
+
 export const MAX_ORDER_AMOUNT = 1_000_000_000
 
 export function isValidOrderAmount(amount: number) {
@@ -90,6 +101,10 @@ export function createGateway(baseUrl: string, send: typeof fetch = fetch) {
     logout: (refresh_token: string) =>
       request<void>('/auth/logout', undefined, { refresh_token }),
     accounts: (access: string) => request<{ items: Account[] }>('/accounts', access),
+    // quotes is the snapshot the quote socket would open with, asked for as a body: a
+    // browser cannot put a token on an upgrade, so this is the only way a page sees a
+    // price (docs/adr/fxts_gateway/0018).
+    quotes: (access: string) => request<{ items: Quote[] }>('/quotes', access),
     orders: (access: string, accountId: string) =>
       request<{ items: Order[]; next_cursor: string | null }>(
         '/orders?' + new URLSearchParams({ account_id: accountId }), access),
@@ -150,6 +165,9 @@ export function createAuthenticatedGateway(
   return {
     accounts: () => authenticatedRead(gateway.accounts),
     orders: (accountId: string) => authenticatedRead(token => gateway.orders(token, accountId)),
+    // A poll every second is what makes this read the most frequent one a session makes,
+    // so it shares the refresh a token_expired poll needs rather than ending the session.
+    quotes: () => authenticatedRead(gateway.quotes),
     async submitOrder(command: OrderCommand) {
       await refreshInFlight
       try {

@@ -65,15 +65,16 @@ FXTS_DEV_GATEWAY_TARGET=https://gateway.example.com
 
 Use the API port, which defaults to 8080. Port 8084 is for operational endpoints such as health checks. The regular `npm run dev` command still uses demo data by default. For deployment, route the API through a same-origin proxy, or configure a browser-accessible Gateway with the appropriate cross-origin permissions. The Vite proxy is for local development.
 
-The API client supports sign-in, token refresh, sign-out, accounts, the first page of orders for the selected account, and open and close requests through `POST /orders`. When reads return `401 token_expired`, concurrent requests share one refresh and each read retries once. Order submissions are sent once. After a `202 pending` response, the frontend makes a limited number of REST queries to confirm the outcome. A rejected order without a stored record or a result outside the first page may remain unconfirmed.
+The API client supports sign-in, token refresh, sign-out, accounts, the first page of orders for the selected account, the quote snapshot, and open and close requests through `POST /orders`. When reads return `401 token_expired`, concurrent requests share one refresh and each read retries once. Order submissions are sent once. After a `202 pending` response, the frontend makes a limited number of REST queries to confirm the outcome. A rejected order without a stored record or a result outside the first page may remain unconfirmed.
 
-Tokens are held in memory. Reloading the page requires signing in again. Trading accounts are provisioned using the Gateway's operator tool. Both WebSocket endpoints require an Authorization header during the handshake, so the team still needs a browser-compatible streaming setup.
+Tokens are held in memory. Reloading the page requires signing in again. Trading accounts are provisioned using the Gateway's operator tool. Quotes are polled from `GET /quotes` once a second: a browser cannot send an Authorization header during a WebSocket handshake, so this endpoint is the only way a page can read a price (`docs/adr/fxts_gateway/0018`). Live events over the two WebSocket endpoints still need a browser-compatible setup the team has to settle.
 
 ## Backend acceptance checklist
 
 - [ ] Confirm the frontend can reach the team test Gateway and that the proxy or cross-origin configuration works.
 - [ ] Get a test user with a provisioned trading account, available quota, and permission to submit orders. Confirm that at least one currency pair has a running quote feed.
 - [ ] In Gateway mode, sign in, load the account, submit a market order, verify the new position, close it, verify the close, and sign out. Record the pair and order ID for reconciliation with the backend team.
-- [ ] For live quotes, live rejection details, or a KRM liquidation demo, confirm the browser streaming setup and availability of a replayable quote feed.
+- [ ] Live quotes use `GET /quotes`, polled once a second; the quote source has to keep publishing `fx.quotes`, or the list empties once the freshness window passes.
+- [ ] For live rejection details or a KRM liquidation demo, confirm the browser streaming setup.
 
 Keep test passwords and tokens out of environment files and the repository. See the [Gateway README](https://github.com/kurotail/fxts/blob/ed42a35/backend/fxts_gateway/README.md) and [Gateway API contract](https://github.com/kurotail/fxts/blob/ed42a35/docs/fxts_gateway/API.md).

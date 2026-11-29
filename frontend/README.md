@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-前端預設使用模擬 Gateway，可登入、登出、切換帳戶、查看帳戶摘要與訂單，以及市價開倉和平倉。行情為靜態示範，重新載入整個頁面會重置模擬資料。
+前端預設使用模擬 Gateway，可登入、登出、切換帳戶、查看帳戶摘要與訂單，以及市價開倉和平倉。模擬模式的報價為固定價格，重新載入整個頁面會重置模擬資料；Gateway 模式會每秒向 `GET /quotes` 查詢目前價格，並顯示每個幣對上次收到價格的時間。
 
 ## 本機啟動
 
@@ -50,7 +50,8 @@ npm run build
 - 取得瀏覽器可連的團隊測試 Gateway URL，確認跨來源或同源代理配置。
 - 取得有額度、已綁交易帳戶且有下單權限的測試帳密，確認至少一個正在提供報價的幣對。
 - 切到 Gateway 模式後，用真 API 覆跑登入、查帳戶、開倉、查到持倉、平倉、查到結果與登出。記錄實際幣對和訂單 ID 供團隊對帳。
-- 即時行情、即時拒單與 KRM 強平展示需要另外取得瀏覽器串流方案與可重播的行情。
+- 即時報價使用 `GET /quotes`，每秒查詢一次；報價來源需持續推送 `fx.quotes`，否則視窗過期後清單會變空。
+- 即時拒單與 KRM 強平展示仍需另外取得瀏覽器串流方案。
 
 ## Gateway 整合
 
@@ -60,6 +61,6 @@ npm run build
 
 真環境請用已配置、有額度的交易帳戶登入，確認有持續報價後再跑開倉與平倉。不要將測試密碼或 token 寫進環境檔或 repo。
 
-目前 API client 對應登入、刷新、登出、帳戶、指定帳戶的第一頁訂單，以及 `POST /orders` 的開倉與平倉。讀取遇到 `401 token_expired` 時會共用一次刷新，之後各重試一次。送單只發一次，`202 pending` 後以有限次 REST 查詢確認結果。若結果不在第一頁或後端拒單未寫入訂單紀錄，前端無法用目前的 REST 查詢判定結果。Token 只保留在記憶體，重載頁面需重新登入。交易帳戶由 Gateway 維運工具預先建立。兩條 WebSocket 的握手需要 Authorization header，需要團隊先確定瀏覽器可用的串法。
+目前 API client 對應登入、刷新、登出、帳戶、指定帳戶的第一頁訂單、報價快照，以及 `POST /orders` 的開倉與平倉。讀取遇到 `401 token_expired` 時會共用一次刷新，之後各重試一次。送單只發一次，`202 pending` 後以有限次 REST 查詢確認結果。若結果不在第一頁或後端拒單未寫入訂單紀錄，前端無法用目前的 REST 查詢判定結果。Token 只保留在記憶體，重載頁面需重新登入。交易帳戶由 Gateway 維運工具預先建立。報價每秒查一次 `GET /quotes`：瀏覽器無法在 WebSocket 握手階段帶 Authorization header，所以頁面讀價格只能走這個端點（`docs/adr/fxts_gateway/0018`）；兩條 WebSocket 的即時事件仍需團隊先確定瀏覽器可用的串法。
 
 參考 [Gateway README](https://github.com/kurotail/fxts/blob/ed42a35/backend/fxts_gateway/README.md) 與 [Gateway API 契約](https://github.com/kurotail/fxts/blob/ed42a35/docs/fxts_gateway/API.md)。

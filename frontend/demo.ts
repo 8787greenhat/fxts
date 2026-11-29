@@ -1,5 +1,5 @@
 import { isValidOrderAmount } from './gateway.ts'
-import type { Account, Order, OrderCommand } from './gateway.ts'
+import type { Account, Order, OrderCommand, Quote } from './gateway.ts'
 
 const createdAt = '2026-11-27T05:00:00Z'
 const accounts: Account[] = [
@@ -22,7 +22,10 @@ const orders: Order[] = [
     created_at: createdAt, close: null },
 ]
 
-export const demoQuotes = [
+// The demo market, priced once: an order in demo mode opens at the ask this table shows,
+// so a price that moved between the panel and the order would make the rehearsal's
+// expected numbers wrong (README.md, "Day 5 離線彩排").
+export const demoQuotes: Array<Omit<Quote, 'timestamp'>> = [
   { symbol: 'EURUSD', bid: '1.08518', ask: '1.08522' },
   { symbol: 'GBPUSD', bid: '1.26410', ask: '1.26416' },
   { symbol: 'KRMUSD', bid: '100.000', ask: '100.030' },
@@ -150,6 +153,12 @@ export function createDemoFetch(
       return fail(401, 'token_invalid', '登入已失效。')
     }
     if (accessExpired) return fail(401, 'token_expired', '登入憑證已過期。')
+    // The Gateway answers this with the instant of the batch a price arrived in; a demo
+    // market has no batches, so it stamps the moment it was asked. The panel's age then
+    // reads "now" rather than the date the rest of these fixtures carry.
+    if (path === '/quotes') {
+      return Response.json({ items: demoQuotes.map(quote => ({ ...quote, timestamp: new Date().toISOString() })) })
+    }
     if (path === '/accounts') return Response.json({ items: scenario === 'empty' ? [] : accounts.map(accountSnapshot) })
     if (path === '/orders' && init?.method === 'POST') return queueOrder(JSON.parse(String(init.body)))
     if (path === '/orders') {
