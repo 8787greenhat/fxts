@@ -96,6 +96,15 @@ refuses to start without `JWT_KEY` and `JWT_REFRESH_KEY`, 64 hex characters each
 committed default would let anyone mint an access token (`docs/fxts_gateway/DEPLOY.md`). The
 startup gate also refuses a topic it cannot confirm exists.
 
+Everything above runs the Go binaries on the host. `deploy/local` is the alternative for a
+stack that is entirely containers, the two Go services built into images included: trading,
+the gateway, and one nginx that serves `frontend/dist` and forwards `/api/v1/*` to the
+gateway with that prefix stripped. It publishes its own port family — `8085` for the browser,
+`5442` and `5443` for the two databases, `29092` for the broker — so it can run beside the
+stacks above, and `deploy/local/README.md` is the list of what it brings up. Its `quotes`
+profile is what puts prices on `fx.quotes`; with no feed every order is refused `NO_QUOTE`,
+because trading prices an order from the quote cache.
+
 Ports are a family decision, not per-process, because all four things run on one laptop:
 
 | Port | What is on it |

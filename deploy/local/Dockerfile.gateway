@@ -1,0 +1,35 @@
+# fxts_gateway as a container, for the local test stack in deploy/local.
+#
+# Same shape as Dockerfile.trading, and for the same reasons: build it with
+# deploy/local/build.sh so the module cache is mounted, the repository root is the context
+# because the build needs backend/fxts_common beside backend/fxts_gateway, and the module
+# path is replaced with that directory so the working tree is what runs
+# (docs/adr/fxts_common/0001).
+#
+#   podman build -v "$(go env GOMODCACHE):/go/pkg/mod" \
+#     -f deploy/local/Dockerfile.gateway -t fxts-local-gateway:local .
+FROM docker.io/library/golang:1.27-alpine AS build
+
+ENV CGO_ENABLED=0 \
+    GOFLAGS="-mod=mod -buildvcs=false"
+
+WORKDIR /src/backend/fxts_common
+COPY backend/fxts_common ./
+
+WORKDIR /src/backend/fxts_gateway
+COPY backend/fxts_gateway ./
+
+# Both binaries from one image: cmd/server is the service, and the same image is what
+# compose's `provision` one-shot runs as cmd/accountctl. Two images of the same module
+# would be two things to keep in step.
+RUN go mod edit -replace github.com/kurotail/fxts/backend/fxts_common=../fxts_common \
+  && go build -o /out/server ./cmd/server \
+  && go build -o /out/accountctl ./cmd/accountctl
+
+FROM docker.io/library/alpine:3.22
+
+RUN adduser -D -u 10001 fxts
+COPY --from=build /out/ /usr/local/bin/
+
+USER fxts
+ENTRYPOINT ["/usr/local/bin/server"]

@@ -1,0 +1,311 @@
+# The local test stack: one trading service, one gateway, one nginx — every process a
+# container, including the two Go services.
+#
+#   cd deploy/local
+#   ./gen-env.sh                          # writes .env: the two signing keys, the admin password
+#   ./build.sh                            # the images, with the host's module cache mounted
+#   podman compose up -d
+#   open http://localhost:8085/           # frontend/dist; /api/v1/* goes to the gateway
+#
+# The images are built by build.sh rather than by `up --build` because a compose build step
+# cannot mount anything, and a Go build that starts from an empty module cache fetches this
+# family's whole graph off the network. `up -d --build` still works; it is the slow way.
+#
+# Rootless podman is what this file is written for; `docker compose` reads it the same
+# way. The per-service compose files are untouched — this one is the only place that
+# knows all three services at once, which is why it lives in deploy/local and not at the
+# root (README.md, "What the root deliberately does not hold").
+#
+# Three services, and four one-shots and two databases they cannot start without:
+#
+#   gateway-postgres   the gateway's own database, `fxts`
+#   trading-postgres   trading's database, `fxts_trading`
+#   redpanda, topics   the broker, and the partition counts the contract requires
+#   trading, gateway   the two Go services
+#   readonly-role      backend/fxts_trading/scripts/readonly-role.sql, once trading has
+#                      applied its schema — the gateway's read-only role
+#                      (docs/adr/fxts_gateway/0002)
+#   provision          cmd/accountctl gives the seeded admin one trading account, so
+#                      GET /accounts is not empty on a fresh stack (docs/adr/fxts_gateway/0001)
+#   nginx              frontend/dist, and /api/v1/* forwarded to the gateway with the
+#                      prefix stripped
+#   quotes             optional, behind a profile: cmd/loadgen -quotes-only, the price feed
+#                      that makes an order open at all
+#
+# What is deliberately not here: fxts_risk. The quote producer is a profile rather than a
+# service, because trading prices a BUY from the quote cache and without one every order is
+# answered REJECTED with NO_QUOTE — login, accounts and orders still work, so a stack with
+# nothing to trade against is a useful thing to bring up. `--profile quotes` adds the feed.
+#
+# Host ports are a different family from the per-service stacks' 5432/5433/9092, so this
+# stack and `backend/fxts_trading`'s or `backend/fxts_gateway`'s own can run at the same
+# time. Only nginx answers to a browser. The gateway's API port stays unpublished: it is
+# reachable from the proxy and nothing else (docs/fxts_gateway/PRODUCTION.md, "The edge").
+name: fxts-local
+
+x-gateway-env: &gateway-env
+  # Both cmd/server and cmd/accountctl read the same environment, and both call
+  # config.RequireMQ — provisioning publishes CREATE_ACCOUNT, so it needs the broker
+  # just as the server does.
+  MQ_KIND: kafka
+  # 9093, not 9092: inside this network 127.0.0.1 is the calling container, so a
+  # container has to dial the broker's INTERNAL listener, whose advertised address is
+  # `redpanda:9093`. 9092 is the host's, for the rpk and psql commands in README.md.
+  KAFKA_BROKERS: redpanda:9093
+  JWT_KEY: ${JWT_KEY}
+  JWT_REFRESH_KEY: ${JWT_REFRESH_KEY}
+  DATABASE_URL: postgres://fxts:fxts@gateway-postgres:5432/fxts?sslmode=disable
+  # The read-only role readonly-role below creates: SELECT on the three gateway_* views
+  # and nothing else. Trading's own credentials here would give the gateway writes it
+  # must not have, and the startup view check would still pass.
+  TRADING_DATABASE_URL: postgres://fxts_gateway:${GATEWAY_READ_PASSWORD}@trading-postgres:5432/fxts_trading?sslmode=disable
+  ADMIN_USERNAME: ${ADMIN_USERNAME}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+  INSTANCE_ID: gateway-1
+  HOST: 0.0.0.0
+  PORT: "8080"
+  DEBUG_PORT: "8084"
+  LOG_LEVEL: ${LOCAL_LOG_LEVEL:-info}
+
+services:
+  # The gateway's own database. The container and volume names say which stack owns them,
+  # because the per-service stacks run the same image under the same service name.
+  gateway-postgres:
+    image: docker.io/library/postgres:17
+    container_name: fxts-local-gateway-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fxts
+      POSTGRES_PASSWORD: fxts
+      POSTGRES_DB: fxts
+    ports:
+      - "127.0.0.1:5442:5432"
+    volumes:
+      - gateway-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fxts -d fxts"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  trading-postgres:
+    image: docker.io/library/postgres:17
+    container_name: fxts-local-trading-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fxts
+      POSTGRES_PASSWORD: fxts
+      POSTGRES_DB: fxts_trading
+    ports:
+      - "127.0.0.1:5443:5432"
+    volumes:
+      - trading-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fxts -d fxts_trading"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Kafka-compatible, one node, the same shape backend/fxts_trading/compose.yaml runs —
+  # including the two listeners. The advertised PLAINTEXT address names the port the host
+  # publishes (29092, not 9092), so a host-side `rpk` against this stack is told an
+  # address it can actually reach.
+  redpanda:
+    image: docker.io/redpandadata/redpanda:latest
+    container_name: fxts-local-redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=1GB
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:9093
+      - --advertise-kafka-addr=PLAINTEXT://127.0.0.1:29092,INTERNAL://redpanda:9093
+    ports:
+      - "127.0.0.1:29092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:[[:space:]]+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot, idempotent, and the partition counts are part of the contract: a topic
+  # auto-created by a client's metadata fetch has one partition, which cannot reproduce a
+  # same-account race that spans two workers (docs/fxts_common/MESSAGES.md, "Topics").
+  topics:
+    image: docker.io/redpandadata/redpanda:latest
+    container_name: fxts-local-topics
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |-
+        rpk -X admin.hosts=redpanda:9644 cluster config set auto_create_topics_enabled false || \
+          echo "WARNING: auto topic creation is still on; a client fetch can create a 1-partition topic"
+        rpk topic create fx.orders fx.accounts fx.trades --partitions 6 --brokers redpanda:9093 || true
+        rpk topic create fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq --partitions 1 --brokers redpanda:9093 || true
+        rpk topic list --brokers redpanda:9093
+
+  trading:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile.trading
+    image: fxts-local-trading:local
+    container_name: fxts-local-trading
+    restart: unless-stopped
+    depends_on:
+      trading-postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      topics:
+        condition: service_completed_successfully
+    environment:
+      MQ_KIND: kafka
+      KAFKA_BROKERS: redpanda:9093
+      DATABASE_URL: postgres://fxts:fxts@trading-postgres:5432/fxts_trading?sslmode=disable
+      DB_MAX_CONNS: "16"
+      # Named rather than defaulted to the hostname, so the per-instance quote group is
+      # the same across restarts of this container.
+      INSTANCE_ID: trading-1
+      HOST: 0.0.0.0
+      DEBUG_PORT: "8081"
+      LOG_LEVEL: ${LOCAL_LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8091:8081"
+    healthcheck:
+      # /readyz, not /healthz: it answers 200 only once the schema is applied and the
+      # broker clients are open, which is what everything downstream waits on
+      # (docs/adr/fxts_common/0006).
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # One-shot: the gateway's and risk's read-only roles. The script is tracked and its
+  # passwords are 'replace-me'; the password here is what carries the real one, so the
+  # script is rewritten in the pipe rather than edited on disk.
+  readonly-role:
+    image: docker.io/library/postgres:17
+    container_name: fxts-local-readonly-role
+    restart: "no"
+    depends_on:
+      trading:
+        condition: service_healthy
+    environment:
+      OWNER_DSN: postgres://fxts:fxts@trading-postgres:5432/fxts_trading?sslmode=disable
+      READER_PASSWORD: ${GATEWAY_READ_PASSWORD}
+    volumes:
+      - ../../backend/fxts_trading/scripts:/sql:ro
+    entrypoint: ["sh", "-c"]
+    command:
+      - |-
+        sed "s/'replace-me'/'$${READER_PASSWORD}'/g" /sql/readonly-role.sql \
+          | psql "$${OWNER_DSN}" -v ON_ERROR_STOP=1
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile.gateway
+    # `provision` below runs this same image as its other binary.
+    image: fxts-local-gateway:local
+    container_name: fxts-local-gateway
+    restart: unless-stopped
+    depends_on:
+      gateway-postgres:
+        condition: service_healthy
+      trading:
+        condition: service_healthy
+      readonly-role:
+        condition: service_completed_successfully
+      topics:
+        condition: service_completed_successfully
+    environment:
+      <<: *gateway-env
+    ports:
+      # Only the operational port is published — /healthz, /readyz, /metrics for a
+      # browser or curl. The API on 8080 stays inside the network, behind nginx
+      # (docs/adr/fxts_gateway/0011).
+      - "127.0.0.1:8094:8084"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1:8084/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # One-shot: the seeded admin has no trading account until someone publishes
+  # CREATE_ACCOUNT, and no endpoint does that. Idempotent — accountctl attaches an
+  # account and exits; re-running it adds another account rather than failing.
+  provision:
+    image: fxts-local-gateway:local
+    container_name: fxts-local-provision
+    restart: "no"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      trading:
+        condition: service_healthy
+    environment:
+      <<: *gateway-env
+    entrypoint: ["/usr/local/bin/accountctl"]
+    command:
+      - "-username"
+      - "${ADMIN_USERNAME}"
+      - "-alias"
+      - "main"
+      - "-balance"
+      - "1000000"
+
+  # Optional, off unless asked for: `podman compose --profile quotes up -d`. Trading
+  # prices an order from the quote cache, so with no producer every order is refused
+  # NO_QUOTE — this is what puts prices on fx.quotes. It is a price feed, not a load run:
+  # cmd/loadgen -quotes-only seeds no accounts, publishes no commands, and does not
+  # subscribe to fx.trades, so the stack gains no consumer group and no stray orders.
+  quotes:
+    image: fxts-local-trading:local
+    container_name: fxts-local-quotes
+    profiles: ["quotes"]
+    restart: unless-stopped
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      topics:
+        condition: service_completed_successfully
+    environment:
+      MQ_KIND: kafka
+      KAFKA_BROKERS: redpanda:9093
+    entrypoint: ["/usr/local/bin/loadgen"]
+    # A batch every 200ms, inside trading's QUOTE_MAX_AGE of 1s, for every symbol
+    # cmd/loadgen knows: the eight currency pairs, EURUSD first. -duration 0 keeps it
+    # running until `podman compose stop quotes`.
+    command: ["-quotes-only", "-duration", "0", "-symbols", "8"]
+
+  nginx:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile.nginx
+    image: fxts-local-nginx:local
+    container_name: fxts-local-nginx
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8085:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1/index.html"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  gateway-postgres-data:
+  trading-postgres-data:

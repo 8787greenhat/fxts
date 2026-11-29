@@ -1,0 +1,16 @@
+# nginx with the built frontend baked in, for the local test stack in deploy/local.
+#
+# frontend/dist is build output, untracked: `npm run build` in frontend/ produces it, and
+# that build has to carry VITE_GATEWAY_URL=/api/v1 so the browser asks the path this proxy
+# forwards (frontend/.env holds that value in a local checkout). Refresh the image after
+# rebuilding it:
+#
+#   podman compose up -d --build nginx
+#
+#   podman build -f deploy/local/Dockerfile.nginx -t fxts-local-nginx:local .
+FROM docker.io/library/nginx:alpine
+
+COPY frontend/dist/ /usr/share/nginx/html/
+COPY deploy/local/nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 80
