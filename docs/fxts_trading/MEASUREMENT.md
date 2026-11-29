@@ -290,6 +290,24 @@ those rates — the counters above bound the service's own work at 8.46ms and 21
 at 200/s — and it says nothing reliable about a p99. That is the reason the SLO is not
 measured here.
 
+Two columns now split the part of that round trip this process can see, per command rather
+than per histogram:
+
+```sql
+SELECT avg(recv_at - created_at) / 1e6 AS queue_ms,
+       avg(commit_at - recv_at) / 1e6  AS commit_ms
+  FROM orders
+ WHERE recv_at IS NOT NULL AND commit_at IS NOT NULL;
+```
+
+`recv_at - created_at` is what a command waited before this process read it — the hop from
+producer to broker to worker. `commit_at - recv_at` is what the transaction took to become
+durable, including the flush window it waited in. Both are this process's clock
+(`docs/adr/fxts_trading/0018`), so what they leave unaccounted for is the generator's side of
+the path: the `pasta` hop above, and the publish ack. Rows with either column NULL are
+excluded by the `WHERE` rather than averaged as zero — a missing measurement is not a fast
+command.
+
 ## Why the 2 000/s rows say nothing about latency
 
 - **Inside the service** it was healthy at that rate in both sweeps: batches
@@ -368,3 +386,4 @@ Five counters tell you which limit you hit:
 | `fxts_trading_rejections_total{code=…}` | Refusals, named, one increment per answer published. This is where a quota-exhausted workload shows up, and it should move without the two counters above moving |
 | `fxts_trading_batch_size`, `fxts_trading_batch_age_seconds` | Whether you are paying `BATCH_MAX_AGE` for work that never accumulated: small batches with high lag means workers are starved, not slow |
 | `fxts_trading_tx_duration_seconds` | Database work per transaction, which is what more instances do not reduce |
+| `fxts_trading_commit_stamps_failed_total` | Rows whose `commit_at` never landed, so `commit_at IS NULL` where a command did commit. Not a limit and not a money problem — those commands are durable and answered — but it is what tells a slow-commit query built on `orders.commit_at - recv_at` that it is reading a hole (`docs/adr/fxts_trading/0018`) |

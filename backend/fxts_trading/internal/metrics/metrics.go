@@ -96,6 +96,14 @@ var (
 		Name: name("db_acquire_waits_total"),
 		Help: "Pool acquisitions that had to wait for a connection.",
 	})
+	// CommitStampFailures counts commit_at stamps that never landed. The rows they
+	// stamped are durable and answered either way, so this is a measurement gap
+	// rather than a money problem: it reads as commit_at IS NULL in orders and
+	// closes, and any growth here means the stamps are being lost (docs/adr/fxts_trading/0018).
+	CommitStampFailures = promauto.With(Registry).NewCounter(prometheus.CounterOpts{
+		Name: name("commit_stamps_failed_total"),
+		Help: "Rows whose post-commit commit_at stamp did not reach Postgres.",
+	})
 	// CommandLatency is the end-to-end age of a command: broker publish time to
 	// the moment its status event was produced. It is the number the SLO is
 	// written against, and it includes queue lag, which no in-process timing can

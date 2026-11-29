@@ -228,7 +228,15 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *wire.Event, *wire.Rejec
 		return model.Item{}, nil, &r
 	}
 
-	item := model.Item{Command: cmd, Kind: model.KindForCommand(cmd.CommandType), Published: published}
+	// RecvAt is this instant: prepare runs synchronously inside Handle, so `now` is
+	// the moment the broker handed us this message, which is what a row's recv_at is
+	// meant to record.
+	item := model.Item{
+		Command:   cmd,
+		Kind:      model.KindForCommand(cmd.CommandType),
+		Published: published,
+		RecvAt:    now,
+	}
 
 	if err := cmd.CheckAge(e.CmdMaxAge, e.CmdMaxSkew, now); err != nil {
 		// The payload may be unreadable, so the event may not know the account.

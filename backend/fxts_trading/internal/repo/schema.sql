@@ -10,6 +10,11 @@
 -- timestamptz round trip would normalize them. The gateway uses timestamptz for
 -- its own tables, which is a deliberate divergence, recorded in docs/fxts_trading/DATABASE.md.
 --
+-- recv_at and commit_at are process-clock readings, like updated_at rather than like
+-- created_at: what they measure is what the envelope cannot — how long a command
+-- waited, and when its write became durable. They stay bigint for the reason above, so
+-- they are comparable with the envelope's timestamp on the same row.
+--
 -- Money is numeric(38,10): exact decimal, 10 fixed decimals, no float anywhere.
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -49,12 +54,26 @@ CREATE TABLE IF NOT EXISTS orders (
     -- Envelope timestamp of the PLACE_ORDER that created this row, so replayed
     -- commands carry the original time rather than the time we happened to apply.
     created_at  bigint NOT NULL,
-    updated_at  bigint NOT NULL
+    updated_at  bigint NOT NULL,
+    -- The two times this service measures a command by, on the row it wrote: when we
+    -- read the message off the broker, and when the transaction that wrote this row
+    -- committed. Both nullable, because a row written before these columns existed —
+    -- or committed and then crashed before its stamp arrived — has no honest value.
+    -- commit_at cannot be written by the transaction it records, so it lands in a
+    -- second statement after the commit (docs/adr/fxts_trading/0018).
+    recv_at     bigint,
+    commit_at   bigint
 );
 
 -- The deletion guard ("does this account still have open orders?") and the
 -- operator view of one account's open positions both hit this.
 CREATE INDEX IF NOT EXISTS orders_account_status ON orders (account_id, status);
+
+-- Brings a database created before recv_at and commit_at up to the table above. A
+-- nullable column is added without rewriting rows, so rows written before these
+-- columns existed stay empty rather than acquiring a timestamp nobody observed.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS recv_at   bigint;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS commit_at bigint;
 
 CREATE TABLE IF NOT EXISTS closes (
     close_id       uuid PRIMARY KEY,
@@ -72,10 +91,17 @@ CREATE TABLE IF NOT EXISTS closes (
     balance_change numeric(38, 10) NOT NULL,
     source         text NOT NULL
         CHECK (source IN ('USER', 'GATEWAY_USER', 'GATEWAY_ADMIN', 'ACCOUNTCTL', 'RISK_ENGINE')),
-    created_at     bigint NOT NULL
+    created_at     bigint NOT NULL,
+    -- The same pair orders carries: when we read the close command, and when the
+    -- transaction that credited this close committed.
+    recv_at        bigint,
+    commit_at      bigint
 );
 
 CREATE INDEX IF NOT EXISTS closes_account_id ON closes (account_id);
+
+ALTER TABLE closes ADD COLUMN IF NOT EXISTS recv_at   bigint;
+ALTER TABLE closes ADD COLUMN IF NOT EXISTS commit_at bigint;
 
 -- Brings a database created before the GATEWAY_* vocabulary up to the CHECK
 -- above. An inline CHECK gets the name <table>_<column>_check, which is what

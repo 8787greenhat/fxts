@@ -61,6 +61,13 @@ type Item struct {
 	// in-process timer cannot show you that.
 	Published time.Time
 
+	// RecvAt is when this process read the message off the broker — the other end of
+	// that queue time, and what a row's recv_at records. It is not the envelope's
+	// timestamp and not the commit: the three answer different questions, so they are
+	// kept apart (docs/adr/fxts_trading/0018). Zero means "nobody observed it", which
+	// writes NULL rather than a fabricated instant.
+	RecvAt time.Time
+
 	// PLACE_ORDER
 	OrderID uuid.UUID
 	Symbol  string

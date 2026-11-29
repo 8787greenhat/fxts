@@ -522,6 +522,16 @@ require a new login.
 `timestamptz` in the gateway's own rows, `time.Time` in Go, and RFC 3339 at the API edge for
 all three — HTTP responses and both streams alike.
 
+**Receive time** (`fxts_trading`) — `recv_at`: the instant this process read the command off
+the broker. Not the envelope's timestamp, which is the producer's clock, and not the commit;
+`recv_at - created_at` is the queue wait. On `orders` and `closes` only, and NULL when nobody
+observed one (`docs/adr/fxts_trading/0018`). _Avoid_: arrival time, received at.
+
+**Commit time** (`fxts_trading`) — `commit_at`: the instant the transaction that created the
+row returned from `COMMIT`, written by a second statement because no transaction can stamp
+its own commit. `NULL` means the stamp never arrived, not that the row is not durable.
+_Avoid_: durable at, persisted time.
+
 **Status at the edge** — lowercase at the gateway: `active`, `deleted`, `open`, `closed`,
 `pending`, `ok`, `rejected`, `failed`. Trading stores the first five uppercase and the last
 three as `OK`/`REJECTED`/`FAILED`, and the translation happens at the seam rather than in a

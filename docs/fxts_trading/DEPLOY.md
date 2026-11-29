@@ -746,6 +746,7 @@ design — it deletes every topic, truncates the trading tables and kills any ru
 | `fxts_trading_db_acquire_waits_total` | Pool starvation: raise `DB_MAX_CONNS` with `max_connections`, or run fewer instances. |
 | `fxts_trading_queue_depth`, broker lag | The gauge is a partition worker's in-memory queue, by topic; when it fills, the worker stops taking work, the consumer stops polling that partition, and lag grows instead of memory. Lag with small batches means workers are starved; lag with full batches means they are behind. |
 | `fxts_trading_command_latency_seconds` | Publish to `fx.trades`, for the commands that were answered `OK` — refusals are not timed, which is what makes this the clean latency signal. It is what the SLO is written against (p99 ≤ 50ms at 2 000 cmd/s) and the only latency number that includes queue time. |
+| `fxts_trading_commit_stamps_failed_total` | Rows whose `commit_at` never landed. The commands they came from are durable and answered, so this is a measurement gap, not a money problem: it is what makes `orders.commit_at IS NULL` mean "the stamp was lost" rather than "the row is old". Growth means the post-commit stamp is failing — check Postgres availability and `TX_TIMEOUT` (`docs/adr/fxts_trading/0018`). |
 | `fxts_trading_batch_age_seconds` near `BATCH_MAX_AGE` with tiny batches | The flush window is paying latency for work that never accumulated; lower `BATCH_MAX_MSGS` or accept a shorter `BATCH_MAX_AGE`. |
 
 ## What deployment cannot fix

@@ -408,6 +408,31 @@ func TestFlushSplitsPlacesThenClosesThenAccounts(t *testing.T) {
 		"a BUY opens at the ask")
 }
 
+// The engine is the only place that knows when a message was read, so it is the only
+// place that can put that instant on an Item: the applier writes it as the row's
+// recv_at, which is a different reading from the envelope's timestamp and from the
+// commit, and the three stay separate all the way to Postgres.
+func TestAnItemCarriesTheInstantTheEngineReadIt(t *testing.T) {
+	h := newHarness(t, nil)
+	accountID, orderID := uuid.NewV7(), uuid.NewV7()
+
+	msg := orderMsg(accountID, orderID, "EURUSD", "BUY", 10)
+	require.NoError(t, h.engine.Handle(context.Background(), broker.Job{
+		Topic:  "fx.orders",
+		Msgs:   []broker.Message{msg},
+		Commit: func() error { return nil },
+	}))
+	h.awaitEvents(1)
+
+	it := h.applier.snapshot()[0].items[0]
+	require.False(t, it.RecvAt.IsZero(), "the receive instant reaches the applier, so a row can record it")
+	require.GreaterOrEqual(t, it.RecvAt.UnixNano(), msg.PublishTime.UnixNano(),
+		"a command is read after it was produced")
+	require.LessOrEqual(t, it.RecvAt.UnixNano(), time.Now().UnixNano())
+	require.NotEqual(t, int64(it.Command.Timestamp), it.RecvAt.UnixNano(),
+		"the envelope's timestamp is the producer's clock; recv_at is this process's")
+}
+
 // acks counts acknowledgements. A Commit callback runs on the engine's goroutine,
 // so the count is shared across goroutines by design, not by accident.
 type acks struct{ n atomic.Int64 }

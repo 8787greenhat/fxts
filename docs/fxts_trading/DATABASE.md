@@ -71,9 +71,16 @@ UUIDv7 and the idempotency key.
 | `margin` | `numeric(38,10)` | Collateral locked at open: `price × amount / 10`. |
 | `status` | `text` | `OPEN` or `CLOSED`. This is the close-once guard. |
 | `created_at`, `updated_at` | `bigint` | Envelope timestamp of the `PLACE_ORDER` that created the row. |
+| `recv_at` | `bigint` nullable | When this process read the `PLACE_ORDER` off the broker. |
+| `commit_at` | `bigint` nullable | When the transaction that inserted this row committed. |
 
 `margin` is stored so a close releases exactly what was taken instead of recomputing
 it from a price that has moved since.
+
+`recv_at` and `commit_at` are the two ends of the delay this service owns. They are
+this process's clock, unlike the other two columns, which is why they exist at all:
+the envelope timestamp cannot tell you how long a command waited, and it cannot tell
+you when its write became durable.
 
 ### `closes`
 
@@ -91,6 +98,55 @@ key; `order_id` is unique, which is the second close-once guard.
 | `balance_change` | `numeric(38,10)` | Realized PnL, and the only thing this close moved in balance. The margin is not in it — the margin went back to quota. |
 | `source` | `text` | Who asked for the close: `GATEWAY_USER`, `GATEWAY_ADMIN`, `RISK_ENGINE`, `ACCOUNTCTL`, or the retired `USER` (ADR-0011). |
 | `created_at` | `bigint` | Envelope timestamp of the close command. |
+| `recv_at` | `bigint` nullable | When this process read the close command off the broker. |
+| `commit_at` | `bigint` nullable | When the transaction that credited this close committed. |
+
+### The two timing columns
+
+`recv_at` and `commit_at` sit on `orders` and `closes`, the two tables a command
+creates a row in. They answer, per row, the two questions the envelope cannot: how
+long the command waited to reach us, and when its write became durable.
+
+| Reading | Column | Whose clock |
+|---|---|---|
+| The producer sent it | `created_at` | The producer's, from the command envelope. |
+| We read it | `recv_at` | This process's, at the moment the broker handed over the message. |
+| It became durable | `commit_at` | This process's, at the moment `COMMIT` returned. |
+
+`commit_at - recv_at` is what one transaction took from read to durable — queue wait
+excluded, since that is `recv_at - created_at`. Neither column is an event field and
+neither is a metric: they are per-row history, so an operator can ask which commands
+sat, and which became durable slowly, for a specific account.
+
+Three rules make them readable rather than merely present.
+
+**A stamp belongs to the row its command created.** A close also flips its order to
+`CLOSED`, and that update does not restamp the order: the order's pair says when the
+order arrived and became durable, the close's pair says when the close did. The pair
+therefore reads with `created_at`, never with `updated_at`.
+
+**A command that wrote nothing writes no timing.** A replayed `PLACE_ORDER` or a
+replayed `CLOSE_ORDER` echoes the stored row, so the original pair stays: overwriting
+it would report a receive time for a command that created nothing and a commit for a
+transaction that changed nothing. Redelivery is routine (`ADR-0001`), and a row that
+repeated the pair on every redelivery would say the same command arrived twice.
+
+**`commit_at` is written after the commit, by a second statement.** No transaction can
+stamp the commit it is about to make, so the instant is taken once `COMMIT` has
+returned and applied by one batched `UPDATE` — one statement for the rows that
+transaction wrote (`internal/repo/timing.go`).
+That write is a measurement, not money: it runs on its own short deadline so a
+cancelled flush still records a commit that happened, and its failure is logged and
+counted as `fxts_trading_commit_stamps_failed_total` rather than turning a committed
+command into a failed one. `NULL` therefore means *this row's stamp never arrived* — a
+crash between the two statements, or a stamp the database refused — and not that the
+row is not durable. `recv_at` has no such window: the engine knows it before the
+transaction starts, so it is written inside the transaction, next to the money.
+
+Both columns are nullable for the same reason: a database that already holds rows
+written before they existed gets them through `ALTER TABLE ... ADD COLUMN IF NOT
+EXISTS`, and those rows have no observed value to fill in. Writing the current time
+into them would invent readings nobody took (ADR-0018).
 
 ## What other services read
 
@@ -117,6 +173,10 @@ gateway_closes     close_id, order_id, account_id, symbol, amount, close_quote,
   filters by `account_id`; a copy of the owner here would be a second source of truth
   for a fact trading does not decide. The risk engine names no owner either
   (`docs/adr/fxts_risk/0002`).
+- **No timing in any of them.** `recv_at` and `commit_at` stay out of the views: they
+  measure how this service ran, which is not a fact either reader acts on, and putting
+  them in the projection would make a published contract carry a number that is
+  sometimes NULL for reasons the reader cannot interpret.
 - **No translation.** Timestamps stay bigint nanoseconds and statuses stay `OPEN` /
   `CLOSED` / `ACTIVE` / `DELETED`. The gateway renders RFC3339 and lowercase at its own
   edge, so the view stays a column projection and cannot drift from the table.
@@ -249,7 +309,14 @@ hit, and `fxts_trading_db_connections` shows what the pool is holding.
   pretend to (ADR-0009).
 - **No ledger or dedupe table.** Idempotency comes from the natural keys of the rows a
   command writes (ADR-0001), so there is no extra write on the hot path and nothing to
-  compact.
+  compact. Command timing rides on the rows themselves (`recv_at`, `commit_at`) rather
+  than a `command_timing` table, because a command that wrote nothing has no timing to
+  report and a separate table would have to be kept in step with rows that already
+  describe themselves.
+- **No timing on `accounts`.** An account row is state several commands move, so a
+  single pair of stamps on it would only ever describe the last one — which is what
+  `updated_at` already says. `UPDATE_BALANCE` and `DELETE_ACCOUNT` are timed by the
+  metrics, not by a row.
 - **No events table.** `fx.trades` is the notification; the rows are the record. A
   consumer that lost an event reconstructs the outcome from `orders` and `closes`
   using the ids its commands supplied (ADR-0008).

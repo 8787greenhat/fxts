@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
 	"fxts_trading/internal/exec"
+	"fxts_trading/internal/metrics"
 	"fxts_trading/internal/model"
 )
 
@@ -105,6 +107,7 @@ func placeItem(account uuid.UUID, order uuid.UUID, symbol, side string, amount i
 		Amount:  amount,
 		Price:   p,
 		Margin:  payload.Margin(p),
+		RecvAt:  time.Now(),
 	}
 }
 
@@ -115,7 +118,22 @@ func closeItem(account, order, closeID uuid.UUID, source string) model.Item {
 		Account: account,
 		OrderID: order,
 		CloseID: closeID,
+		RecvAt:  time.Now(),
 	}
+}
+
+// readAt is the instant the engine read the message, which is what a row's recv_at
+// holds. A test that asserts recv_at sets it rather than trusting the helper's clock.
+func readAt(it model.Item, at time.Time) model.Item {
+	it.RecvAt = at
+	return it
+}
+
+// unread is a command nobody timed: its row must carry no recv_at rather than an
+// instant that was never measured.
+func unread(it model.Item) model.Item {
+	it.RecvAt = time.Time{}
+	return it
 }
 
 // fixedQuote prices every symbol at the same pair, stamped now: these tests are
@@ -176,6 +194,34 @@ func assertQuotaInvariant(t *testing.T, d *DB, account uuid.UUID) {
 	s := d.snapshot(t, account)
 	require.True(t, s.Quota.Equal(s.Balance.Sub(d.marginHeld(t, account))),
 		"account %s: quota %s, balance %s, margin held %s", account, s.Quota, s.Balance, d.marginHeld(t, account))
+}
+
+// The measurement pair a command's row carries: when this process read the message,
+// and when the transaction that wrote the row committed. Both are nullable, so a NULL
+// is a value these report rather than a zero.
+func orderTimes(t *testing.T, db *DB, order uuid.UUID) (recv, commit *int64) {
+	t.Helper()
+	var r, c pgtype.Int8
+	require.NoError(t, db.pool.QueryRow(context.Background(),
+		`SELECT recv_at, commit_at FROM orders WHERE order_id = $1`, pguuid.To(order)).
+		Scan(&r, &c))
+	return int8Value(r), int8Value(c)
+}
+
+func closeTimes(t *testing.T, db *DB, closeID uuid.UUID) (recv, commit *int64) {
+	t.Helper()
+	var r, c pgtype.Int8
+	require.NoError(t, db.pool.QueryRow(context.Background(),
+		`SELECT recv_at, commit_at FROM closes WHERE close_id = $1`, pguuid.To(closeID)).
+		Scan(&r, &c))
+	return int8Value(r), int8Value(c)
+}
+
+func int8Value(v pgtype.Int8) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Int64
 }
 
 func TestOpenAppliesTheSchemaIdempotently(t *testing.T) {
@@ -1021,5 +1067,222 @@ func TestGatewayRoleSeesViewsAndNothingElse(t *testing.T) {
 		_, err = conn.Exec(ctx, "DELETE FROM "+table)
 		require.Error(t, err, "%s must not be writable by the gateway", table)
 		require.Contains(t, err.Error(), "permission denied", table)
+	}
+}
+
+// --- recv_at and commit_at -----------------------------------------------------
+
+// The timing pair's two ends: recv_at is the instant this process read the message,
+// commit_at the instant the transaction that wrote the row committed. They pair with
+// created_at, which is the envelope's timestamp, so one row answers three questions —
+// when the producer sent it, when we read it, and when it became durable.
+func TestAPlacedOrderCarriesWhenItWasReadAndWhenItCommitted(t *testing.T) {
+	db := testDB(t)
+	account, order, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+
+	read := time.Now()
+	start := time.Now()
+	out, err := db.ApplyPlace(context.Background(), []model.Item{
+		readAt(placeItem(account, order, "BTCUSD", "BUY", 1, "100"), read),
+	})
+	end := time.Now()
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, out[0].Status)
+
+	recv, commit := orderTimes(t, db, order)
+	require.NotNil(t, recv)
+	require.NotNil(t, commit)
+	require.Equal(t, read.UnixNano(), *recv, "recv_at is the receive instant, not a clock read in the writer")
+
+	require.GreaterOrEqual(t, *commit, start.UnixNano(), "commit_at is taken during this call")
+	require.LessOrEqual(t, *commit, end.UnixNano(), "commit_at is taken during this call")
+	require.GreaterOrEqual(t, *commit, *recv, "a row is committed after it is read")
+
+	var updated int64
+	require.NoError(t, db.pool.QueryRow(context.Background(),
+		`SELECT updated_at FROM orders WHERE order_id = $1`, pguuid.To(order)).Scan(&updated))
+	require.GreaterOrEqual(t, *commit, updated,
+		"the stamp is taken after the commit returned, so it cannot precede the row's own write time")
+}
+
+func TestACloseCarriesItsOwnTimingPair(t *testing.T) {
+	db := testDB(t)
+	account, order, closeID, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+	_, err = db.ApplyPlace(context.Background(), []model.Item{placeItem(account, order, "BTCUSD", "BUY", 1, "100")})
+	require.NoError(t, err)
+
+	read := time.Now()
+	out, err := db.ApplyClose(context.Background(), []model.Item{
+		readAt(closeItem(account, order, closeID, wire.SourceUser), read),
+	}, fixedQuote("120", "110"))
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, out[0].Status)
+
+	recv, commit := closeTimes(t, db, closeID)
+	require.NotNil(t, recv)
+	require.NotNil(t, commit)
+	require.Equal(t, read.UnixNano(), *recv)
+	require.GreaterOrEqual(t, *commit, *recv)
+
+	// A stamp belongs to the row its command created. This transaction also flipped
+	// the order to CLOSED, and that update does not restamp the order: the order's
+	// pair says when the order arrived and became durable, the close's says when the
+	// close did.
+	orderRecv, orderCommit := orderTimes(t, db, order)
+	require.NotNil(t, orderRecv)
+	require.NotNil(t, orderCommit)
+	require.LessOrEqual(t, *orderCommit, *recv, "the order was durable before the close was read")
+}
+
+// A command whose row already exists wrote nothing, so it earned nothing: the timing
+// on the row stays the timing of the command that actually wrote it.
+func TestAReplayedCommandLeavesTheOriginalTimingOnTheRow(t *testing.T) {
+	db := testDB(t)
+	account, order, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+
+	out, err := db.ApplyPlace(context.Background(), []model.Item{
+		readAt(placeItem(account, order, "BTCUSD", "BUY", 1, "100"), time.Now())})
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, out[0].Status)
+
+	wantRecv, wantCommit := orderTimes(t, db, order)
+	require.NotNil(t, wantRecv)
+	require.NotNil(t, wantCommit)
+
+	// The same command redelivered: echoed by the batch, then named by ApplyOne.
+	_, err = db.ApplyPlace(context.Background(), []model.Item{
+		readAt(placeItem(account, order, "BTCUSD", "BUY", 1, "100"), time.Now())})
+	require.NoError(t, err)
+
+	one, err := db.ApplyOne(context.Background(),
+		readAt(placeItem(account, order, "BTCUSD", "BUY", 1, "100"), time.Now()), fixedQuote("120", "110"))
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, one.Status)
+
+	recv, commit := orderTimes(t, db, order)
+	require.Equal(t, *wantRecv, *recv, "a replay wrote no row, so it reports no new receive time")
+	require.Equal(t, *wantCommit, *commit, "a replay committed no write, so it reports no new commit")
+}
+
+func TestAReplayedCloseLeavesTheOriginalTimingOnTheRow(t *testing.T) {
+	db := testDB(t)
+	account, order, closeID, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+	_, err = db.ApplyPlace(context.Background(), []model.Item{placeItem(account, order, "BTCUSD", "BUY", 1, "100")})
+	require.NoError(t, err)
+
+	_, err = db.ApplyClose(context.Background(), []model.Item{
+		readAt(closeItem(account, order, closeID, wire.SourceUser), time.Now()),
+	}, fixedQuote("120", "110"))
+	require.NoError(t, err)
+
+	wantRecv, wantCommit := closeTimes(t, db, closeID)
+	require.NotNil(t, wantRecv)
+	require.NotNil(t, wantCommit)
+
+	_, err = db.ApplyClose(context.Background(), []model.Item{
+		readAt(closeItem(account, order, closeID, wire.SourceUser), time.Now()),
+	}, fixedQuote("120", "110"))
+	require.NoError(t, err)
+
+	recv, commit := closeTimes(t, db, closeID)
+	require.Equal(t, *wantRecv, *recv)
+	require.Equal(t, *wantCommit, *commit)
+}
+
+// A zero receive time is not a clock reading, so it must not become a timestamp: the
+// difference between a missing measurement and a wrong one is the whole reason both
+// columns are nullable.
+func TestACommandWithNoReceiveTimeWritesNoRecvAt(t *testing.T) {
+	db := testDB(t)
+	account, order, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+
+	out, err := db.ApplyPlace(context.Background(),
+		[]model.Item{unread(placeItem(account, order, "BTCUSD", "BUY", 1, "100"))})
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, out[0].Status)
+
+	recv, commit := orderTimes(t, db, order)
+	require.Nil(t, recv, "an unobserved receive time is NULL, not the Unix epoch and not a clock read")
+	require.NotNil(t, commit, "the commit really happened, so it is still recorded")
+}
+
+// The stamp runs after the commit, so it cannot ride the caller's deadline: a commit
+// that succeeded is recorded even once the flush that made it has been cancelled,
+// because the row is durable and leaving its commit_at empty would misreport a write
+// that happened. A stamp for a row that does not exist is a no-op, not a lost stamp.
+func TestTheCommitStampOutlivesTheFlushThatEarnedIt(t *testing.T) {
+	db := testDB(t)
+	account, missing, order, user := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	_, err := db.ApplyAccount(context.Background(), []model.Item{createItem(account, user, "1000")})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	db.stampCommitted(ctx, stampRows(commitAtOrders, []uuid.UUID{missing}))
+	require.Zero(t, testutil.ToFloat64(metrics.CommitStampFailures),
+		"a stamp on a cancelled flush still runs, on its own window, so nothing is lost")
+
+	out, err := db.ApplyPlace(context.Background(), []model.Item{placeItem(account, order, "BTCUSD", "BUY", 1, "100")})
+	require.NoError(t, err)
+	require.Equal(t, wire.StatusOK, out[0].Status)
+
+	_, before := orderTimes(t, db, order)
+	require.NotNil(t, before)
+
+	stamped, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	db.stampCommitted(stamped, stampRows(commitAtOrders, []uuid.UUID{order}))
+
+	_, after := orderTimes(t, db, order)
+	require.NotNil(t, after)
+	require.Greater(t, *after, *before,
+		"the stamp used its own window rather than the cancelled flush's, so a real commit is still recorded")
+}
+
+// What the columns are, and what deliberately is not there: accounts holds state
+// several commands move, so a single pair of stamps on it would describe whichever
+// command happened last — which is what updated_at already says.
+func TestTheTimingColumnsExistOnOrdersAndClosesOnly(t *testing.T) {
+	db := testDB(t)
+
+	ctx := context.Background()
+	for _, table := range []string{"orders", "closes"} {
+		for _, column := range []string{"recv_at", "commit_at"} {
+			var nullable string
+			require.NoError(t, db.pool.QueryRow(ctx, `
+				SELECT is_nullable FROM information_schema.columns
+				 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+				table, column).Scan(&nullable), "%s.%s must exist", table, column)
+			require.Equal(t, "YES", nullable,
+				"%s.%s is nullable: a row written before these columns existed, or committed and then crashed before its stamp, has no honest value", table, column)
+		}
+	}
+
+	for _, column := range []string{"recv_at", "commit_at"} {
+		var n int
+		require.NoError(t, db.pool.QueryRow(ctx, `
+			SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema = 'public' AND table_name = 'accounts' AND column_name = $1`,
+			column).Scan(&n))
+		require.Zero(t, n, "accounts carries no %s: an account row outlives the command that touched it last", column)
+	}
+}
+
+// The views are the read contract fxts_gateway and fxts_risk are built against, and
+// they list their columns deliberately. A new table column must not leak into them.
+func TestTheTimingColumnsAreNotPartOfTheReadContract(t *testing.T) {
+	db := testDB(t)
+	for view, want := range gatewayColumns {
+		require.Equal(t, want, viewColumns(t, db, view), view)
 	}
 }

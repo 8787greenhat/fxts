@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,60 +29,71 @@ func (d *DB) ApplyOne(ctx context.Context, it model.Item, at model.QuoteAt) (mod
 	inner := d.accountOne
 	switch it.Kind {
 	case model.KindPlace:
-		inner = func(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
+		inner = func(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, stamp, error) {
 			return d.placeOne(ctx, tx, it)
 		}
 	case model.KindClose:
-		inner = func(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
+		inner = func(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, stamp, error) {
 			return d.closeOne(ctx, tx, it, at)
 		}
 	}
-	return d.oneTx(ctx, func(ctx context.Context, tx pgx.Tx) (model.Outcome, error) {
-		return inner(ctx, tx, it)
+
+	var st stamp
+	outcome, err := d.oneTx(ctx, func(ctx context.Context, tx pgx.Tx) (model.Outcome, error) {
+		var o model.Outcome
+		var err error
+		o, st, err = inner(ctx, tx, it)
+		return o, err
 	})
+	if err != nil || outcome.Status != wire.StatusOK {
+		return outcome, err
+	}
+	d.stampCommitted(ctx, st)
+	return outcome, nil
 }
 
 // placeOne locks the account row first, so the quota it reads is the quota it
 // writes: once the lock is held no conditional guard is needed, and a refusal comes
 // back as a fact rather than as a missing row.
-func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
+func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, stamp, error) {
 	var status string
 	var balance, quota pgtype.Numeric
 	err := tx.QueryRow(ctx, `
 		SELECT status, balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`,
 		pguuid.To(it.Account)).Scan(&status, &balance, &quota)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), noStamp, nil
 	}
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if status != "ACTIVE" {
-		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
+		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), noStamp, nil
 	}
 
 	q, err := fromNumeric(quota)
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if q.LessThan(it.Margin) {
 		return rejected(it, wire.Rejectf(wire.CodeInsufficientQuota,
-			"quota %s below margin %s", q, it.Margin)), nil
+			"quota %s below margin %s", q, it.Margin)), noStamp, nil
 	}
 
 	at := int64(it.Command.Timestamp)
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO orders (order_id, account_id, symbol, side, amount,
-			order_quote, margin, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, $8)
+			order_quote, margin, status, created_at, updated_at, recv_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8, $8, $9)
 		ON CONFLICT (order_id) DO NOTHING`,
 		pguuid.To(it.OrderID), pguuid.To(it.Account), it.Symbol, it.Side, it.Amount,
-		toNumeric(it.Price), toNumeric(it.Margin), at)
+		toNumeric(it.Price), toNumeric(it.Margin), at, recvNano(it.RecvAt))
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if tag.RowsAffected() == 0 {
-		return echoOrder(ctx, tx, it)
+		o, err := echoOrder(ctx, tx, it)
+		return o, noStamp, err
 	}
 
 	var afterBalance, afterQuota pgtype.Numeric
@@ -90,12 +102,13 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 		 WHERE account_id = $3 RETURNING balance, quota`,
 		toNumeric(it.Margin), time.Now().UnixNano(), pguuid.To(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if _, err := moneyPairFrom(afterBalance, afterQuota); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
-	return model.OK(it, placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)), nil
+	return model.OK(it, placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)),
+		stampRows(commitAtOrders, []uuid.UUID{it.OrderID}), nil
 }
 
 // echoOrder answers a redelivered PLACE_ORDER. The row already exists, so the
@@ -140,17 +153,17 @@ func echoOrder(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 //
 // A close credits a DELETED account too: the margin was already taken, so refusing
 // the credit would destroy value. Hence no status guard on the account.
-func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.QuoteAt) (model.Outcome, error) {
+func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.QuoteAt) (model.Outcome, stamp, error) {
 	var balance, quota pgtype.Numeric
 	err := tx.QueryRow(ctx, `
 		SELECT balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`, pguuid.To(it.Account)).
 		Scan(&balance, &quota)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound,
-			"account %s does not exist", it.Account)), nil
+			"account %s does not exist", it.Account)), noStamp, nil
 	}
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 
 	var rawAccount pgtype.UUID
@@ -163,48 +176,49 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		Scan(&rawAccount, &symbol, &side, &amount, &margin, &openQuote, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
-			"order %s does not exist", it.OrderID)), nil
+			"order %s does not exist", it.OrderID)), noStamp, nil
 	}
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 
 	accountID := pguuid.MustFrom(rawAccount)
 	if accountID != it.Account {
 		return rejected(it, wire.Rejectf(wire.CodeOrderConflict,
-			"order %s belongs to account %s, not %s", it.OrderID, accountID, it.Account)), nil
+			"order %s belongs to account %s, not %s", it.OrderID, accountID, it.Account)), noStamp, nil
 	}
 
 	r := orderRow{AccountID: accountID, Symbol: symbol, Side: side, Amount: amount}
 	if r.Margin, err = fromNumeric(margin); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if r.Quote, err = fromNumeric(openQuote); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	// The row, not the payload, decides the arithmetic from here on.
 	it.Symbol, it.Side, it.Amount, it.Margin = symbol, side, amount, r.Margin
 
 	if status != "OPEN" {
-		return echoClose(ctx, tx, it)
+		o, err := echoClose(ctx, tx, it)
+		return o, noStamp, err
 	}
 
 	now := time.Now()
 	quote, err := at(symbol, now)
 	if err != nil {
-		return rejected(it, rejectFromErr(err)), nil
+		return rejected(it, rejectFromErr(err)), noStamp, nil
 	}
 	it.CloseQuote = closePrice(side, quote)
 	it.BalanceChange = realizedPnl(r, it.CloseQuote)
 
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO closes (close_id, order_id, account_id, symbol, amount,
-			close_quote, balance_change, source, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			close_quote, balance_change, source, created_at, recv_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (close_id) DO NOTHING`,
 		pguuid.To(it.CloseID), pguuid.To(it.OrderID), pguuid.To(it.Account), symbol, amount,
 		toNumeric(it.CloseQuote), toNumeric(it.BalanceChange),
-		it.Command.Source, int64(it.Command.Timestamp))
+		it.Command.Source, int64(it.Command.Timestamp), recvNano(it.RecvAt))
 	if err != nil {
 		// The other unique index, on order_id, can fire here: a different close_id
 		// closing an order that is already closed. That is a business answer, not
@@ -212,19 +226,20 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return rejected(it, wire.Rejectf(wire.CodeOrderNotOpen,
-				"order %s was closed by a different close_id", it.OrderID)), nil
+				"order %s was closed by a different close_id", it.OrderID)), noStamp, nil
 		}
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	if tag.RowsAffected() == 0 {
-		return echoClose(ctx, tx, it)
+		o, err := echoClose(ctx, tx, it)
+		return o, noStamp, err
 	}
 
 	// The order row is locked, so this cannot fail to find it.
 	if _, err := tx.Exec(ctx, `
 		UPDATE orders SET status = 'CLOSED', updated_at = $2 WHERE order_id = $1`,
 		pguuid.To(it.OrderID), now.UnixNano()); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 
 	// Balance takes the PnL; quota takes the PnL plus the released margin. See the
@@ -237,14 +252,15 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 		toNumeric(it.BalanceChange.Add(it.Margin)),
 		now.UnixNano(), pguuid.To(it.Account)).
 		Scan(&afterBalance, &afterQuota); err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	post, err := moneyPairFrom(afterBalance, afterQuota)
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
 	return model.OK(it, closeData(it.CloseID, it.OrderID, it.Symbol,
-		it.CloseQuote, it.BalanceChange, it.Margin, &post)), nil
+			it.CloseQuote, it.BalanceChange, it.Margin, &post)),
+		stampRows(commitAtCloses, []uuid.UUID{it.CloseID}), nil
 }
 
 // echoClose is the replay answer for a close: the order is already CLOSED, so the
@@ -286,7 +302,10 @@ func echoClose(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 // accountOne runs CREATE_ACCOUNT, UPDATE_BALANCE or DELETE_ACCOUNT as a single
 // conditional statement, each with its guard inside it so PostgreSQL re-checks the
 // guard after it takes the row lock.
-func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
+//
+// It earns no stamp: an account row is state that several commands move, not a row
+// one command created, so there is nothing here that a commit_at could describe.
+func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, stamp, error) {
 	now := time.Now().UnixNano()
 	var balance, quota pgtype.Numeric
 	var duplicate bool
@@ -307,12 +326,12 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			toNumeric(it.Balance), int64(it.Command.Timestamp)).
 			Scan(&rawUser, &balance, &quota, &createdAt)
 		if err != nil {
-			return model.Outcome{}, err
+			return model.Outcome{}, noStamp, err
 		}
 		userID := pguuid.MustFrom(rawUser)
 		if userID != it.UserID {
 			return rejected(it, wire.Rejectf(wire.CodeValidation,
-				"account %s already belongs to user %s", it.Account, userID)), nil
+				"account %s already belongs to user %s", it.Account, userID)), noStamp, nil
 		}
 		duplicate = createdAt != int64(it.Command.Timestamp)
 
@@ -322,10 +341,11 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			 WHERE account_id = $3 AND status = 'ACTIVE' RETURNING balance, quota`,
 			toNumeric(it.Delta), now, pguuid.To(it.Account)).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return d.diagnoseMissing(ctx, tx, it)
+			o, err := d.diagnoseMissing(ctx, tx, it)
+			return o, noStamp, err
 		}
 		if err != nil {
-			return model.Outcome{}, err
+			return model.Outcome{}, noStamp, err
 		}
 
 	case model.KindDelete:
@@ -341,18 +361,19 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			 RETURNING balance, quota`,
 			pguuid.To(it.Account), now).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return d.diagnoseDelete(ctx, tx, it)
+			o, err := d.diagnoseDelete(ctx, tx, it)
+			return o, noStamp, err
 		}
 		if err != nil {
-			return model.Outcome{}, err
+			return model.Outcome{}, noStamp, err
 		}
 	}
 
 	post, err := moneyPairFrom(balance, quota)
 	if err != nil {
-		return model.Outcome{}, err
+		return model.Outcome{}, noStamp, err
 	}
-	return model.OK(it, accountData(it.Account, post, it, duplicate)), nil
+	return model.OK(it, accountData(it.Account, post, it, duplicate)), noStamp, nil
 }
 
 // diagnoseMissing says which guard refused an account command. The single

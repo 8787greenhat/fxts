@@ -9,6 +9,7 @@ import (
 	"uuid"
 
 	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
 	"github.com/kurotail/fxts/backend/fxts_common/quote"
 	"github.com/shopspring/decimal"
 
@@ -505,4 +506,38 @@ func TestEngineRefusesAStaleFeed(t *testing.T) {
 	require.Equal(t, string(wire.CodeQuoteStale), events[1].ErrorCode)
 	require.Zero(t, db.snapshot(t, account).Open, "a stale price opens nothing")
 	require.Equal(t, 2, h.prod.commits(), "a refusal is an answer, so the partition moves on")
+}
+
+// The timing pair end to end: through the engine, recv_at is the instant Handle read
+// the message off the broker — later than the message's publish time, which is the
+// queue time the SLO is written against — and commit_at is the instant the batch
+// transaction committed. The envelope's timestamp stays on created_at, so all three
+// survive as separate readings of the same command.
+func TestEngineStampsWhenItReadTheCommandAndWhenItCommitted(t *testing.T) {
+	db := testDB(t)
+	h := startEngine(t, db, 4, nil)
+	seedPrices(t, h.quotes, "EURUSD", "1.08500", "1.08512")
+
+	account, user, order := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	h.send(t, msgCreate(t, account, user, "1000"))
+	h.prod.await(t, 1)
+
+	msg := msgPlace(t, account, order, "EURUSD", "BUY", 100)
+	h.send(t, msg)
+	events := h.prod.await(t, 2)
+	require.Equal(t, wire.StatusOK, events[1].Status)
+
+	recv, commit := orderTimes(t, db, order)
+	require.NotNil(t, recv, "a command the engine read carries the instant it was read")
+	require.NotNil(t, commit, "a command the engine committed carries the instant it became durable")
+
+	require.GreaterOrEqual(t, *recv, msg.PublishTime.UnixNano(),
+		"recv_at is the hand-off, so it cannot precede the message being produced")
+
+	var created int64
+	require.NoError(t, db.pool.QueryRow(context.Background(),
+		`SELECT created_at FROM orders WHERE order_id = $1`, pguuid.To(order)).Scan(&created))
+	require.NotEqual(t, created, *recv,
+		"the envelope's timestamp and the receive instant are different readings, so one row keeps both")
+	require.GreaterOrEqual(t, *commit, *recv)
 }

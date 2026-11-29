@@ -102,6 +102,10 @@ func (d *DB) ObservePool() {
 //
 // A transaction that is rolled back tells us nothing about which item was at
 // fault, so callers that need per-item answers use oneTx instead.
+//
+// A nil error here means the commit has returned, which is the instant a caller can
+// record as commit_at — fn cannot record it, because fn runs before the commit it
+// would be describing (timing.go).
 func (d *DB) withTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
 	tctx, cancel := context.WithTimeout(ctx, ApplyTimeout)
 	defer cancel()

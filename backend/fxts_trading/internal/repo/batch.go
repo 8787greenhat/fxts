@@ -26,14 +26,16 @@ import (
 // from deadlocking on the same rows (docs/adr/fxts_trading/0002).
 func (d *DB) ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcome, error) {
 	var outcomes []model.Outcome
+	var st stamp
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
 		var err error
-		outcomes, err = d.placeTx(tctx, tx, items)
+		outcomes, st, err = d.placeTx(tctx, tx, items)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	d.stampCommitted(ctx, st)
 	return outcomes, nil
 }
 
@@ -42,13 +44,16 @@ func (d *DB) ApplyPlace(ctx context.Context, items []model.Item) ([]model.Outcom
 // batch is a transport artifact, so what else happened to be loaded into the same
 // flush must not change an answer beyond the one rule below — one account is judged
 // against the whole demand this flush makes of it.
-func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]model.Outcome, error) {
+//
+// It also reports the stamp the transaction earned: the orders it wrote, whose
+// commit_at is recorded once the commit returns.
+func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]model.Outcome, stamp, error) {
 	now := time.Now().UnixNano()
 
 	accIDs := accountIDs(items)
 	accounts, err := lockAccounts(ctx, tx, accIDs)
 	if err != nil {
-		return nil, err
+		return nil, noStamp, err
 	}
 
 	ordIDs := orderIDs(items)
@@ -58,7 +63,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 	// rolled-back transaction into a per-item answer.
 	existing, err := lockOrders(ctx, tx, ordIDs)
 	if err != nil {
-		return nil, err
+		return nil, noStamp, err
 	}
 
 	verdicts := make([]placeVerdict, len(items))
@@ -206,7 +211,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			err = closeErr
 		}
 		if err != nil {
-			return nil, err
+			return nil, noStamp, err
 		}
 	}
 
@@ -223,23 +228,31 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			values = append(values, []any{
 				pguuid.To(it.OrderID), pguuid.To(it.Account), it.Symbol, it.Side, it.Amount,
 				toNumeric(it.Price), toNumeric(it.Margin),
-				"OPEN", int64(it.Command.Timestamp), now,
+				"OPEN", int64(it.Command.Timestamp), now, recvNano(it.RecvAt),
 			})
 		}
 		cols := []string{
 			"order_id", "account_id", "symbol", "side", "amount",
-			"order_quote", "margin", "status", "created_at", "updated_at",
+			"order_quote", "margin", "status", "created_at", "updated_at", "recv_at",
 		}
 		n, err := tx.CopyFrom(ctx, pgx.Identifier{"orders"}, cols, pgx.CopyFromRows(values))
 		if err != nil {
 			// A duplicate order_id that the read above did not see is a race with
 			// another worker, not a business answer. The drain re-runs every item
 			// and names each one, so a replay answers from the committed row.
-			return nil, err
+			return nil, noStamp, err
 		}
 		if n != int64(len(writes)) {
-			return nil, fmt.Errorf("%w: copied %d of %d orders", model.ErrRollback, n, len(writes))
+			return nil, noStamp, fmt.Errorf("%w: copied %d of %d orders", model.ErrRollback, n, len(writes))
 		}
+	}
+
+	// The orders this transaction wrote, and so the rows whose commit_at is recorded
+	// once the commit returns. Refused and echoed items created no row: an echoed
+	// order already carries the stamp the first attempt left on it.
+	stamped := make([]uuid.UUID, 0, len(writes))
+	for _, it := range writes {
+		stamped = append(stamped, it.OrderID)
 	}
 
 	outcomes := make([]model.Outcome, 0, len(items))
@@ -254,7 +267,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			outcomes = append(outcomes, model.Rejected(v.item, v.reject))
 		}
 	}
-	return outcomes, nil
+	return outcomes, stampRows(commitAtOrders, stamped), nil
 }
 
 // readDeductions reads one result per guarded deduction. A statement that affected no
@@ -284,18 +297,20 @@ func readDeductions(br pgx.BatchResults, deduct []uuid.UUID, need map[uuid.UUID]
 // message arrived.
 func (d *DB) ApplyClose(ctx context.Context, items []model.Item, at model.QuoteAt) ([]model.Outcome, error) {
 	var outcomes []model.Outcome
+	var st stamp
 	err := d.withTx(ctx, func(tctx context.Context, tx pgx.Tx) error {
 		var err error
-		outcomes, err = d.closeTx(tctx, tx, items, at)
+		outcomes, st, err = d.closeTx(tctx, tx, items, at)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	d.stampCommitted(ctx, st)
 	return outcomes, nil
 }
 
-func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at model.QuoteAt) ([]model.Outcome, error) {
+func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at model.QuoteAt) ([]model.Outcome, stamp, error) {
 	now := time.Now()
 
 	// Account locks first, in sorted order, then order rows in sorted order, then
@@ -305,16 +320,16 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 	accIDs := accountIDs(items)
 	accounts, err := lockAccounts(ctx, tx, accIDs)
 	if err != nil {
-		return nil, err
+		return nil, noStamp, err
 	}
 	ordIDs := orderIDs(items)
 	orders, err := lockOrders(ctx, tx, ordIDs)
 	if err != nil {
-		return nil, err
+		return nil, noStamp, err
 	}
 	closed, err := closeHistories(ctx, tx, ordIDs)
 	if err != nil {
-		return nil, err
+		return nil, noStamp, err
 	}
 
 	verdicts := make([]closeVerdict, len(items))
@@ -423,7 +438,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			 WHERE order_id = ANY($1) AND status = 'OPEN'
 			 RETURNING order_id`, pguuid.ToSlice(flipped), now.UnixNano())
 		if err != nil {
-			return nil, err
+			return nil, noStamp, err
 		}
 		count := 0
 		for rows.Next() {
@@ -431,26 +446,28 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return nil, err
+			return nil, noStamp, err
 		}
 		if count != len(flipped) {
-			return nil, fmt.Errorf("%w: flipped %d of %d orders", model.ErrRollback, count, len(flipped))
+			return nil, noStamp, fmt.Errorf("%w: flipped %d of %d orders", model.ErrRollback, count, len(flipped))
 		}
 	}
 
+	stamped := make([]uuid.UUID, 0, len(flipped))
 	if len(flipped) > 0 {
 		cols := []string{
 			"close_id", "order_id", "account_id", "symbol", "amount",
-			"close_quote", "balance_change", "source", "created_at",
+			"close_quote", "balance_change", "source", "created_at", "recv_at",
 		}
 		values := make([][]any, 0, len(flipped))
 		for _, id := range flipped {
 			v := verdicts[winner[id]]
+			stamped = append(stamped, v.item.CloseID)
 			values = append(values, []any{
 				pguuid.To(v.item.CloseID), pguuid.To(v.item.OrderID), pguuid.To(v.item.Account),
 				v.item.Symbol, v.item.Amount,
 				toNumeric(v.item.CloseQuote), toNumeric(v.item.BalanceChange),
-				v.item.Command.Source, int64(v.item.Command.Timestamp),
+				v.item.Command.Source, int64(v.item.Command.Timestamp), recvNano(v.item.RecvAt),
 			})
 		}
 		n, err := tx.CopyFrom(ctx, pgx.Identifier{"closes"}, cols, pgx.CopyFromRows(values))
@@ -458,10 +475,10 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			// A unique index on close_id or order_id firing here means another
 			// worker wrote the close our read did not see. The drain tells a
 			// redelivered close from a real double close.
-			return nil, err
+			return nil, noStamp, err
 		}
 		if n != int64(len(flipped)) {
-			return nil, fmt.Errorf("%w: copied %d of %d closes", model.ErrRollback, n, len(flipped))
+			return nil, noStamp, fmt.Errorf("%w: copied %d of %d closes", model.ErrRollback, n, len(flipped))
 		}
 	}
 
@@ -503,13 +520,13 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			var balance, quota pgtype.Numeric
 			if err := br.QueryRow().Scan(&balance, &quota); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("%w: account %s vanished mid-close", model.ErrRollback, id)
+					return nil, noStamp, fmt.Errorf("%w: account %s vanished mid-close", model.ErrRollback, id)
 				}
-				return nil, err
+				return nil, noStamp, err
 			}
 			m, err := moneyPairFrom(balance, quota)
 			if err != nil {
-				return nil, err
+				return nil, noStamp, err
 			}
 			after[id] = m
 		}
@@ -530,7 +547,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			outcomes = append(outcomes, model.Rejected(v.item, v.reject))
 		}
 	}
-	return outcomes, nil
+	return outcomes, stampRows(commitAtCloses, stamped), nil
 }
 
 // closePrice is the price a position closes at: a long buys back at the ask, a
