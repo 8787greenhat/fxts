@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createAuthenticatedGateway, createGateway } from './gateway.ts'
+import { createDemoFetch } from './demo.ts'
+
+test('demo login returns accounts and isolates orders by selected account', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const session = await api.login('demo', 'demo')
+  const accounts = await api.accounts(session.access_token)
+  assert.equal(accounts.items.length, 2)
+  const first = await api.orders(session.access_token, accounts.items[0].account_id)
+  const second = await api.orders(session.access_token, accounts.items[1].account_id)
+  assert.deepEqual(first.items.map(order => order.symbol), ['EURUSD', 'GBPUSD'])
+  assert.deepEqual(second.items.map(order => order.symbol), ['KRMUSD'])
+})
+
+test('bad credentials expose the Gateway error code', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  await assert.rejects(api.login('demo', 'wrong'), { code: 'invalid_credentials', status: 401 })
+})
+
+test('order requests use the selected id and send a bearer token', async () => {
+  const api = createGateway('https://gateway.example/', async (input, init) => {
+    assert.equal(String(input), 'https://gateway.example/orders?account_id=selected')
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-token')
+    return Response.json({ items: [], next_cursor: null })
+  })
+  assert.deepEqual(await api.orders('test-token', 'selected'), { items: [], next_cursor: null })
+})
+
+test('concurrent expired reads share one refresh and retry with the rotated token', async () => {
+  const transport = createDemoFetch({ sessionState: 'expired' })
+  let refreshes = 0
+  const api = createGateway('/api', (input, init) => {
+    if (String(input).endsWith('/auth/refresh')) refreshes++
+    return transport(input, init)
+  })
+  const session = await api.login('demo', 'demo')
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  const [accounts, orders] = await Promise.all([client.accounts(), client.orders('demo-main')])
+  assert.equal(accounts.items.length, 2)
+  assert.equal(orders.items.length, 2)
+  assert.equal(refreshes, 1)
+  await client.accounts()
+  assert.equal(refreshes, 1)
+  await client.logout()
+  await assert.rejects(client.accounts(), { code: 'session_ended' })
+})
+
+test('an expired session with a revoked refresh returns to login only once', async () => {
+  const api = createGateway('/api', createDemoFetch({ sessionState: 'revoked' }))
+  const session = await api.login('demo', 'demo')
+  let ended = 0
+  const client = createAuthenticatedGateway(api, session, () => { ended++ })
+  const results = await Promise.allSettled([client.accounts(), client.orders('demo-main')])
+  assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected'])
+  assert.equal(ended, 1)
+})
+
+test('a denied permission is reported without attempting a refresh', async () => {
+  const api = createGateway('/api', async input => {
+    assert.equal(String(input), '/api/accounts')
+    return Response.json({ error: { code: 'scope_missing', message: 'missing scope' } }, { status: 403 })
+  })
+  const client = createAuthenticatedGateway(api, { access_token: 'x', refresh_token: 'y' },
+    () => assert.fail('session was cleared'))
+  await assert.rejects(client.accounts(), { status: 403, code: 'scope_missing' })
+})
+
+test('an accepted demo order can be found after processing and then closed', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const session = await api.login('demo', 'demo')
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  const placed = await client.submitOrder({ action: 'place', account_id: 'demo-main',
+    symbol: 'EURUSD', side: 'buy', amount: 2000 })
+  assert.equal(placed.status, 'pending')
+  const read = async () => (await client.orders('demo-main')).items.find(order => order.order_id === placed.order_id)
+  assert.equal(await read(), undefined)
+  assert.equal((await read())?.status, 'open')
+  assert.equal((await read())?.open_price, '1.08522')
+  assert.equal((await client.orders('demo-krm')).items.some(order => order.order_id === placed.order_id), false)
+  assert.deepEqual(await client.submitOrder({ action: 'close', account_id: 'demo-main',
+    order_id: placed.order_id }), placed)
+  assert.equal((await read())?.status, 'open')
+  assert.equal((await read())?.status, 'closed')
+  assert.equal((await read())?.close?.close_price, '1.08518')
+})
+
+test('placing an order rejects fractional quantities', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const session = await api.login('demo', 'demo')
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  await assert.rejects(client.submitOrder({ action: 'place', account_id: 'demo-main',
+    symbol: 'EURUSD', side: 'buy', amount: 1.5 }), { code: 'validation_failed' })
+})
+
+test('a failed transport does not replay the order mutation', async () => {
+  let calls = 0
+  const api = createGateway('/api', async (input, init) => {
+    calls++
+    assert.equal(String(input), '/api/orders')
+    assert.equal(init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(init?.body)),
+      { action: 'close', account_id: 'selected', order_id: 'position' })
+    throw new TypeError('network down')
+  })
+  const client = createAuthenticatedGateway(api, { access_token: 'x', refresh_token: 'y' },
+    () => assert.fail('session was cleared'))
+  await assert.rejects(client.submitOrder({ action: 'close', account_id: 'selected', order_id: 'position' }),
+    { message: 'network down' })
+  assert.equal(calls, 1)
+})
+
+test('an empty demo account listing returns no trading accounts', async () => {
+  const api = createGateway('/api', createDemoFetch({ scenario: 'empty' }))
+  const session = await api.login('demo', 'demo')
+  assert.deepEqual(await api.accounts(session.access_token), { items: [] })
+})
+
+test('a temporary orders outage can recover on the next read', async () => {
+  const api = createGateway('/api', createDemoFetch({ scenario: 'orders-error' }))
+  const session = await api.login('demo', 'demo')
+  await assert.rejects(api.orders(session.access_token, 'demo-main'),
+    { status: 503, code: 'trading_unavailable' })
+  assert.equal((await api.orders(session.access_token, 'demo-main')).items.length, 2)
+})
+
+test('when the order response times out, the submitted order may still exist exactly once', async () => {
+  const api = createGateway('/api', createDemoFetch({ scenario: 'order-timeout' }))
+  const session = await api.login('demo', 'demo')
+  const client = createAuthenticatedGateway(api, session, () => assert.fail('session was cleared'))
+  await assert.rejects(client.submitOrder({
+    action: 'place', account_id: 'demo-main', symbol: 'EURUSD', side: 'buy', amount: 3000,
+  }), { name: 'TimeoutError' })
+  const orders = (await client.orders('demo-main')).items.filter(order => order.amount === 3000)
+  assert.equal(orders.length, 1)
+  assert.equal(orders[0]?.status, 'open')
+})
+
+test('an acknowledged order can remain unconfirmed by the REST list', async () => {
+  const api = createGateway('/api', createDemoFetch({ scenario: 'order-unconfirmed' }))
+  const { access_token } = await api.login('demo', 'demo')
+  const receipt = await api.submitOrder(access_token, { action: 'place', account_id: 'demo-main',
+    symbol: 'EURUSD', side: 'buy', amount: 3000 })
+  assert.equal(receipt.status, 'pending')
+  for (let read = 0; read < 5; read++) {
+    const { items } = await api.orders(access_token, 'demo-main')
+    assert.equal(items.some(order => order.order_id === receipt.order_id), false)
+  }
+})
