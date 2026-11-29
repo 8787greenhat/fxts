@@ -16,6 +16,11 @@
 //
 // Quotes are generated here too: the service refuses to trade without a live price,
 // so a load generator that does not feed one measures refusals, not throughput.
+//
+// `-quotes-only` runs that price stream by itself, for a stack someone is trading by hand
+// rather than measuring. It seeds no accounts and publishes no commands, and it does not
+// subscribe to fx.trades: a run with nothing to time would leave a consumer group behind
+// for the stack to carry after the generator has stopped.
 package main
 
 import (
@@ -48,13 +53,16 @@ import (
 func main() {
 	var (
 		rate      = flag.Int("rate", 2000, "commands per second")
-		duration  = flag.Duration("duration", 30*time.Second, "how long to generate")
+		duration  = flag.Duration("duration", 30*time.Second, "how long to generate; 0 with -quotes-only runs the price feed until it is interrupted")
 		accounts  = flag.Int("accounts", 1000, "accounts to create and trade across")
 		symbols   = flag.Int("symbols", 8, "symbols to quote and trade")
 		closeRate = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
 		warmup    = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
 		workers   = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
 		balance   = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
+		// Ignored alongside it: -rate, -accounts, -balance and -close-ratio belong to
+		// the measured run, so a feed needs none of them and none of them is refused.
+		quotesOnly = flag.Bool("quotes-only", false, "publish prices only: no accounts seeded, no commands sent, no fx.trades subscription")
 	)
 	flag.Parse()
 	if *workers < 1 {
@@ -79,7 +87,41 @@ func main() {
 		fail(err)
 	}
 
-	producer, trades, err := connect(ctx, cfg)
+	if *quotesOnly {
+		// Prices, and nothing else. The quote ticker is its own 200 ms loop and does
+		// not read -rate, so a stack someone is trading by hand keeps prices inside
+		// QUOTE_MAX_AGE whatever rate the flags name, and -duration 0 leaves the feed
+		// running until something stops the container.
+		producer, _, err := connect(ctx, cfg, false)
+		if err != nil {
+			fail(err)
+		}
+		defer producer.Close()
+
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		g := newGenerator(producer, newResults(), cfg, 0, *symbols, 0, seedBalance)
+		g.startQuotes(cctx)
+
+		until := "until it is stopped"
+		if *duration > 0 {
+			until = "for " + duration.String()
+		}
+		fmt.Printf("quoting %d symbols at one batch every 200ms, %s\n", len(g.symbols), until)
+
+		if *duration > 0 {
+			select {
+			case <-time.After(*duration):
+			case <-ctx.Done():
+			}
+		} else {
+			<-ctx.Done()
+		}
+		fmt.Println("quote stream stopped")
+		return
+	}
+
+	producer, trades, err := connect(ctx, cfg, true)
 	if err != nil {
 		fail(err)
 	}
@@ -161,12 +203,28 @@ func loadEnv() (envConfig, error) {
 	}, nil
 }
 
+// gatedTopics are the topics this run touches, which is what the startup gate is given
+// (docs/adr/fxts_trading/0017). A price feed publishes fx.quotes and reads nothing, so
+// gating it on the two command topics and fx.trades would refuse a stack it is perfectly
+// able to feed — the error would name topics the run never opens.
+func gatedTopics(c envConfig, readsAnswers bool) []string {
+	if !readsAnswers {
+		return []string{c.quotes}
+	}
+	return []string{c.orders, c.accounts, c.quotes, c.trades}
+}
+
 // connect gates the topics this run publishes to and reads before it opens
 // anything, so a stack whose topics do not exist is an error naming them rather than
-// a run that publishes into nowhere and reports every command as lost.
-func connect(ctx context.Context, c envConfig) (broker.Producer, broker.Consumer, error) {
+// a run that publishes into nowhere and reports every command as lost. It gates the
+// topics gatedTopics names for this run's mode.
+//
+// readsAnswers opens the fx.trades subscription a measured run times its commands
+// from. Without it no consumer is built, which is what keeps a price feed from leaving a
+// consumer group the stack carries after the feed stops.
+func connect(ctx context.Context, c envConfig, readsAnswers bool) (broker.Producer, broker.Consumer, error) {
 	group := fmt.Sprintf("fxts-loadgen-%d", rand.Int63())
-	topics := []string{c.orders, c.accounts, c.quotes, c.trades}
+	topics := gatedTopics(c, readsAnswers)
 	switch {
 	case c.platform.IsKafka():
 		verified, err := kafka.Gate(ctx, c.platform.KafkaBrokers, topics)
@@ -176,6 +234,9 @@ func connect(ctx context.Context, c envConfig) (broker.Producer, broker.Consumer
 		p, err := kafka.NewProducer(c.platform.KafkaBrokers, verified)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !readsAnswers {
+			return p, nil, nil
 		}
 		// Latest, not earliest: the generator wants the answers it is about to
 		// cause, not every answer the topic has ever held.
@@ -200,6 +261,9 @@ func connect(ctx context.Context, c envConfig) (broker.Producer, broker.Consumer
 		p, err := pulsar.NewProducer(c.platform.PulsarURL, verified)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !readsAnswers {
+			return p, nil, nil
 		}
 		tc, err := pulsar.NewConsumer(pulsar.ConsumerOptions{
 			URL:          c.platform.PulsarURL,

@@ -280,6 +280,9 @@ matter, and all four belong to trading's contract
 Names are configurable, so an existing cluster can use its own naming; trading must be
 configured with the same names, because it consumes the two command topics and its own
 `cmd/loadgen` is what produces `fx.quotes` (`docs/fxts_common/MESSAGES.md`).
+`cmd/loadgen -quotes-only` is that producer on its own — prices only, no accounts seeded
+and no commands published — which is what a stack someone is trading by hand needs rather
+than a load run.
 
 **Create the topics yourself, with trading's counts, and turn auto-creation off.** The
 Kafka client is built without `kgo.AllowAutoTopicCreation()`, so a missing topic is a

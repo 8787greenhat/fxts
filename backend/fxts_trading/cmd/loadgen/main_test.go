@@ -74,3 +74,38 @@ func TestSymbolNamesCapped(t *testing.T) {
 		}
 	}
 }
+
+// The startup gate refuses a topic nobody created (docs/adr/fxts_trading/0017), so the
+// list a run is gated on has to be the list it touches. A price feed that is gated on the
+// command topics would refuse a stack it can feed perfectly well, naming topics the run
+// never opens.
+
+func TestGatedTopicsFollowsTheMode(t *testing.T) {
+	c := envConfig{
+		orders:   "fx.orders",
+		accounts: "fx.accounts",
+		quotes:   "fx.quotes",
+		trades:   "fx.trades",
+	}
+
+	feed := gatedTopics(c, false)
+	if len(feed) != 1 || feed[0] != "fx.quotes" {
+		t.Fatalf("a price feed is gated on %v, want only fx.quotes", feed)
+	}
+
+	run := gatedTopics(c, true)
+	if len(run) != 4 {
+		t.Fatalf("a measured run is gated on %v, want the four topics it publishes to and reads", run)
+	}
+	for _, want := range []string{"fx.orders", "fx.accounts", "fx.quotes", "fx.trades"} {
+		found := false
+		for _, got := range run {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("a measured run is not gated on %s: %v", want, run)
+		}
+	}
+}

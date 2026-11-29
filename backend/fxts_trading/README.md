@@ -59,7 +59,7 @@ float.
 
 ```
 cmd/tradingd/       entrypoint: config, database, broker choice, engines, shutdown
-cmd/loadgen/        fixed-rate generator + fx.trades round-trip percentiles
+cmd/loadgen/        fixed-rate generator + fx.trades percentiles, or -quotes-only for prices alone
 internal/exec/      the batch engine: validate, price, apply, drain, publish, ack
 internal/repo/      Postgres: pool, schema.sql, batch applies, one-at-a-time apply
 internal/model/     the apply seam — the database-side vocabulary over the wire's types
@@ -120,6 +120,12 @@ which prints the rate it actually published, round-trip percentiles from publish
 answered. It only emits well-formed commands, so the dead-letter path has to be
 exercised by hand: `docs/fxts_trading/DEPLOY.md`, "Verifying a deployment", has the three `rpk`
 commands that do it.
+
+A stack someone is trading by hand wants the prices without the load, which is
+`-quotes-only`: one quote batch every 200 ms and nothing else — no accounts seeded, no
+commands published, no `fx.trades` subscription. Trading refuses a quote older than
+`QUOTE_MAX_AGE`, so a feed has to keep running while anyone trades;
+`deploy/local/compose.yaml` starts one as its optional `quotes` service.
 
 For a measurement rather than a drive, `scripts/measure.sh` resets the broker and the
 database first and checks the ledger afterwards. It is destructive, and
