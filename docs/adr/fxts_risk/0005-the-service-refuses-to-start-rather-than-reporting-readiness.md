@@ -1,10 +1,13 @@
 # 5. The service refuses to start rather than reporting readiness
 
-Status: accepted, amended by [ADR-0008](0008-readyz-reports-what-the-gate-refused-to-start-without.md).
-The gate stands exactly as written here. What is superseded is the second decision —
-that there would be no readiness endpoint. "Everything readiness would report here is a
-reason not to start" is true, and it still leaves a deployment unable to tell a risk
-process that has finished connecting from one that has been restarting for four minutes.
+Status: accepted, amended by [ADR-0008](0008-readyz-reports-what-the-gate-refused-to-start-without.md)
+and [ADR-0011](0011-a-book-with-no-accounts-in-it-is-a-state-of-the-book-not-a-failed-read.md).
+The gate stands exactly as written here. Two things are superseded: the second decision —
+that there would be no readiness endpoint — and, in the docs that restate this gate, the
+reading that a first snapshot returning no rows fails it. Only a snapshot that fails to *read*
+does. "Everything readiness would report here is a reason not to start" is true, and it still
+leaves a deployment unable to tell a risk process that has finished connecting from one that
+has been restarting for four minutes.
 
 ## Context
 

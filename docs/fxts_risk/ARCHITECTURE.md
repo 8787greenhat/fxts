@@ -173,11 +173,13 @@ every close refused while nothing else on this dashboard looks broken.
 - **A failed database read keeps the view.** That is not caution: a Postgres outage
   must not stop the price feed from deciding accounts this process already knows about,
   and the retry keeps asking. The gap is bounded by `SYNC_INTERVAL`, because the next
-  reconcile replaces everything. A snapshot failure *at startup* is fatal, though —
-  a service that started with an empty view would decide nothing while its `/metrics`
-  looked fine.
+  reconcile replaces everything. A snapshot read that *fails at startup* is fatal,
+  though — a service that started with no view would decide nothing while its
+  `/metrics` looked fine. A read that succeeds and returns no rows is not that: an
+  empty book replaces the view with nothing, warns once at startup, and decides
+  nothing until an account exists (`docs/adr/fxts_risk/0011`).
 - **Startup is a gate** (`docs/adr/fxts_risk/0005`): broker reachable, three topics existing,
-  database answering, grants present, first snapshot loaded. On Pulsar the topics are
+  database answering, grants present, first snapshot read. On Pulsar the topics are
   asked of the admin API rather than found by subscribing, because a subscribe or a send
   would create the topic it is checking for (`docs/adr/fxts_risk/0009`). What the gate confirmed
   becomes the topic set every producer and consumer in the process is built with, so a
@@ -224,7 +226,7 @@ view, consumer lag — so a quiet feed still shows up rather than reading as a s
 
 | Metric | What it answers |
 | ------ | ------------- |
-| `fxts_risk_accounts_cached` | accounts in the view |
+| `fxts_risk_accounts_cached` | accounts in the view — zero is an empty book, not a broken engine |
 | `fxts_risk_accounts_evaluated` | accounts decided on the last pass |
 | `fxts_risk_accounts_unpriced` | accounts held but not decided, for want of a fresh price |
 | `fxts_risk_accounts_below_threshold` | accounts at or below `STOPOUT_LEVEL` on the last pass |
@@ -238,7 +240,7 @@ view, consumer lag — so a quiet feed still shows up rather than reading as a s
 | `fxts_risk_close_clock_faults_total` | the subset of those that mean a clock disagrees |
 | `fxts_risk_close_attempts_exhausted_total` | claims that used their attempts and will be re-decided under a fresh `close_id` |
 | `fxts_risk_state_drift_total` | accounts whose quota did not match balance minus used margin at a reconcile |
-| `fxts_risk_sync_failures_total` | reconcile reads that failed, leaving the view held from the last one |
+| `fxts_risk_sync_failures_total` | reconcile reads that failed, leaving the view held from the last one — a book with no accounts in it is a read that succeeded, so it does not move this |
 | `fxts_risk_decode_failures_total` | messages the contract refused, skipped rather than applied |
 | `fxts_risk_evaluate_duration_seconds` | one pass, including the publish it produces |
 

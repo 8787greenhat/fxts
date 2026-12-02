@@ -454,6 +454,12 @@ a freshly provisioned account on its first price.
 **Undecided** — one state with two causes: unpriced and unknown. Both are logged, neither is
 exempt, and both are decided as soon as what is missing arrives.
 
+**Empty book** — trading's `gateway_accounts` has no rows, so no account exists yet. A state of
+the book rather than a fault in the read: risk watches it, says so once at startup, and stays
+ready. Not an *Unknown account*, which is one account this process has not been told about
+(`docs/adr/fxts_risk/0011`).
+_Avoid_: empty snapshot, no rows, zero accounts
+
 ## Live streams
 
 **Trade event** — one answer from `fx.trades`, translated for the gateway's edge: `ok`,

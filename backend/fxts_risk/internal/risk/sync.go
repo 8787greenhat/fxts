@@ -24,6 +24,10 @@ const maxLoggedDrift = 20
 // The gap this leaves is bounded by SYNC_INTERVAL, because the next reconcile
 // replaces everything.
 //
+// An empty snapshot is a successful read, not a failed one: it replaces the view
+// with nothing and decides nothing. Holding the last view instead would keep
+// liquidating accounts that no longer exist (docs/adr/fxts_risk/0011).
+//
 // The full evaluation pass after a successful read is the point of a reconcile: it
 // re-decides accounts no quote batch touched, which covers an event this process
 // missed and a position that opened while the consumer was rebalancing.

@@ -87,6 +87,10 @@ set -a; . ./.env; set +a
 go run ./cmd/riskd                     # no compose file of its own: it reads trading's stack
 ```
 
+Nothing is decided until an account exists: `riskd` starts against an empty book, warns that
+`gateway_accounts` has no rows, and watches nothing until `cmd/accountctl` provisions one
+(`docs/adr/fxts_gateway/0001`, `docs/adr/fxts_risk/0011`).
+
 `MQ_KIND` chooses Kafka or Pulsar in all three services, one broker at a time, and it is
 read at startup rather than compiled in (`docs/adr/fxts_common/0002`). Nothing is guessed:
 `MQ_KIND`, the endpoints it names and each service's database URL have no defaults, and a

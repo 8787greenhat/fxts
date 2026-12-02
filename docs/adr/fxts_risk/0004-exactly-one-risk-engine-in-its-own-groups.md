@@ -19,7 +19,8 @@ Run exactly one instance, in groups nobody else uses — `fxts-risk-trades` for
 
 - There is no failover: while this process is down, nothing is stopped out, and
   nothing clamps — trading neither clamps nor margin-calls (`docs/fxts_trading/DATABASE.md`). That
-  is why a failed startup snapshot exits rather than serving an empty view.
+  is why a snapshot that fails to read at startup exits rather than serving no view at all
+  (an empty book is a different thing — `docs/adr/fxts_risk/0011`).
 - A second instance would double-publish closes. The damage is bounded — `closes.order_id`
   is unique, so the loser answers `ORDER_NOT_OPEN` — but the metric would lie about who
   decided what.

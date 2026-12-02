@@ -109,8 +109,10 @@ deciding nothing.
 
 Startup is a gate rather than a best-effort attempt: the broker must be reachable, the
 three topics must already exist, the database must answer, the role must have its grants,
-and the first snapshot must load. Anything else exits with an operator-facing message
-(`docs/adr/fxts_risk/0005`, `docs/adr/fxts_risk/0009`).
+and the first snapshot must read. Anything else exits with an operator-facing message
+(`docs/adr/fxts_risk/0005`, `docs/adr/fxts_risk/0009`). A snapshot that reads successfully
+and returns no rows is not one of those failures: an empty book warns and starts, because
+restarting cannot provision an account (`docs/adr/fxts_risk/0011`).
 
 The topics are not created here either — trading's stack creates them, and a risk
 process that created one on its own would produce an unpartitioned `fx.orders`, which

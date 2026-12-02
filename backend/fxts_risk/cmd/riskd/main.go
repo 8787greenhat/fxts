@@ -2,13 +2,15 @@
 // open positions from fx.quotes, and publishes FORCE_CLOSE to fx.orders for
 // accounts at or below the stop-out level.
 //
-// Startup is a gate (docs/adr/fxts_risk/0005). The broker must be reachable, the three topics
-// must already exist, the database must answer, the role must have its grants, and
-// the first snapshot must load. Each of those is a thing this process cannot do
-// without, so failing one exits with a message an operator can act on rather than
-// starting a process that looks healthy while watching nothing. What changed since
-// that decision is that there is also a readiness signal: /readyz answers once the
-// gate has been passed and this process is watching the book (docs/adr/fxts_risk/0008), which
+// Startup is a gate (docs/adr/fxts_risk/0005). The broker must be reachable, the
+// three topics must already exist, the database must answer, the role must have its
+// grants, and the first snapshot must read. Each of those is a thing this process
+// cannot do without, so failing one exits with a message an operator can act on
+// rather than starting a process that looks healthy while watching nothing. The size
+// of the book is not one of them: an empty book is a state of trading's database, so
+// it warns and starts (docs/adr/fxts_risk/0011). What changed since that decision is
+// that there is also a readiness signal: /readyz answers once the gate has been
+// passed and this process is watching the book (docs/adr/fxts_risk/0008), which
 // reports the fact the gate enforces rather than weakening it.
 package main
 
@@ -241,9 +243,12 @@ func run() error {
 	view := state.New()
 	cache := quote.NewCache()
 
-	// The first snapshot is the starting point of the view, so it is fatal. A
-	// service that started with an empty view would decide nothing at all while
-	// its /metrics looked fine and its /healthz answered ok.
+	// The first snapshot is the starting point of the view, so a read that fails is
+	// fatal: a service that started with no view would decide nothing at all while
+	// its /metrics looked fine and its /healthz answered ok. A read that succeeds and
+	// returns nothing is a different thing. An empty book means trading has made the
+	// views and no account exists yet, which warns and starts because a restart is
+	// not what creates an account (docs/adr/fxts_risk/0011).
 	snap, err := db.Snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("riskd: first snapshot: %w", err)
@@ -253,6 +258,11 @@ func run() error {
 		metrics.StateDrift.Add(float64(len(drift)))
 		logger.L.Warn("quota does not match balance minus used margin at startup",
 			"accounts", len(drift))
+	}
+	if view.Count() == 0 {
+		logger.L.Warn("starting with an empty book: gateway_accounts has no rows, so no account exists",
+			"open_positions", len(snap.Orders),
+			"likely_cause", "nothing provisioned yet (backend/fxts_gateway/cmd/accountctl), or every account is deleted")
 	}
 	logger.L.Info("starting with the whole book",
 		"accounts", view.Count(), "open_positions", len(snap.Orders),

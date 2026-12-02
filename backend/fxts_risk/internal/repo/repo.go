@@ -13,7 +13,6 @@ package repo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 	"uuid"
@@ -138,6 +137,11 @@ type Snapshot struct {
 // Deleted accounts are included. A deleted account still holds margin and still
 // has positions trading can close, so leaving it out would mean the one account
 // nobody is watching.
+//
+// No rows is a successful read. `gateway_accounts` is `accounts` with no filter,
+// so an empty snapshot means no account exists yet — an empty book, which is a
+// state of the book rather than a fault in the read. Deciding what an empty book
+// means belongs to the process that owns the decision, not here (docs/adr/fxts_risk/0011).
 func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, ReadTimeout)
 	defer cancel()
@@ -220,9 +224,6 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 		return snap, fmt.Errorf("repo: read orders: %w", err)
 	}
 
-	if len(snap.Accounts) == 0 {
-		return snap, errors.New("repo: gateway_accounts returned no rows")
-	}
 	return snap, nil
 }
 

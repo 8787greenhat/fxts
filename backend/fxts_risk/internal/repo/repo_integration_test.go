@@ -4,10 +4,12 @@ package repo
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kurotail/fxts/backend/fxts_common/env"
 	"github.com/kurotail/fxts/backend/fxts_common/itest"
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
@@ -36,6 +38,17 @@ func testDatabaseURL(t *testing.T) string {
 	t.Helper()
 	itest.Require(t)
 	return env.String("TEST_DATABASE_URL", defaultTestDatabaseURL)
+}
+
+// defaultTestOwnerURL is trading's own role. The read role cannot build the state one
+// test needs — a book with no accounts in it — so that schema is made by whoever can
+// write, and dropped again.
+const defaultTestOwnerURL = "postgres://fxts:fxts@127.0.0.1:5433/fxts_trading"
+
+func testOwnerURL(t *testing.T) string {
+	t.Helper()
+	itest.Require(t)
+	return env.String("TEST_DATABASE_OWNER_URL", defaultTestOwnerURL)
 }
 
 func openTestDB(t *testing.T) *DB {
@@ -126,6 +139,75 @@ func TestSnapshotMatchesTheViews(t *testing.T) {
 			"account %s: quota %s is not balance %s minus margin %s — trading's derived column disagrees with its rows",
 			id, wire.Text(a.Quota), wire.Text(a.Balance), wire.Text(margin[id]))
 	}
+}
+
+// An empty book is a read that succeeded, not a failure. `gateway_accounts` is
+// `accounts` with no filter, so no rows means no account exists yet — and reading that
+// as an error would make every reconcile report a database that is answering normally
+// (docs/adr/fxts_risk/0011).
+//
+// The dev stack's own accounts are not touched. The owner role builds a throwaway
+// schema holding the same two view names over empty base tables, gives the read role
+// its grants there, and the snapshot runs through a pool whose search_path resolves
+// those names first. Same role, same queries, only an empty book.
+func TestEmptyBookReadsAsEmptyAndNotFailed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	owner, err := pgxpool.New(ctx, testOwnerURL(t))
+	require.NoError(t, err)
+
+	const schema = "empty_book_test"
+	for _, stmt := range []string{
+		"DROP SCHEMA IF EXISTS " + schema + " CASCADE",
+		"CREATE SCHEMA " + schema,
+		`CREATE TABLE ` + schema + `.accounts (
+			account_id uuid, balance numeric(38,10), quota numeric(38,10),
+			status text, created_at bigint, updated_at bigint)`,
+		`CREATE TABLE ` + schema + `.orders (
+			order_id uuid, account_id uuid, symbol text, side text, amount bigint,
+			order_quote numeric(38,10), margin numeric(38,10),
+			status text, created_at bigint, updated_at bigint)`,
+		// The bodies name the empty tables explicitly. A view written as `FROM accounts`
+		// would be resolved against the owner's search_path and bind to the dev stack's
+		// real rows, which is the opposite of the book being read here.
+		`CREATE VIEW ` + schema + `.gateway_accounts AS
+			SELECT account_id, balance, quota, status, created_at, updated_at
+			FROM ` + schema + `.accounts`,
+		`CREATE VIEW ` + schema + `.gateway_orders AS
+			SELECT order_id, account_id, symbol, side, amount, order_quote, margin, status,
+			       created_at, updated_at
+			FROM ` + schema + `.orders`,
+		"GRANT USAGE ON SCHEMA " + schema + " TO fxts_risk",
+		"GRANT SELECT ON " + schema + ".gateway_accounts, " + schema + ".gateway_orders TO fxts_risk",
+	} {
+		_, err := owner.Exec(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	t.Cleanup(func() {
+		_, err := owner.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		owner.Close()
+		require.NoError(t, err, "the throwaway schema outlived the test")
+	})
+
+	url := testDatabaseURL(t)
+	if strings.Contains(url, "?") {
+		url += "&"
+	} else {
+		url += "?"
+	}
+	url += "search_path=" + schema + ",public"
+
+	db, err := Open(ctx, url, 2)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Ping(ctx))
+
+	snap, err := db.Snapshot(ctx)
+	require.NoError(t, err, "an empty book is an empty snapshot, not a failed read")
+	require.Empty(t, snap.Accounts)
+	require.Empty(t, snap.Orders)
 }
 
 // The view is a read, not a write path: this service's effect on the world is a

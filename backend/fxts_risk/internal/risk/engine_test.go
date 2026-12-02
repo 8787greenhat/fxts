@@ -640,6 +640,29 @@ func TestFailedReconcileKeepsTheView(t *testing.T) {
 	require.Empty(t, h.engine.Stats().Reason, "a pass that published is not reported as a failure")
 }
 
+// An empty book is a read that succeeded, so a reconcile replaces the view with nothing
+// rather than holding the last one: accounts that no longer exist must stop being
+// decided, and the phantom closes must not keep being published for them
+// (docs/adr/fxts_risk/0011).
+func TestEmptyBookReconcileEmptiesTheView(t *testing.T) {
+	h := newHarness(t, breachedSnapshot(acctA, order1))
+	h.view.Replace(h.db.snap)
+
+	_, err := h.quotePass(h.quote("EURUSD", "1.055", "1.0549"))
+	require.NoError(t, err)
+	require.Len(t, h.closes(), 1, "the breach decides before the reconcile arrives")
+
+	h.db.snap = repo.Snapshot{}
+	h.engine.requestSnapshot()
+	res := <-h.engine.snapshots
+	require.NoError(t, res.err, "no rows is a successful read, not a failed one")
+	h.engine.applySnapshot(res)
+
+	require.Equal(t, 0, h.view.Count(), "a book with no accounts in it leaves nothing held")
+	require.Equal(t, 0, h.engine.Stats().Accounts)
+	require.Len(t, h.closes(), 1, "the reconcile publishes nothing more for an account that is gone")
+}
+
 // Drift is reported, never repaired: quota is derived state and this service has no
 // write path. It never decides a close, so a drift cannot liquidate anything.
 func TestReconcileReportsDriftWithoutActingOnIt(t *testing.T) {
