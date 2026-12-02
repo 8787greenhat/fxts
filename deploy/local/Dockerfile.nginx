@@ -8,9 +8,18 @@
 #   podman compose up -d --build nginx
 #
 #   podman build -f deploy/local/Dockerfile.nginx -t fxts-local-nginx:local .
+FROM docker.io/library/node:26-alpine AS builder
+
+WORKDIR /app
+COPY frontend/package*.json ./
+RUN npm install
+
+COPY frontend/ ./
+RUN npm run build
+
 FROM docker.io/library/nginx:alpine
 
-COPY frontend/dist/ /usr/share/nginx/html/
+COPY --from=builder /app/dist/ /usr/share/nginx/html/
 COPY deploy/local/nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80

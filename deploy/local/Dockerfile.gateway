@@ -22,8 +22,7 @@ COPY backend/fxts_gateway ./
 # Both binaries from one image: cmd/server is the service, and the same image is what
 # compose's `provision` one-shot runs as cmd/accountctl. Two images of the same module
 # would be two things to keep in step.
-RUN go mod edit -replace github.com/kurotail/fxts/backend/fxts_common=../fxts_common \
-  && go build -o /out/server ./cmd/server \
+RUN  go build -o /out/server ./cmd/server \
   && go build -o /out/accountctl ./cmd/accountctl
 
 FROM docker.io/library/alpine:3.22
