@@ -335,8 +335,10 @@ write a second one.
 from the stored numbers, not at today's price, and never a conflict
 (`docs/adr/fxts_trading/0001`).
 
-**Publish** — send one command and wait for the broker's ack. At most once from a gateway
-process: no retry, no outbox, nothing stored (`docs/adr/fxts_gateway/0003`).
+**Publish** — send one command and wait for every replica still in sync to acknowledge it, which
+is not the same as the leader acknowledging: how many replicas there are to wait for is the
+replication factor the topic was created with (`docs/adr/fxts_common/0011`). At most once from a
+gateway process: no retry, no outbox, nothing stored (`docs/adr/fxts_gateway/0003`).
 
 **Rate limit** — one user's ceiling on `POST /orders`: `ORDER_RATE_PER_USER_PER_SEC`
 commands a second with a burst of the same size. A token bucket in memory, held by

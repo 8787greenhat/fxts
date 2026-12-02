@@ -76,6 +76,25 @@ Adapters are chosen where the process is built. `MQ_KIND` selects
 `kafka` or `pulsar`; nothing in this module decides for a service, and no
 business logic lives below the seam.
 
+## What a publish promises
+
+The ack policy is the one setting this module decides for all three services, because there is
+no place for a service to decide it: one producer serves the gateway, the risk engine and
+trading, and Kafka's acks are a client-level setting rather than a per-topic or per-service one.
+`broker/kafka.NewProducer` waits for every replica still in sync to acknowledge —
+`kgo.RequiredAcks(kgo.AllISRAcks())`, written down rather than inherited from the library's
+default — and franz-go's idempotent writes stay on, which is what that ack level requires and
+what deduplicates a retry inside one producer session (`docs/adr/fxts_common/0011`).
+
+What that is worth is the operator's setting, not this module's. `acks=all` waits for every
+replica *still in sync*, so a topic created with one replica has the leader as its entire
+in-sync set and a lost leader loses a record a caller was told was accepted. Create the topics
+with a replication factor — three is what `docs/fxts_gateway/DEPLOY.md` asks for.
+
+`broker/pulsar` has no counterpart to ask for: `pulsar-client-go` exposes no durability field,
+so persistence is the namespace's and the broker's setting. The Kafka promise is what the
+services' deploy docs point here for rather than restate.
+
 ## The toolchain caveat
 
 Every file here imports the standard library's `uuid` package as a bare

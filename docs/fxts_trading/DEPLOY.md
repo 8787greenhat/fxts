@@ -229,9 +229,15 @@ and makes a same-account race impossible to reproduce. Redpanda:
 
 ```bash
 rpk cluster config set auto_create_topics_enabled false
-rpk topic create fx.orders fx.accounts fx.trades --partitions 6
-rpk topic create fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq --partitions 1
+rpk topic create fx.orders fx.accounts fx.trades --partitions 6 --replication-factor 3
+rpk topic create fx.quotes fx.orders.dlq fx.accounts.dlq fx.quotes.dlq --partitions 1 --replication-factor 3
 ```
+
+Ask for the replication factor as well as the partitions. Every produce in this family waits
+for every replica still in sync (`backend/fxts_common/README.md`, "What a publish promises"),
+and on a one-replica topic the leader is the entire in-sync set. The wait is fixed for every
+producer here; the factor is the operator's choice, and it is what makes that wait mean
+anything about surviving a leader loss.
 
 The producer does not ask the broker to create anything: it refuses to start when a
 topic it needs is missing (`docs/adr/fxts_common/0003`), so a missing dead-letter topic
@@ -275,14 +281,19 @@ or delete the retired group: a GC'd quote group re-reads `fx.quotes` from the ea
 offset, which is harmless for correctness — quotes are last-wins by timestamp — but it
 is a full topic read.
 
-**Durability.** On Kafka, `fx.trades` is produced with leader acks; on Pulsar the
-namespace's retention and the broker's ledger defaults decide how long the events live
-(see "How long events live" below). Losing a status event is not a correctness problem
-either way: the row is the record, and a consumer that lost an event reconstructs the
-outcome from `orders` and `closes` using the ids its own commands supplied (ADR-0008). Durability of the *command* topics is the
-producers' concern — the gateway and the risk engine decide their `acks` and replication
-factor, and retention must keep messages longer than your recovery window because
-offsets are committed only after the transaction committed (ADR-0001).
+**Durability.** Trading produces `fx.trades` with the same policy as the other two services —
+every replica still in sync acknowledging, which one shared producer decides for the whole
+family rather than this service choosing (`backend/fxts_common/README.md`, "What a publish
+promises", and `docs/adr/fxts_common/0011`) — and it is only as durable as the replication
+factor the topic was created with. On Pulsar the namespace's retention and the broker's ledger
+defaults decide how long the events live (see "How long events live" below). Losing a status
+event is not a correctness problem either way: the row is the record, and a consumer that lost
+an event reconstructs the outcome from `orders` and `closes` using the ids its own commands
+supplied (ADR-0008). Durability of the *command* topics is the same policy and the same
+operator's replication factor — the gateway and the risk engine produce through this one
+adapter and have no `acks` of their own to decide — and retention there must keep messages
+longer than your recovery window, because offsets are committed only after the transaction
+committed (ADR-0001).
 
 ## Pointing it at an existing Pulsar
 
@@ -542,10 +553,10 @@ suffix, not minutes, so `-t 1440` sets 24 minutes and reads back as
 to `null`.
 
 How many copies of a message the cluster keeps is not a namespace setting here:
-`namespaces get-persistence` answered `null`, so the broker's ledger defaults decide. That
-is the Pulsar equivalent of the `acks` note in the Kafka section — the durability of the
-command topics belongs to whoever produces to them, and ADR-0008 covers a lost status
-event either way.
+`namespaces get-persistence` answered `null`, so the broker's ledger defaults decide. That is
+the Pulsar counterpart of the ack note in the Kafka section, with nothing for a producer to set:
+`pulsar-client-go` exposes no durability field, so unlike acks this is not something the shared
+adapter decides, and ADR-0008 covers a lost status event either way.
 
 ### Retire quote cursors when you retire instances
 

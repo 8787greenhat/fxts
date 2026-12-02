@@ -405,7 +405,13 @@ func headers(r *kgo.Record) map[string]string {
 	return h
 }
 
-// Producer publishes with leader acks and key-based partitioning.
+// Producer publishes with every in-sync replica acknowledging, and with key-based
+// partitioning.
+//
+// The ack policy is the family's rather than this service's: one producer serves the
+// gateway, the risk engine and trading, and a per-topic or per-service setting is not
+// something Kafka offers at this level. It is written down in NewProducer rather than
+// inherited from the library's default (docs/adr/fxts_common/0011).
 //
 // The partitioner hashes the record key, which for the commands the service
 // sends is the account_id. That is what keeps one account's commands in the
@@ -436,6 +442,9 @@ func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
+		// Written down rather than inherited: this is the family's ack policy, and
+		// it is what franz-go's idempotent writes require (docs/adr/fxts_common/0011).
+		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProduceRequestTimeout(10*time.Second),
 		kgo.ProducerLinger(time.Millisecond),
 		kgo.RequestTimeoutOverhead(10*time.Second),

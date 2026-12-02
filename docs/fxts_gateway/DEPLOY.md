@@ -308,13 +308,15 @@ is missing rather than what was asked for, and it runs before anything publishes
 subscribes. A topic that exists but has no partitions is a failure too, not a publish that
 never lands.
 
-**Ask for a replication factor.** `Publish` waits for the broker's ack (`ProduceSync`),
-which is what makes a `202` mean something to the caller — but "the leader acked it" is not
-"it survived a leader loss". At replication factor 1, losing that leader loses a command a
-client was told was accepted, and trading's deduplication can only make a duplicate
-harmless: it cannot invent a command that never arrived (`docs/adr/fxts_gateway/0003`). Retention on the
-command topics has to outlast trading's consumer lag, since offsets there are committed
-only after trading's write committed.
+**Ask for a replication factor.** `Publish` waits for every replica still in sync to
+acknowledge (`ProduceSync`; one policy for all three services, stated in
+`backend/fxts_common/README.md` and `docs/adr/fxts_common/0011`), which is what makes a `202`
+mean something to the caller — but how many replicas there are to wait for is the factor you
+created the topic with, and "an ack" is not "it survived a leader loss". At replication factor
+1, losing that leader loses a command a client was told was accepted, and trading's
+deduplication can only make a duplicate harmless: it cannot invent a command that never
+arrived (`docs/adr/fxts_gateway/0003`). Retention on the command topics has to outlast
+trading's consumer lag, since offsets there are committed only after trading's write committed.
 
 **The partition count is part of the partitioner.** The shared Kafka adapter
 (`fxts_common/broker/kafka`) hashes the message key — the account id — with FNV-32a and
