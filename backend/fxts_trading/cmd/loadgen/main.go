@@ -26,6 +26,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -52,19 +53,37 @@ import (
 
 func main() {
 	var (
-		rate      = flag.Int("rate", 2000, "commands per second")
-		duration  = flag.Duration("duration", 30*time.Second, "how long to generate; 0 with -quotes-only runs the price feed until it is interrupted")
-		accounts  = flag.Int("accounts", 1000, "accounts to create and trade across")
-		symbols   = flag.Int("symbols", 8, "symbols to quote and trade")
-		closeRate = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
-		warmup    = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
-		workers   = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
-		balance   = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
+		rate       = flag.Int("rate", 2000, "commands per second")
+		duration   = flag.Duration("duration", 30*time.Second, "how long to generate; 0 with -quotes-only runs the price feed until it is interrupted")
+		accounts   = flag.Int("accounts", 1000, "accounts to create and trade across")
+		symbols    = flag.Int("symbols", 8, "symbols to quote and trade")
+		closeRate  = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
+		warmup     = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
+		workers    = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
+		balance    = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
+		replayCSV  = flag.String("replay-csv", "", "CSV replacing generated quotes (offset_ms,pair,bid,ask)")
+		replayFrom = flag.Duration("replay-from", 0, "inclusive offset in the replay CSV")
+		replayTo   = flag.Duration("replay-to", 0, "exclusive offset in the replay CSV; 0 means end of file")
 		// Ignored alongside it: -rate, -accounts, -balance and -close-ratio belong to
 		// the measured run, so a feed needs none of them and none of them is refused.
 		quotesOnly = flag.Bool("quotes-only", false, "publish prices only: no accounts seeded, no commands sent, no fx.trades subscription")
 	)
 	flag.Parse()
+	var replay *quoteReplay
+	if *replayCSV != "" {
+		var err error
+		replay, err = loadQuoteReplay(*replayCSV, *replayFrom, *replayTo)
+		if err != nil {
+			fail(fmt.Errorf("load replay %q: %w", *replayCSV, err))
+		}
+		if !*quotesOnly && (*warmup < 0 || *duration <= 0 ||
+			*warmup > replay.duration-replay.ticks[0].offset ||
+			*duration > replay.duration-replay.ticks[0].offset-*warmup) {
+			fail(fmt.Errorf("replay window must cover warm-up and measurement after the first quote"))
+		}
+	} else if *replayFrom != 0 || *replayTo != 0 {
+		fail(fmt.Errorf("-replay-from and -replay-to require -replay-csv"))
+	}
 	if *workers < 1 {
 		// One worker is the smallest design that still keeps per-account order.
 		*workers = 1
@@ -101,6 +120,13 @@ func main() {
 		cctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		g := newGenerator(producer, newResults(), cfg, 0, *symbols, 0, seedBalance)
+		if replay != nil {
+			fmt.Printf("replaying %d quote batches from %s\n", len(replay.ticks), *replayCSV)
+			if err := g.publishReplay(cctx, time.Now(), replay.ticks); err != nil && !errors.Is(err, context.Canceled) {
+				fail(err)
+			}
+			return
+		}
 		g.startQuotes(cctx)
 
 		until := "until it is stopped"
@@ -137,7 +163,22 @@ func main() {
 	defer cancel()
 	go func() { _ = trades.Start(cctx, results.handle) }()
 
-	g.startQuotes(cctx)
+	if replay == nil {
+		g.startQuotes(cctx)
+	} else {
+		for _, symbol := range g.symbols {
+			found := false
+			for _, quote := range replay.ticks[0].quotes {
+				if quote.Symbol == symbol {
+					found = true
+					break
+				}
+			}
+			if !found {
+				fail(fmt.Errorf("first replay batch has no %s price; match -symbols to the replay file", symbol))
+			}
+		}
+	}
 	if err := g.seed(ctx); err != nil {
 		fail(err)
 	}
@@ -148,16 +189,33 @@ func main() {
 			len(currencyPairs), *symbols, len(g.symbols))
 	}
 
+	var replayDone chan error
+	if replay != nil {
+		// Seeding can be slow. Start the replay clock only after seed commands
+		// are published, and publish the first quote before starting order load.
+		start := time.Now()
+		if err := g.publishReplayTick(cctx, start, replay.ticks[0]); err != nil {
+			fail(err)
+		}
+		replayDone = make(chan error, 1)
+		go func() {
+			err := g.publishReplay(cctx, start, replay.ticks[1:])
+			replayDone <- err
+			if err != nil {
+				cancel()
+			}
+		}()
+	}
 	g.startProducers(cctx, *workers)
 
 	select {
 	case <-time.After(*warmup):
-	case <-ctx.Done():
+	case <-cctx.Done():
 	}
 
 	fmt.Printf("running %.1fs at %d cmd/s with %d publish workers\n", duration.Seconds(), *rate, *workers)
 	start := time.Now()
-	if err := g.run(ctx, *rate, *duration); err != nil {
+	if err := g.run(cctx, *rate, *duration); err != nil {
 		fail(err)
 	}
 	window := time.Since(start)
@@ -168,7 +226,13 @@ func main() {
 	// than to the generator stopping.
 	select {
 	case <-time.After(2 * time.Second):
-	case <-ctx.Done():
+	case <-cctx.Done():
+	}
+	if replayDone != nil {
+		cancel()
+		if err := <-replayDone; err != nil && !errors.Is(err, context.Canceled) {
+			fail(err)
+		}
 	}
 	results.report(g.timed.Load(), g.sent.Load(), g.unsent.Load(), g.publishErr.Load(), window)
 }
