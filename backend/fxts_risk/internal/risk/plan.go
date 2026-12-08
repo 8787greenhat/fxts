@@ -10,6 +10,7 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/logger"
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
+	"fxts_risk/a2trace"
 	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/state"
 )
@@ -75,6 +76,22 @@ func (e *Engine) plan(verdicts []Verdict, now time.Time) []Planned {
 				Account: v.Account.ID, Order: p.OrderID, CloseID: pend.CloseID,
 				CommandID: id, Message: msg,
 			})
+			if e.cfg.FirstTrigger != nil {
+				if q, ok := e.cache.Get(p.Symbol); ok {
+					mark := ClosePrice(p.Side, q)
+					side := "ASK"
+					if mark.Equal(q.Bid.Money) {
+						side = "BID"
+						if mark.Equal(q.Ask.Money) {
+							side = "BOTH"
+						}
+					}
+					e.cfg.FirstTrigger(a2trace.Observation{
+						OrderID: p.OrderID, At: now, QuoteNS: q.Timestamp,
+						MarkSide: side, MarkPrice: mark.String(),
+					})
+				}
+			}
 			orders = append(orders, p.OrderID)
 		}
 

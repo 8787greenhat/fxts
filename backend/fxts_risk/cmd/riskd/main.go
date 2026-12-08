@@ -33,6 +33,7 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/logger"
 	"github.com/kurotail/fxts/backend/fxts_common/quote"
 
+	"fxts_risk/a2trace"
 	"fxts_risk/internal/config"
 	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/repo"
@@ -206,7 +207,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (runErr error) {
 	if err := config.Load(); err != nil {
 		return err
 	}
@@ -270,7 +271,21 @@ func run() error {
 		"quote_max_age", config.QuoteMaxAge, "sync_interval", config.SyncInterval,
 		"instance_id", config.InstanceID)
 
+	var firstTrigger func(a2trace.Observation)
+	if path := os.Getenv("A2_TRIGGER_CSV"); path != "" {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return fmt.Errorf("riskd: open trigger trace: %w", err)
+		}
+		recorder, err := a2trace.New(f)
+		if err != nil {
+			return errors.Join(err, f.Close())
+		}
+		defer func() { runErr = errors.Join(runErr, recorder.Flush(), f.Close()) }()
+		firstTrigger = recorder.Record
+	}
 	engine := risk.New(risk.Config{
+		FirstTrigger:     firstTrigger,
 		StopoutLevel:     config.StopoutLevel,
 		QuoteMaxAge:      config.QuoteMaxAge,
 		SyncInterval:     config.SyncInterval,

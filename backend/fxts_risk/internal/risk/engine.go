@@ -26,6 +26,7 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/quote"
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
+	"fxts_risk/a2trace"
 	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/state"
@@ -34,6 +35,8 @@ import (
 // Config is the tuned part of the environment, passed in rather than read here so
 // a test can decide what a breach is and when a quote goes stale.
 type Config struct {
+	// FirstTrigger is optional experiment telemetry from the decision loop.
+	FirstTrigger func(a2trace.Observation)
 	// StopoutLevel is the Margin Level at or below which positions are closed.
 	StopoutLevel wire.Money
 	// QuoteMaxAge is how old a held price may be and still decide.
